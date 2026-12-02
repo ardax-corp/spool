@@ -288,6 +288,12 @@ spool runs `coil` from the project root with:
   - `--dload-trusted STEM` for each `trusted = true` dependency: its name,
     the name without `coil-` (`coil-crypto` → `crypto`), and the lock's
     native stems for it
+  - for the project's own `[[ffi.native]]` rows (no lock row exists for
+    them): `--dload-trusted NAME` when the row sets `trusted = true`, else
+    `--dload-pin NAME=SHA256` of the library file spool finds under the row's
+    `path` (a file, or a directory holding `lib<name>.so` / `.dylib` /
+    `<name>.dll`), hashed on every run, so a rebuild never leaves a stale
+    pin. A library that is not built yet adds nothing.
 - compile-time grants (see [Compile-time grants](#compile-time-grants)):
   `--comptime-read/-write/-env/-net` for the project's `[comptime]`
   keys, `--comptime-cache <project>/.comptime` (or `[comptime] cache`), and
@@ -460,6 +466,10 @@ behind `.spool/deps/<name>`), never against the consumer:
   where a packaged exe looks first. `target/<name>` then runs from any
   directory with no `spool download` and no URL. An entry already there with
   the right sha256 is left alone.
+- a native (AOT) build also copies each shared native into `lib/` beside the
+  exe (`target/lib/`): coil links an AOT exe's shared natives by name, and the
+  loader looks beside the exe and in its `lib/`, not in the natives cache.
+  Copy `target/` as a whole to move the exe.
 
 These paths only locate files. Loading one still needs the consumer's
 `[ffi] allow` and a pin or `trusted = true`.

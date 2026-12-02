@@ -790,7 +790,7 @@ fn trusted_deps_parse(string body) -> Result<Vec<string>, string> {
 
 // `[[ffi.native]]` rows as tab-separated records:
 //   name \t package \t version \t path \t url \t requires (`;`-joined) \t requires_hint \t sha256
-//   \t static \t link_args (`;`-joined) \t static_url \t static_sha256
+//   \t static \t link_args (`;`-joined) \t static_url \t static_sha256 \t trusted (`1` or empty)
 // `package` defaults to `name`. `url` and `sha256` (64 hex digits, stored
 // lowercase) are optional and only used by `spool download`. `static` is a
 // `lib<name>.a` (`<name>.lib`) that native packages link instead of loading
@@ -841,6 +841,12 @@ fn native_static_url(string r) -> string {
 
 fn native_static_sha256(string r) -> string {
     return dep_field(r, 11);
+}
+
+/// Whether the row sets `trusted = true`: coil may load its library without a
+/// pin (spool#76).
+fn native_trusted(string r) -> bool {
+    return dep_field(r, 12) == "1";
 }
 
 /// Whether native builds link this row (`static` or `static_url`).
@@ -915,6 +921,7 @@ fn ffi_native_row(TomlValue row, int idx) -> Result<string, string> {
     let link_args = "";
     let static_url = "";
     let static_sha = "";
+    let trusted = false;
     let i = 0;
     let n = row.table_len();
     while i < n {
@@ -927,6 +934,13 @@ fn ffi_native_row(TomlValue row, int idx) -> Result<string, string> {
         }
         if k == "link_args" {
             link_args = native_string_list(v, k)?;
+            continue;
+        }
+        if k == "trusted" {
+            if v.is_bool() == false {
+                raise "[[ffi.native]] trusted must be a bool";
+            }
+            trusted = v.flag;
             continue;
         }
         if v.is_string() == false {
@@ -1011,9 +1025,13 @@ fn ffi_native_row(TomlValue row, int idx) -> Result<string, string> {
     if sha.len() > 0 {
         sha = native_sha256_value(name, sha)?;
     }
+    let trust_field = "";
+    if trusted {
+        trust_field = "1";
+    }
     return name + "\t" + package + "\t" + version + "\t" + path + "\t" + url + "\t" + requires +
            "\t" + hint + "\t" + sha + "\t" + static_lib + "\t" + link_args + "\t" + static_url + "\t" +
-           static_sha;
+           static_sha + "\t" + trust_field;
 }
 
 /// `[[ffi.native]]` rows (see the record layout above). Unknown keys hard-error.

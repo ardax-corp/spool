@@ -14,7 +14,7 @@ use lock::{lock_read_or_empty, lock_pkg_name, lock_add_allow_include, lock_add_a
 use hooks::hooks_are_off;
 use sync::{sync, snapshot, restore};
 use report::{print_tree, print_outdated};
-use natives::{download_natives, cache_packaged_natives, package_link_flags};
+use natives::{download_natives, cache_packaged_natives, place_linked_natives, package_link_flags};
 use scaffold::{scaffold, latest_stdlib_advice, no_stdlib_hint};
 use render::render_events;
 use config::cache_root;
@@ -241,7 +241,11 @@ fn build_to(string root, string output, string opt_level, string mode) -> Result
     // The exe finds its natives in the natives cache (or beside it); put the
     // ones it was packaged with there (spool#38).
     // Statically linked natives are inside the exe and need no cache entry.
-    cache_packaged_natives(require_coil()?, root, output, packaged_shared_rows(root, mode)?)?;
+    let shared = packaged_shared_rows(root, mode)?;
+    cache_packaged_natives(require_coil()?, root, output, shared)?;
+    if mode == "native" {
+        place_linked_natives(root, output, shared)?;
+    }
     return 0;
 }
 
