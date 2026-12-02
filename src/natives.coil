@@ -12,9 +12,9 @@ use term::{println, eprintln};
 use io::fs::{rename, remove_file};
 use text::{Searchable, Text};
 use string::format;
-use util::{join2, ensure_dir, path_exists, home_dir, lines_of, trim_or, tsv_field};
-use proc::{sh_capture, sh_run, first_line};
-use toolchain::{ffi_native_flags, abs_under, package_native_rows};
+use util::{join2, ensure_dir, path_exists, path_dirname, home_dir, lines_of, trim_or, tsv_field};
+use proc::{sh_capture, sh_run, first_line, sha256_of};
+use toolchain::{ffi_native_flags, abs_under, package_native_rows, own_native_file};
 use manifest::{manifest_body, ffi_natives_parse, native_name, native_package, native_version, native_url, native_path, native_sha256, native_static, native_static_url, native_static_sha256, native_link_args};
 
 fn natives_root() -> Result<string, string> {
@@ -51,20 +51,6 @@ fn host_arch() -> string {
         return "aarch64";
     }
     return m;
-}
-
-fn sha256_of(string file) -> Result<string, string> {
-    let a: Vec<string> = Vec::new();
-    a.push(file);
-    let res = sh_capture(
-        "if command -v sha256sum >/dev/null 2>&1; then sha256sum \"$1\"; else shasum -a 256 \"$1\"; fi | awk '{print $1}'",
-        a,
-    )?;
-    let (code, body) = res;
-    if code != 0 {
-        raise format("sha256 failed for %s", file);
-    }
-    return first_line(body);
 }
 
 fn size_of(string file) -> string {
@@ -528,6 +514,39 @@ fn cache_packaged_natives(
             Result::Err(_) => raise format("cannot move %s into place", dest),
         }
         eprintln(format("spool: cached native %s %s (%s) -> %s", package, version, filename, dest));
+    }
+    return 0;
+}
+
+/// After a native `spool build`: coil links a shared native it does not pin
+/// by name (`DT_NEEDED`, run path `$ORIGIN:$ORIGIN/lib`; the natives cache is
+/// not on the loader's path), so copy each shared row's library into `lib/`
+/// beside `exe`, where `target/<name>` finds it from any directory
+/// (spool#77). A library the exe loads by pin ignores the copy.
+fn place_linked_natives(
+    string root,
+    string exe,
+    Vec<string> rows,
+) -> Result<int, string> {
+    let dest_dir = join2(path_dirname(exe), "lib");
+    let i = 0;
+    while i < rows.len() {
+        let r = rows[i];
+        i = i + 1;
+        let src = own_native_file(root, r);
+        if src.len() == 0 {
+            continue;
+        }
+        let parts = src.split("/");
+        let dest = join2(dest_dir, parts[parts.len() - 1]);
+        ensure_dir(dest_dir)?;
+        let c: Vec<string> = Vec::new();
+        c.push(src);
+        c.push(dest);
+        if sh_run("cp -f -- \"$1\" \"$2\"", c)? != 0 {
+            raise format("cannot copy %s next to %s", src, exe);
+        }
+        eprintln(format("spool: copied native %s -> %s", native_name(r), dest));
     }
     return 0;
 }

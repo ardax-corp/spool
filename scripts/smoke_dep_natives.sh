@@ -57,27 +57,13 @@ version = "0.1.0"
 path = "./native"
 EOF
 cat > "$S/nat/src/nat.coil" <<'EOF'
-use ffi::{declare, dload, invoke};
-use ffi::types::{Int};
+extern "nat" {
+    fn nat_add(int a, int b) -> int;
+}
 
-/// a + b through libnat; -1 when the library does not load.
+/// a + b through libnat.
 fn add(int a, int b) -> int {
-    let lib = match dload("nat") {
-        Result::Ok(h) => h,
-        Result::Err(_) => {
-            return -1;
-        },
-    };
-    let f = match declare(lib, "nat_add", (Int, Int), Int) {
-        Result::Ok(v) => v,
-        Result::Err(_) => {
-            return -1;
-        },
-    };
-    return match invoke(lib, f, (a, b)) {
-        Result::Ok(v) => v,
-        Result::Err(_) => -1,
-    };
+    return nat_add(a, b);
 }
 EOF
 cat > "$S/nat/native/nat.c" <<'EOF'

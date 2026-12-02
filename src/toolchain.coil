@@ -3,8 +3,8 @@ use env::var;
 use string::format;
 use util::{join2, join3, path_exists, path_dirname, path_is_absolute, home_dir, trim_or, vec_has, tsv_field, source_stem, source_file};
 use roots::{dep_module_roots, dep_checkouts, checkout_module_root};
-use proc::{which, sh_capture, first_line};
-use manifest::{manifest_body, manifest_validate, module_roots_parse, section_string, section_bool, section_strings, trusted_deps_parse, ffi_natives_parse, native_name, native_package, native_version, native_path, native_requires, native_requires_hint, native_static, native_is_static};
+use proc::{which, sh_capture, first_line, sha256_of};
+use manifest::{manifest_body, manifest_validate, module_roots_parse, section_string, section_bool, section_strings, trusted_deps_parse, ffi_natives_parse, native_name, native_package, native_version, native_path, native_requires, native_requires_hint, native_static, native_is_static, native_trusted};
 use lock::{lock_native_parse, lock_native_pkg, lock_native_stem, lock_native_sha, lock_allow_comptime};
 use config::config_path;
 use io::file::read_text;
@@ -256,6 +256,63 @@ fn dload_flags(string manifest, string lock) -> Result<Vec<string>, string> {
         out.push("--dload-trusted");
         out.push(stems[i]);
         i = i + 1;
+    }
+    return out;
+}
+
+/// The shared library file of a project `[[ffi.native]]` row: its `path`
+/// when that is a file, else the first platform spelling of the row's stem
+/// in that directory. "" when none exists (the library is not built yet).
+fn own_native_file(string root, string r) -> string {
+    let p = abs_under(root, native_path(r));
+    if path_exists(p) {
+        let dir = match is_dir(p) {
+            Result::Ok(d) => d,
+            Result::Err(_) => true,
+        };
+        if dir == false {
+            return p;
+        }
+    }
+    let name = native_name(r);
+    let files = ["lib" + name + ".so", "lib" + name + ".dylib", name + ".dll", name + ".so", name + ".dylib"];
+    let i = 0;
+    while i < files.len() {
+        let f = join2(p, files[i]);
+        if path_exists(f) {
+            return f;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+/// `dload` flags for the project's own `[[ffi.native]]` rows (spool#76):
+/// `--dload-trusted STEM` for a row with `trusted = true`, else
+/// `--dload-pin STEM=SHA256` of the library file as it is now, hashed on each
+/// run so a rebuild never leaves a stale pin. A library that is not built yet,
+/// and a static-only row, add nothing.
+fn own_native_flags(string root, string manifest) -> Result<Vec<string>, string> {
+    let rows = ffi_natives_parse(manifest)?;
+    let out: Vec<string> = Vec::new();
+    let i = 0;
+    while i < rows.len() {
+        let r = rows[i];
+        i = i + 1;
+        if native_path(r).len() == 0 {
+            continue;
+        }
+        if native_trusted(r) {
+            out.push("--dload-trusted");
+            out.push(native_name(r));
+            continue;
+        }
+        let file = own_native_file(root, r);
+        if file.len() == 0 {
+            continue;
+        }
+        out.push("--dload-pin");
+        out.push(native_name(r) + "=" + sha256_of(file)?);
     }
     return out;
 }
@@ -652,6 +709,12 @@ fn grant_flags(string root) -> Result<Vec<string>, string> {
     i = 0;
     while i < dload.len() {
         out.push(dload[i]);
+        i = i + 1;
+    }
+    let own = own_native_flags(root, body)?;
+    i = 0;
+    while i < own.len() {
+        out.push(own[i]);
         i = i + 1;
     }
     let ct = comptime_flags(root, body)?;

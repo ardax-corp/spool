@@ -163,6 +163,8 @@ roots = ["./src"]
 #   url            # optional; https:// URL `spool download` fetches (spool only)
 #   requires       # optional; sonames the OS must provide (diagnostics only)
 #   requires_hint  # optional; install hint when a `requires` soname is missing
+#   trusted        # optional bool; true passes --dload-trusted NAME for the project's own library
+#                  # (else spool hashes the built file on each run and passes --dload-pin)
 #
 # The packaged app looks for each library in the natives cache, beside the
 # executable and in `lib/` there. `spool download` fills the cache from
@@ -199,7 +201,7 @@ roots = ["./src"]
 #   [env]           allow_exit, allow_ffi_exec
 #   [ffi]           search_paths, allow (allow_attach: ignored)
 #   [[ffi.native]]  name, version, path, static, static_url, static_sha256, link_args,
-#                   package, url, sha256, requires, requires_hint
+#                   package, url, sha256, requires, requires_hint, trusted
 #   [build]         mode
 #   [scripts]       pre_install, post_install, pre_update, post_update
 #   [dependencies]  name = { git = "…", version = "…" | "latest", rev = "…" } | { path = "…" },

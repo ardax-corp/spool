@@ -8,9 +8,9 @@ use term::eprintln;
 use text::{Searchable, Text};
 use string::format;
 use util::{join2, ensure_dir, home_dir, lines_of, path_exists, trim_or};
-use proc::{sh_capture, sh_run, scratch_file};
+use proc::{sh_capture, sh_run, scratch_file, sha256_of};
 use toolchain::env_or;
-use natives::{host_os, host_arch, sha256_of, curl_to};
+use natives::{host_os, host_arch, curl_to};
 use cli::{parse_args, opt, has, strs, strs2, strs3, no_strs, positionals};
 use io::file::read_text;
 

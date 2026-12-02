@@ -1,0 +1,107 @@
+// spool#76: a project's own `[[ffi.native]]` library is vouched for without a
+// lock row: spool hashes the file at run time (`--dload-pin STEM=SHA256`, so a
+// rebuild never leaves a stale pin) or `trusted = true` on the row passes
+// `--dload-trusted STEM`.
+use tests::assert;
+use toolchain::{own_native_flags, grant_flags};
+use manifest::{ffi_natives_parse, native_trusted};
+use util::{join2, ensure_dir};
+use env::cwd;
+use io::file::write_text;
+use text::{Joined, Searchable, Text};
+
+// sha256 of "hello\n" and of "hello2\n".
+fn hello_sha() -> string {
+    return "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
+}
+
+fn write_file(string path, string body) -> Result<int, string> {
+    return match write_text(path, body) {
+        Result::Ok(_) => 0,
+        Result::Err(_) => raise "cannot write " + path,
+    };
+}
+
+fn here() -> Result<string, string> {
+    return match cwd() {
+        Result::Ok(d) => d,
+        Result::Err(_) => raise "no cwd",
+    };
+}
+
+fn row(string extra) -> string {
+    return "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[ffi]\nsearch_paths = [\"./native\"]\nallow = [\"sum\"]\n\n[[ffi.native]]\nname = \"sum\"\nversion = \"0.1.0\"\npath = \"./native\"\n" +
+           extra;
+}
+
+fn project(string tag, string manifest, bool built) -> Result<string, string> {
+    let root = join2(here()?, "scratch/" + tag);
+    ensure_dir(join2(root, "native"))?;
+    write_file(join2(root, "coil.toml"), manifest)?;
+    if built {
+        write_file(join2(root, "native/libsum.so"), "hello\n")?;
+    }
+    return root;
+}
+
+test("a built project native is pinned by its hash at run time") {
+    let m = row("");
+    let root = project("own_pin", m, true)?;
+    let f = own_native_flags(root, m)?;
+    assert!(f.join(" ") == "--dload-pin sum=" + hello_sha());
+    // A rebuild changes the pin with the file; nothing is stored.
+    write_file(join2(root, "native/libsum.so"), "hello2\n")?;
+    let g = own_native_flags(root, m)?;
+    assert!(g.len() == 2);
+    assert!(g.join(" ") != f.join(" "));
+}
+
+test("grant_flags carries the own-native pin and the allow grant") {
+    let m = row("");
+    let root = project("own_grant", m, true)?;
+    let flags = grant_flags(root)?;
+    let f = flags.join(" ");
+    assert!(f.contains("--allow-dload sum"));
+    assert!(f.contains("--dload-pin sum=" + hello_sha()));
+}
+
+test("trusted = true on the row trusts the stem and skips hashing") {
+    let m = row("trusted = true\n");
+    let root = project("own_trusted", m, true)?;
+    let rows = ffi_natives_parse(m)?;
+    assert!(native_trusted(rows[0]));
+    let f = own_native_flags(root, m)?;
+    assert!(f.join(" ") == "--dload-trusted sum");
+}
+
+test("an unbuilt project native adds no flags") {
+    let m = row("");
+    let root = project("own_unbuilt", m, false)?;
+    let f = own_native_flags(root, m)?;
+    assert!(f.len() == 0);
+}
+
+test("a row path may name the library file itself") {
+    let m = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[[ffi.native]]\nname = \"sum\"\nversion = \"0.1.0\"\npath = \"./native/libsum.so\"\n";
+    let root = project("own_file_path", m, true)?;
+    let f = own_native_flags(root, m)?;
+    assert!(f.join(" ") == "--dload-pin sum=" + hello_sha());
+}
+
+test("trusted on an ffi.native row must be a bool") {
+    match ffi_natives_parse(row("trusted = \"yes\"\n")) {
+        Result::Ok(_) => {
+            assert!(false);
+        },
+        Result::Err(e) => {
+            assert!(e.contains("trusted must be a bool"));
+        },
+    }
+}
+
+test("static-only rows have no shared library to pin") {
+    let m = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[[ffi.native]]\nname = \"sum\"\nversion = \"0.1.0\"\nstatic = \"./vendor/libsum.a\"\n";
+    let root = project("own_static", m, false)?;
+    let f = own_native_flags(root, m)?;
+    assert!(f.len() == 0);
+}

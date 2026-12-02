@@ -63,7 +63,7 @@ grep -q "mutation score" <<<"$out" || fail "infect shows no score"
 "$SPOOL" fmt >/dev/null 2>&1 || fail "fmt"
 "$SPOOL" fmt --check >/dev/null 2>&1 || fail "fmt --check after fmt"
 
-"$SPOOL" dissect --no-source >/dev/null 2>&1 || fail "dissect defaults to [entry].file"
+"$SPOOL" dissect --fn main >/dev/null 2>&1 || fail "dissect defaults to [entry].file"
 
 printf 'quit\n' | "$SPOOL" debug --batch >/dev/null 2>&1 || fail "debug defaults to [entry].file"
 
