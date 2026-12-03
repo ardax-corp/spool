@@ -8,7 +8,7 @@ use util::{join2, path_exists, path_dirname, path_is_absolute, ensure_dir, home_
 use cli::{parse_args, opt, has, positionals, raw_args, at_most, strs, strs2, strs3, strs4, no_strs};
 use version::spool_version;
 use proc::{run_in, spawn, sh_run, sh_capture, which};
-use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, env_or, package_native_flags, packaged_shared_rows, package_mode, coil_runtime_lib};
+use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, env_or, package_native_flags, packaged_shared_rows, package_mode, build_kind, coil_runtime_lib};
 use manifest::{deps_read, dep_kind, dep_name, make_git_rev_dep, make_path_dep, deps_append, deps_remove, manifest_body, section_string, package_name_read};
 use lock::{lock_read_or_empty, lock_pkg_name, lock_add_allow_include, lock_add_allow_comptime};
 use hooks::hooks_are_off;
@@ -249,8 +249,80 @@ fn build_to(string root, string output, string opt_level, string mode) -> Result
     return 0;
 }
 
-fn default_output(string root) -> string {
-    return join2(root, "target/" + project_name(root));
+/// Where `spool build` writes for a `[package] kind`: target/<name> for an
+/// app, target/lib<name>.a (and <name>.h beside it) for a lib,
+/// target/<name>.ccoil for a module.
+fn default_output(string root, string kind) -> string {
+    let name = project_name(root);
+    if kind == "lib" {
+        return join2(root, "target/lib" + name + ".a");
+    }
+    if kind == "module" {
+        return join2(root, "target/" + name + ".ccoil");
+    }
+    return join2(root, "target/" + name);
+}
+
+/// `[package] kind = "lib"`: the program as a static library with the
+/// runtime inside and its C header beside it (`coil package --emit lib`),
+/// for a host to link. Static natives go in with `--link-static`; their
+/// `link_args` belong to the host's own link, so they are printed.
+fn build_lib(string root, string output, string opt_level) -> Result<int, string> {
+    ensure_installed(root)?;
+    let entry = entry_of(root)?;
+    ensure_dir(path_dirname(output))?;
+    let argv = strs("package");
+    argv.push("--emit");
+    argv.push("lib");
+    argv = push_all(argv, compile_flags(root)?);
+    argv = push_all(argv, package_native_flags(root, "native")?);
+    let link = package_link_flags(root, "native")?;
+    let host_args: Vec<string> = Vec::new();
+    let i = 0;
+    while i + 1 < link.len() {
+        if link[i] == "--link-arg" {
+            host_args.push(link[i + 1]);
+        } else {
+            argv.push(link[i]);
+            argv.push(link[i + 1]);
+        }
+        i = i + 2;
+    }
+    if opt_level.len() > 0 {
+        argv.push("-O");
+        argv.push(opt_level);
+    }
+    argv.push("-o");
+    argv.push(output);
+    argv.push(entry);
+    let code = coil_in(root, argv)?;
+    if code != 0 {
+        raise format("build failed (coil exit %i)", code);
+    }
+    place_linked_natives(root, output, packaged_shared_rows(root, "native")?)?;
+    if host_args.len() > 0 {
+        say("link the host with these too: " + host_args.join(" "));
+    }
+    return 0;
+}
+
+/// `[package] kind = "module"`: the program as a `.ccoil` archive that a
+/// host loads on the JIT (`coil_runtime_load`) and reloads after a rebuild.
+/// A loaded program loads no native library yet, so natives are not built.
+fn build_module(string root, string output) -> Result<int, string> {
+    ensure_installed(root)?;
+    let entry = entry_of(root)?;
+    ensure_dir(path_dirname(output))?;
+    let argv = strs("compile");
+    argv = push_all(argv, compile_flags(root)?);
+    argv.push("-o");
+    argv.push(output);
+    argv.push(entry);
+    let code = coil_in(root, argv)?;
+    if code != 0 {
+        raise format("build failed (coil exit %i)", code);
+    }
+    return 0;
 }
 
 /// "jit" for `--jit`, "native" for `--native`, else "" (the manifest decides).
@@ -271,18 +343,29 @@ fn cmd_build(Vec<string> rest) -> Result<int, string> {
     let p = parse_args(rest, strs4("-o", "--output", "-O", "--opt-level"), strs2("--jit", "--native"))?;
     at_most(positionals(p), 0, "spool build [-o PATH] [-O LEVEL] [--jit | --native]")?;
     let root = find_project()?;
+    let kind = build_kind(root)?;
     let o = opt(p, "-o");
     if o.len() == 0 {
         o = opt(p, "--output");
     }
     if o.len() == 0 {
-        o = default_output(root);
+        o = default_output(root, kind);
     }
     let lvl = opt(p, "-O");
     if lvl.len() == 0 {
         lvl = opt(p, "--opt-level");
     }
-    build_to(root, o, lvl, package_mode(root, mode_flag(p)?)?)?;
+    let mode = mode_flag(p)?;
+    if kind != "app" && mode.len() > 0 {
+        raise format("--jit and --native choose how an app is packaged; a %s is built one way", kind);
+    }
+    if kind == "lib" {
+        build_lib(root, o, lvl)?;
+    } else if kind == "module" {
+        build_module(root, o)?;
+    } else {
+        build_to(root, o, lvl, package_mode(root, mode)?)?;
+    }
     say("built " + o);
     return 0;
 }
@@ -290,7 +373,11 @@ fn cmd_build(Vec<string> rest) -> Result<int, string> {
 fn cmd_run(Vec<string> rest) -> Result<int, string> {
     let p = parse_args(rest, strs2("-O", "--opt-level"), strs2("--jit", "--native"))?;
     let root = find_project()?;
-    let o = default_output(root);
+    let kind = build_kind(root)?;
+    if kind != "app" {
+        raise format("a [package] kind = \"%s\" project has no program to run; `spool build` writes %s for a host", kind, default_output(root, kind));
+    }
+    let o = default_output(root, kind);
     let lvl = opt(p, "-O");
     if lvl.len() == 0 {
         lvl = opt(p, "--opt-level");

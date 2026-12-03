@@ -190,7 +190,7 @@ way the library resolves them itself.
 | Command | What it does |
 |---|---|
 | `new <name> [--lib] [--no-git]` / `init` | scaffold `coil.toml`, `src/`, `tests/`, `.gitignore` (and `git init`) |
-| `build [-o PATH] [-O LEVEL] [--jit \| --native]` | `coil package` of `[entry].file` (default `src/main.coil`) into `target/<name>`: a native executable, or the JIT runner with `--jit` (see [Packaging mode](#packaging-mode)); the shared natives it pins go into the natives cache |
+| `build [-o PATH] [-O LEVEL] [--jit \| --native]` | `coil package` of `[entry].file` (default `src/main.coil`) into `target/<name>`: a native executable, or the JIT runner with `--jit` (see [Packaging mode](#packaging-mode)); the shared natives it pins go into the natives cache. A `lib` or `module` project builds for a host instead (see [Embedding](#embedding)) |
 | `run [-O LEVEL] [--jit \| --native] [-- ARGS]` | build, then exec `target/<name>` with ARGS and its exit code |
 | `check` | `coil compile` without packaging |
 | `clean [--all]` | remove `target/` (`--all`: also `.spool/`) |
@@ -539,6 +539,34 @@ link_args = ["-lSDL2", "-lm"]    # the archive's own libraries, after it
     before running coil.
 - Native builds are for the host only, and the executable still links libc,
   libdl and pthread dynamically.
+
+## Embedding
+
+`[package] kind` says what `spool build` makes:
+
+| `kind` | `spool build` writes | For |
+|---|---|---|
+| `"app"` (default) | `target/<name>`, an executable | running it |
+| `"lib"` | `target/lib<name>.a` and `target/<name>.h` (`coil package --emit lib`) | a C or C++ host that links Coil into itself |
+| `"module"` | `target/<name>.ccoil` (`coil compile`) | a host that loads the program on the JIT (`coil_runtime_load`) and reloads it after a rebuild |
+
+```toml
+[package]
+name = "game"
+version = "0.1.0"
+kind = "lib"
+
+[entry]
+file = "src/game.coil"   # its `extern fn`s are the C API; no `main` needed
+```
+
+A `lib` has the runtime inside the archive. `spool build` prints the host's
+link line (the archive and the system libraries it needs); a static native is
+linked into the archive, and the `link_args` of its row are printed for the
+host's link. Shared natives are copied to `target/lib`. A `module` loads no
+native library yet. Neither has a program for `spool run`, and neither takes
+`--jit` / `--native`. The C API is in the coil docs' "Embedding Coil" page
+(`/docs/language/host-natives`).
 
 ## Engine range
 

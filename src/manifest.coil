@@ -617,7 +617,7 @@ fn section_strings(string body, string section, string key) -> Result<Vec<string
 /// `[dependencies]` and `[scripts]` entries are checked by their parsers.
 fn manifest_section_keys(string section) -> string {
     if section == "package" {
-        return ",name,version,coil,include,";
+        return ",name,version,coil,include,kind,";
     }
     if section == "module" {
         return ",roots,";
