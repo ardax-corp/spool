@@ -601,6 +601,22 @@ fn package_mode(string root, string cli) -> Result<string, string> {
     return m;
 }
 
+/// What `spool build` makes, from `[package] kind`: "app" (default; an
+/// executable with `main`), "lib" (`coil package --emit lib`: a static
+/// library and its C header, for a host to link) or "module" (a `.ccoil`
+/// archive a host loads with `coil_runtime_load`).
+fn build_kind(string root) -> Result<string, string> {
+    let body = manifest_body(join2(root, "coil.toml"))?;
+    let k = section_string(body, "package", "kind")?;
+    if k.len() == 0 {
+        return "app";
+    }
+    if k != "app" && k != "lib" && k != "module" {
+        raise format("[package] kind must be \"app\", \"lib\" or \"module\", got \"%s\"", k);
+    }
+    return k;
+}
+
 /// The package_native_rows a `mode` package loads at run time: in native
 /// mode the rows without a static archive; in jit mode every row, which
 /// then needs a shared library `path`.
