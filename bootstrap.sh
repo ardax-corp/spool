@@ -23,8 +23,7 @@ OUT="$OUT_DIR/spool"
 
 COIL_MIN_VERSION="${COIL_MIN_VERSION:-0.1.0}"
 COIL_LANG_REPO="${COIL_LANG_REPO:-https://github.com/ardax-corp/coil-lang.git}"
-# feature/native has the AOT `coil package` (libcoil_rt.a) that `spool build` needs.
-COIL_LANG_REF="${COIL_LANG_REF:-feature/native}"
+COIL_LANG_REF="${COIL_LANG_REF:-main}"
 # `pinned DEP KEY`: the `git` or `rev` value of DEP in spool's coil.toml.
 pinned() {
   sed -n "s/^$1 = .*$2 = \"\\([^\"]*\\)\".*/\\1/p" "$ROOT/coil.toml"

@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, feature/native]
+    branches: [main]
   pull_request:
-    branches: [main, feature/native]
+    branches: [main]
 
 # A new push to a pull request cancels that PR's older runs. Runs on the
 # default branch are never cancelled once started.
@@ -39,18 +39,11 @@ jobs:
       # rebuilt after every green coil-lang CI run). Only when that release is
       # unavailable does bootstrap build coil-lang main from source, which is
       # what the Rust toolchain and the cache above are for.
-      # feature/native needs the AOT `coil package` of coil-lang feature/native
-      # (not in the edge snapshot of main yet): build it from source there.
       - name: Find coil (edge)
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          BASE_REF: ${{ github.base_ref || github.ref_name }}
         run: |
-          if [ "$BASE_REF" = feature/native ]; then
-            coil="$(./bootstrap.sh --from-source --coil-only)"
-          else
-            coil="$(./bootstrap.sh --channel edge --coil-only)"
-          fi
+          coil="$(./bootstrap.sh --channel edge --coil-only)"
           echo "COIL=$coil" >> "$GITHUB_ENV"
 
       # Packages target/spool with that coil ($COIL is tried first).

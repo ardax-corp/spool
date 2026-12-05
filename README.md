@@ -111,9 +111,8 @@ git clone https://github.com/ardax-corp/spool.git && cd spool
 
 Without a coil release for your platform (or with `--from-source`), it
 builds coil from source, which needs `cargo`, libffi and pcre2 dev files.
-On the `feature/native` branch the default `COIL_LANG_REF` is coil-lang
-`feature/native` too: `spool build` makes an AOT executable, which needs
-`libcoil_rt.a` beside coil. A source build also builds it
+`spool build` makes an AOT executable, which needs `libcoil_rt.a` beside
+coil. A source build also builds it
 (`scripts/build_runtime.sh`, which wants `rustup component add rust-src`, and
 falls back to a plain build); `--install` copies it next to `~/.coil/bin/coil`.
 A coil without it still bootstraps spool as the JIT runner (`--no-aot`).
@@ -129,7 +128,7 @@ A coil without it still bootstraps spool as the JIT runner (`--no-aot`).
 2. If none qualifies, it downloads the coil-lang GitHub release asset
    `coil-<triple>.tar.gz` of the chosen channel (see below), when one exists.
    When the release lists a `SHA256SUMS`, the archive is checked against it.
-3. If there is no release either, it builds coil-lang `$COIL_LANG_REF` (`feature/native` here) from source into
+3. If there is no release either, it builds coil-lang `$COIL_LANG_REF` (`main` by default) from source into
    `.bootstrap/coil-lang` (needs `cargo`, libffi and pcre2 dev files).
 4. Fetches coil-stdlib, coil-toml and coil-json (at the `rev`s
    pinned in this repo's `coil.toml`) into `.bootstrap/`. Pass `--use-siblings`
