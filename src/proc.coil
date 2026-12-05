@@ -113,3 +113,18 @@ fn which(string program) -> string {
         Result::Err(_) => "",
     };
 }
+
+/// sha256 (lowercase hex) of `file`, via sha256sum or shasum.
+fn sha256_of(string file) -> Result<string, string> {
+    let a: Vec<string> = Vec::new();
+    a.push(file);
+    let res = sh_capture(
+        "if command -v sha256sum >/dev/null 2>&1; then sha256sum \"$1\"; else shasum -a 256 \"$1\"; fi | awk '{print $1}'",
+        a,
+    )?;
+    let (code, body) = res;
+    if code != 0 {
+        raise format("sha256 failed for %s", file);
+    }
+    return first_line(body);
+}

@@ -428,6 +428,12 @@ build_coil_from_source() {
   # coil-lsp, coil-debug, coil-dissect) and the coil-embed packaging runner.
   ( cd "$src" && cargo build --release ) >&2 \
     || die "cargo build failed in $src"
+  # libcoil_rt.a, which an AOT `coil package` links (the small build needs
+  # rust-src; without it fall back to the plain one).
+  if [[ -f "$src/scripts/build_runtime.sh" ]]; then
+    ( cd "$src" && sh scripts/build_runtime.sh || COIL_RT_PLAIN=1 sh scripts/build_runtime.sh ) >&2 \
+      || say "warning: could not build libcoil_rt.a; spool packages the JIT runner (--no-aot)"
+  fi
   local bin="$src/target/release/coil"
   coil_is_valid "$bin" || die "freshly built coil at $bin is not usable"
   printf '%s\n' "$bin"
@@ -485,6 +491,18 @@ say "coil-stdlib: $STDLIB_DIR ($(git -C "$STDLIB_DIR" rev-parse --short HEAD 2>/
 say "coil-toml:   $TOML_DIR ($(git -C "$TOML_DIR" rev-parse --short HEAD 2>/dev/null || echo local))"
 say "coil-json:   $JSON_DIR ($(git -C "$JSON_DIR" rev-parse --short HEAD 2>/dev/null || echo local))"
 
+# `--no-aot` when this coil has no native runtime to link (a release without
+# libcoil_rt.a beside it), so bootstrap still packages the JIT runner.
+aot_flags() {
+  local bin="$1"
+  [[ -n "${COIL_RT_LIB:-}" && -f "$COIL_RT_LIB" ]] && return 0
+  [[ -f "$(dirname "$(readlink -f "$bin")")/libcoil_rt.a" ]] && return 0
+  if "$bin" package --help 2>&1 | grep -q -- '--no-aot'; then
+    say "no libcoil_rt.a beside $bin: packaging the JIT runner (--no-aot)"
+    printf '%s\n' --no-aot
+  fi
+}
+
 mkdir -p "$OUT_DIR"
 say "packaging $OUT"
 ( cd "$ROOT" && "$COIL_BIN" package \
@@ -492,7 +510,7 @@ say "packaging $OUT"
     --root "$STDLIB_DIR/src" \
     --root "$TOML_DIR/src" \
     --root "$JSON_DIR/src" \
-    --allow-exec --allow-exit $(cap_flags "$COIL_BIN") \
+    --allow-exec --allow-exit $(cap_flags "$COIL_BIN") $(aot_flags "$COIL_BIN") \
     -o "$OUT" spool.coil ) \
   || die "coil package failed"
 
@@ -515,6 +533,9 @@ if [[ -n "$INSTALL_DIR" ]]; then
         bin="$(dirname "$COIL_BIN")/$tool"
         [[ -x "$bin" ]] && install -m 0755 "$bin" "$COIL_HOME/bin/$tool"
       done
+      # The native runtime an AOT `coil package` links, beside coil.
+      [[ -f "$(dirname "$COIL_BIN")/libcoil_rt.a" ]] \
+        && install -m 0644 "$(dirname "$COIL_BIN")/libcoil_rt.a" "$COIL_HOME/bin/libcoil_rt.a"
       say "installed $COIL_HOME/bin/coil"
       ;;
   esac

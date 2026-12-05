@@ -111,6 +111,11 @@ git clone https://github.com/ardax-corp/spool.git && cd spool
 
 Without a coil release for your platform (or with `--from-source`), it
 builds coil from source, which needs `cargo`, libffi and pcre2 dev files.
+`spool build` makes an AOT executable, which needs `libcoil_rt.a` beside
+coil. A source build also builds it
+(`scripts/build_runtime.sh`, which wants `rustup component add rust-src`, and
+falls back to a plain build); `--install` copies it next to `~/.coil/bin/coil`.
+A coil without it still bootstraps spool as the JIT runner (`--no-aot`).
 
 `bootstrap.sh` does this:
 
@@ -123,7 +128,7 @@ builds coil from source, which needs `cargo`, libffi and pcre2 dev files.
 2. If none qualifies, it downloads the coil-lang GitHub release asset
    `coil-<triple>.tar.gz` of the chosen channel (see below), when one exists.
    When the release lists a `SHA256SUMS`, the archive is checked against it.
-3. If there is no release either, it builds coil-lang `main` from source into
+3. If there is no release either, it builds coil-lang `$COIL_LANG_REF` (`main` by default) from source into
    `.bootstrap/coil-lang` (needs `cargo`, libffi and pcre2 dev files).
 4. Fetches coil-stdlib, coil-toml and coil-json (at the `rev`s
    pinned in this repo's `coil.toml`) into `.bootstrap/`. Pass `--use-siblings`
@@ -184,8 +189,8 @@ way the library resolves them itself.
 | Command | What it does |
 |---|---|
 | `new <name> [--lib] [--no-git]` / `init` | scaffold `coil.toml`, `src/`, `tests/`, `.gitignore` (and `git init`) |
-| `build [-o PATH] [-O LEVEL]` | `coil package` of `[entry].file` (default `src/main.coil`) into `target/<name>`; the natives it pins go into the natives cache |
-| `run [-O LEVEL] [-- ARGS]` | build, then exec `target/<name>` with ARGS and its exit code |
+| `build [-o PATH] [-O LEVEL] [--jit \| --native]` | `coil package` of `[entry].file` (default `src/main.coil`) into `target/<name>`: a native executable, or the JIT runner with `--jit` (see [Packaging mode](#packaging-mode)); the shared natives it pins go into the natives cache. A `lib` or `module` project builds for a host instead (see [Embedding](#embedding)) |
+| `run [-O LEVEL] [--jit \| --native] [-- ARGS]` | build, then exec `target/<name>` with ARGS and its exit code |
 | `check` | `coil compile` without packaging |
 | `clean [--all]` | remove `target/` (`--all`: also `.spool/`) |
 | `test [PATH] [FLAGS]` | `coil test` (default `./tests`): `--coverage`, `--seed N`, `-j N`, `--fail-fast`, … |
@@ -193,7 +198,7 @@ way the library resolves them itself.
 | `infect [PATH] [FLAGS]` | mutation testing (`coil mutate`): `--files GLOB`, `--operators`, `--min-score P`, `--json`, … |
 | `fmt [--check] [PATHS]` | `coil fmt` (default `src tests`) |
 | `debug [FILE] [FLAGS]` | `coil debug` on `[entry].file` (`--dap` for an IDE adapter) |
-| `dissect [FILE] [FLAGS]` | `coil dissect` of `[entry].file` (`--fn`, `--il`, `--ast`, …) |
+| `dissect [FILE] [FLAGS]` | `coil dissect` of `[entry].file` (`--fn`, `--hir`, `--ast`, …) |
 | `lsp` | `coil lsp` on stdio, started from the project root |
 | `coil [ARGS]` | plain `coil ARGS` from the project root (no flags added) |
 | `install [--locked] [--with-natives]` | fetch, resolve, prune and link dependencies |
@@ -203,12 +208,12 @@ way the library resolves them itself.
 | `update [name]` | re-resolve to the newest allowed versions (moves `rev` branches and `latest`) |
 | `tree` | print the dependency graph |
 | `outdated` | locked vs newest compatible vs newest tag (`latest`: locked sha vs the current tip) |
-| `download [EXE]` | fetch FFI natives for the project or a packaged EXE |
+| `download [EXE]` | fetch FFI natives for the project (shared libraries and prebuilt static archives) or a packaged EXE |
 | `allow-include <name>` | allow a dependency's include-hook |
 | `allow-comptime <name>` | let a dependency's compile-time code use its own `[comptime]` grants |
-| `doctor` | check coil, stdlib, git, sh, curl, cache and project roots |
+| `doctor` | check coil, its native runtime (`libcoil_rt.a`), `cc`, stdlib, git, sh, curl, cache and project roots |
 | `cache dir` / `cache clean` | show or clear the shared git cache |
-| `cache gc [--dry-run]` | remove cached checkouts and clones no known project's `coil.lock` uses (see [Cache](#cache)) |
+| `cache gc [--dry-run]` | remove cached checkouts and clones no known project's `coil.lock` uses, and prebuilt static natives none declares (see [Cache](#cache)) |
 
 Commands that compile (`build`, `run`, `check`, `test`, `infect`, `debug`,
 `dissect`) run `install` first when dependencies are declared but
@@ -266,10 +271,12 @@ spool runs `coil` from the project root with:
 - `--root <checkout>/src` for each linked dependency, after the stdlib (see
   [Linking](#linking))
 - grants the manifest records: `[permissions]` (`read`, `write`, `net`,
-  `env`, `exec`, `exit`, `attach` set to `true` give `--allow-<name>`, and
+  `env`, `exec`, `exit` set to `true` give `--allow-<name>`, and
   `all = true` gives `--allow-all`), the older `[env]
-  allow_exit/allow_ffi_exec` and `[ffi] allow_attach`, `[ffi]
-  allow` (`--allow-dload`), and `[ffi] search_paths` (`--ffi-search-path`)
+  allow_exit/allow_ffi_exec`, `[ffi] allow` (`--allow-dload`), and `[ffi]
+  search_paths` (`--ffi-search-path`). `[permissions] attach` and `[ffi]
+  allow_attach` are accepted and ignored with a note: `Stream.attach` is gone,
+  and streams are `io::Read` / `io::Write` values
 - `--ffi-search-path` for each linked dependency's own `[ffi] search_paths`,
   after the project's (see [Dependency natives](#dependency-natives))
 - `dload` integrity, which coil no longer reads from `coil.toml` /
@@ -280,6 +287,12 @@ spool runs `coil` from the project root with:
   - `--dload-trusted STEM` for each `trusted = true` dependency: its name,
     the name without `coil-` (`coil-crypto` → `crypto`), and the lock's
     native stems for it
+  - for the project's own `[[ffi.native]]` rows (no lock row exists for
+    them): `--dload-trusted NAME` when the row sets `trusted = true`, else
+    `--dload-pin NAME=SHA256` of the library file spool finds under the row's
+    `path` (a file, or a directory holding `lib<name>.so` / `.dylib` /
+    `<name>.dll`), hashed on every run, so a rebuild never leaves a stale
+    pin. A library that is not built yet adds nothing.
 - compile-time grants (see [Compile-time grants](#compile-time-grants)):
   `--comptime-read/-write/-env/-net` for the project's `[comptime]`
   keys, `--comptime-cache <project>/.comptime` (or `[comptime] cache`), and
@@ -287,10 +300,13 @@ spool runs `coil` from the project root with:
   modules (`--comptime-env gen=TOKEN`)
 - `coil package` (`spool build` / `run`) and `coil natives dump` also get
   one `--ffi-native name=…,version=…,path=…[,package=…][,requires=a;b][,requires-hint=…]`
-  per `[[ffi.native]]` row (`path` made absolute, `,` in a value escaped as
-  `\,`). `coil package` also gets each linked dependency's rows (see
+  per `[[ffi.native]]` row with a `path` (made absolute, `,` in a value
+  escaped as `\,`). `coil package` also gets each linked dependency's rows (see
   [Dependency natives](#dependency-natives)); `coil natives dump` gets the
-  project's only
+  project's only. A native build passes a row with `static` as
+  `--link-static STEM=PATH` (plus one `--link-arg` per `link_args` item)
+  instead of `--ffi-native`; a `jit` build passes `--no-aot` (see
+  [Packaging mode](#packaging-mode))
 
 `coil.toml.example` lists every key spool reads.
 
@@ -449,6 +465,10 @@ behind `.spool/deps/<name>`), never against the consumer:
   where a packaged exe looks first. `target/<name>` then runs from any
   directory with no `spool download` and no URL. An entry already there with
   the right sha256 is left alone.
+- a native (AOT) build also copies each shared native into `lib/` beside the
+  exe (`target/lib/`): coil links an AOT exe's shared natives by name, and the
+  loader looks beside the exe and in its `lib/`, not in the natives cache.
+  Copy `target/` as a whole to move the exe.
 
 These paths only locate files. Loading one still needs the consumer's
 `[ffi] allow` and a pin or `trusted = true`.
@@ -458,6 +478,94 @@ tree id ignores untracked files (`make -C "$(dirname "$(readlink -f
 .spool/deps/tls)")/native" artifact` for coil-tls), or point the project's own
 `[ffi] search_paths` at a sibling build. Until then, `spool build` fails with
 coil's `expected library at <checkout>/native/libtls.so`.
+
+## Packaging mode
+
+`spool build` and `spool run` make one of two kinds of executable:
+
+- **native** (the default): `coil package` compiles the program to machine
+  code and links it with coil's runtime (`libcoil_rt.a`, beside `coil`) using
+  the host C compiler (`cc`, or `$CC`). It builds for the host only. When the
+  host cannot link one, coil warns and packages the JIT runner instead.
+- **jit**: the JIT runner with the compiled program inside (`coil package
+  --no-aot`). It compiles to machine code when it starts and needs no linker.
+
+`[build] mode = "native"` or `"jit"` in `coil.toml` sets the project's mode;
+`--native` or `--jit` on `spool build` / `spool run` overrides it for one
+build. `spool doctor` reports whether the runtime and `cc` are there.
+
+### Static natives
+
+A native executable can link a native library into itself instead of
+loading a shared library at run time. Give the `[[ffi.native]]` row a
+`static` archive, relative to the package that declares it (the project, or
+the dependency's checkout):
+
+```toml
+[[ffi.native]]
+name = "sdl"                     # the extern "sdl" block's stem
+version = "0.1.0"
+path = "./native"                # libsdl.so, for `jit` builds and spool test
+static = "./native/libsdl.a"     # linked into native builds
+link_args = ["-lSDL2", "-lm"]    # the archive's own libraries, after it
+```
+
+- A native build passes `--link-static sdl=<abs>/native/libsdl.a` and each
+  `link_args` item as `--link-arg`, and no `--ffi-native` for that stem: its
+  functions resolve from the executable, with nothing in the natives cache
+  and no file to ship. `[ffi] allow` (the `--allow-dload` grant) is still
+  needed.
+- A JIT build ignores `static` and `link_args` and loads the shared library at
+  `path`. A row with `static` and no `path` builds natively only; a `jit` build
+  of it fails and says so.
+- coil links only the functions an `extern "STEM"` block declares. A library
+  reached only through `dload("STEM")` is not linked statically; keep it
+  shared.
+- The archive comes from one of two places, prebuilt first:
+  - `static_url = "https://…/{target}/libsdl.a"` with its `static_sha256`
+    (required: coil pins no linked archive, so this hash is its only check).
+    `{target}` is the host triple (`x86_64-unknown-linux-gnu`,
+    `x86_64-unknown-linux-musl`, `aarch64-apple-darwin`, …). spool fetches it
+    once into `~/.coil/natives/static/<package>/<version>/<sha256_16>/lib<name>.a`
+    and links it from there. `spool download` (and `spool install
+    --with-natives`) fetches every one the project and its dependencies
+    declare ahead of time, so the build needs no network; otherwise the
+    build fetches it. An entry whose sha256 no longer matches is fetched
+    again, never linked. `spool cache gc` removes the ones no project declares
+    (see [Cache](#cache)).
+  - `static`, a file in the declaring checkout that its build script (or
+    `make`) produces, as for shared natives below. spool checks it exists
+    before running coil.
+- Native builds are for the host only, and the executable still links libc,
+  libdl and pthread dynamically.
+
+## Embedding
+
+`[package] kind` says what `spool build` makes:
+
+| `kind` | `spool build` writes | For |
+|---|---|---|
+| `"app"` (default) | `target/<name>`, an executable | running it |
+| `"lib"` | `target/lib<name>.a` and `target/<name>.h` (`coil package --emit lib`) | a C or C++ host that links Coil into itself |
+| `"module"` | `target/<name>.ccoil` (`coil compile`) | a host that loads the program on the JIT (`coil_runtime_load`) and reloads it after a rebuild |
+
+```toml
+[package]
+name = "game"
+version = "0.1.0"
+kind = "lib"
+
+[entry]
+file = "src/game.coil"   # its `extern fn`s are the C API; no `main` needed
+```
+
+A `lib` has the runtime inside the archive. `spool build` prints the host's
+link line (the archive and the system libraries it needs); a static native is
+linked into the archive, and the `link_args` of its row are printed for the
+host's link. Shared natives are copied to `target/lib`. A `module` loads no
+native library yet. Neither has a program for `spool run`, and neither takes
+`--jit` / `--native`. The C API is in the coil docs' "Embedding Coil" page
+(`/docs/language/host-natives`).
 
 ## Engine range
 
@@ -746,6 +854,13 @@ clone whose lock is held is kept, so an install in progress is safe. A
 project spool has not run in since recording began is unknown to gc; if its
 checkouts go, `spool install` there fetches them again. `spool cache clean`
 removes everything, including checkouts other projects link to.
+
+gc also prunes prebuilt static natives (`~/.coil/natives/static`, see
+[Static natives](#static-natives)): it keeps each entry a recorded project or
+its linked dependencies declare with `static_url`, plus anything inside the
+grace period, and removes the rest. When a recorded project's natives cannot
+be read (a broken `coil.toml`, or dependencies not installed), it keeps every
+static entry and says which project stopped it.
 
 ## Private git
 

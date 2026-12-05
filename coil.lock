@@ -8,23 +8,23 @@
 name = 'json'
 git = 'https://github.com/ardax-corp/coil-json.git'
 tag = ''
-ref = 'b39175852e270c0bd3cd0c0a48b50de0b08c9f61'
-rev = 'b39175852e270c0bd3cd0c0a48b50de0b08c9f61'
-content_hash = '8e8e9268b91c42c1807d7b35f286f14f8ed0caa3'
+ref = '0764f9c0c8122be182fc10b8401d3d69e46a7cbc'
+rev = '0764f9c0c8122be182fc10b8401d3d69e46a7cbc'
+content_hash = '19a96be04dd302f7f7ff3d81cd817cc470da5188'
 
 [[package]]
 name = 'stdlib'
 git = 'https://github.com/ardax-corp/coil-stdlib.git'
 tag = ''
-ref = '861c7aeb486ced606d1bcfb819f42cb6f6934441'
-rev = '861c7aeb486ced606d1bcfb819f42cb6f6934441'
-content_hash = 'fac29e6fbf9d561656bfaac0c64b8d9f7c8b5f4b'
+ref = 'c40bfae5c8365e4f259e9293f705ad9411cd6bf7'
+rev = 'c40bfae5c8365e4f259e9293f705ad9411cd6bf7'
+content_hash = 'fcda007229ccdeca88793f0937ee1215ab9b49d2'
 
 [[package]]
 name = 'toml'
 git = 'https://github.com/ardax-corp/coil-toml.git'
 tag = ''
-ref = '5a78481a2ac2fee18f0738b3fc88b43e44b20c2b'
-rev = '5a78481a2ac2fee18f0738b3fc88b43e44b20c2b'
-content_hash = '713630e65dfeb975e4f3c6eafb6f3724efeffc03'
+ref = '8ec6442e72de69c3cf626cb3097c0f8a28cdbcc1'
+rev = '8ec6442e72de69c3cf626cb3097c0f8a28cdbcc1'
+content_hash = '825bde1662ee9bbc87d479eb12dc74ef243362b4'
 
