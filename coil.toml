@@ -21,8 +21,8 @@ exec = true
 
 [dependencies]
 # There is no global stdlib: spool builds against this pin (bootstrap.sh too).
-stdlib = { git = "https://github.com/ardax-corp/coil-stdlib.git", rev = "c40bfae5c8365e4f259e9293f705ad9411cd6bf7" }
+stdlib = { git = "https://github.com/ardax-corp/coil-stdlib.git", rev = "597d093c9d316048b9e3587e828ef391006555b1" }
 # coil-toml has no release tags yet; pin a commit that builds without prelude::math floats (coil-toml#13).
-toml = { git = "https://github.com/ardax-corp/coil-toml.git", rev = "8ec6442e72de69c3cf626cb3097c0f8a28cdbcc1" }
+toml = { git = "https://github.com/ardax-corp/coil-toml.git", rev = "ab540479e25b092e5b90ae66a174946e6c7836c4" }
 # Read API (get/at/as_*) for coil test/mutate --json events: ardax-corp/coil-json#10.
-json = { git = "https://github.com/ardax-corp/coil-json.git", rev = "0764f9c0c8122be182fc10b8401d3d69e46a7cbc" }
+json = { git = "https://github.com/ardax-corp/coil-json.git", rev = "08aaef4ced0cbc74105e1ec6a371a670e95cb56c" }
