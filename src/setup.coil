@@ -1,18 +1,26 @@
-// `spool setup`: fetch a coil toolkit into ~/.coil (or $COIL_HOME), where
-// spool looks for it. It is what `bootstrap.sh --install` does for coil,
-// driven by the downloaded spool binary. The coil archive comes from a
-// coil-lang GitHub release (`stable`, `edge` or a tag) and must match the
-// release's SHA256SUMS. There is no global stdlib: every project declares
-// its own under [dependencies].
-use term::eprintln;
+// `spool setup` and `spool self-update`: one downloaded `spool` binary
+// installs the rest. setup fetches a coil toolkit into ~/.coil/bin (or
+// $COIL_HOME), copies spool itself next to it and says how to put that on
+// PATH; self-update brings coil and spool to the newest build of their
+// channel. Archives come from the coil-lang and spool GitHub releases
+// (`stable`, `edge` or a tag), must match the release's SHA256SUMS, and are
+// downloaded, checked and unpacked by spool itself (src/fetch.coil,
+// src/sha256.coil, src/untar.coil): no curl, tar or sha256sum. There is no
+// global stdlib: every project declares its own under [dependencies].
+use term::{eprintln, println};
 use text::{Searchable, Text};
 use string::format;
-use util::{join2, ensure_dir, home_dir, lines_of, path_exists, trim_or};
-use proc::{sh_capture, sh_run, scratch_file, sha256_of};
+use env::{args};
+use util::{join2, ensure_dir, home_dir, lines_of, path_exists, path_dirname, trim_or};
+use proc::{spawn, scratch_file, sh_capture, first_line};
 use toolchain::env_or;
-use natives::{host_os, host_arch, curl_to};
-use cli::{parse_args, opt, has, strs, strs2, strs3, no_strs, positionals};
-use io::file::read_text;
+use natives::{host_os, host_arch};
+use argv::{parse_args, opt, has, strs, strs2, strs3, no_strs, positionals};
+use io::file::{read_text, write_text};
+use io::fs::{list_dir, realpath, rename, remove_dir_all, remove_file, copy, is_file};
+use fetch::{download, fetch_text};
+use untar::{extract_tar_gz, Entry};
+use doctor::{Section, section};
 
 fn say(string msg) {
     eprintln("spool: " + msg);
@@ -90,73 +98,23 @@ fn coil_home() -> Result<string, string> {
     return join2(home_dir()?, ".coil");
 }
 
+/// Whether this Linux uses musl: its dynamic loader is `ld-musl-*`.
 fn host_is_musl() -> bool {
-    return match sh_capture("ldd --version 2>&1 | grep -qi musl && echo musl", no_strs()) {
-        Result::Ok(res) => {
-            let (code, body) = res;
-            return trim_or(body) == "musl";
-        },
-        Result::Err(_) => false,
-    };
+    for dir in strs2("/lib", "/usr/lib") {
+        let names = match list_dir(dir) {
+            Result::Ok(v) => v,
+            Result::Err(_) => no_strs(),
+        };
+        for n in names {
+            if n.starts_with("ld-musl-") {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
-/// Download `asset` from `base` into `tmp`, check it against the release's
-/// SHA256SUMS, and unpack it as `home/bin`.
-fn fetch_coil(
-    string tmp,
-    string home,
-    string base,
-    string asset,
-    string channel,
-) -> Result<int, string> {
-    let archive = join2(tmp, asset);
-    let sums = join2(tmp, "SHA256SUMS");
-    say(format("downloading %s/%s", base, asset));
-    match curl_to(archive, base + "/" + asset) {
-        Result::Ok(_) => 0,
-        Result::Err(e) => raise format(
-            "%s (does the %s release have %s? `--channel edge` is the rolling snapshot)",
-            e,
-            channel,
-            asset,
-        ),
-    }
-    curl_to(sums, base + "/SHA256SUMS")?;
-    let want = listed_sum(read_or_raise(sums)?, asset);
-    if want.len() == 0 {
-        raise format("the %s release's SHA256SUMS does not list %s", channel, asset);
-    }
-    let have = sha256_of(archive)?;
-    if have != want {
-        raise format("checksum mismatch for %s (want %s, got %s)", asset, want, have);
-    }
-    say("checksum ok");
-    // Unpack next to bin/, then swap it in: a failed unpack leaves the old
-    // toolkit. The helpers (coil-fmt, coil-test, ...) stay next to coil.
-    let code = sh_run(
-        "set -e; rm -rf \"$2/bin.new\"; mkdir -p \"$2/bin.new\"; tar -xzf \"$1\" -C \"$2/bin.new\" --strip-components=1; \"$2/bin.new/coil\" --version >/dev/null; rm -rf \"$2/bin\"; mv \"$2/bin.new\" \"$2/bin\"",
-        strs2(archive, home),
-    )?;
-    if code != 0 {
-        raise format("could not unpack %s into %s", asset, join2(home, "bin"));
-    }
-    return 0;
-}
-
-/// Whether a release publishes a SHA256SUMS at `base` (every coil-lang
-/// release does, so a missing one means no such release).
-fn has_release(string tmp, string base) -> bool {
-    let probe = join2(tmp, "SHA256SUMS");
-    return match curl_to(probe, base + "/SHA256SUMS") {
-        Result::Ok(_) => true,
-        Result::Err(_) => false,
-    };
-}
-
-/// Download, verify and unpack `coil-<triple>.tar.gz` into `home/bin`.
-/// `fallback` (no channel was asked for): while coil-lang has no tagged
-/// release, `stable` falls back to the `edge` snapshot.
-fn install_coil(string home, string channel, bool fallback) -> Result<int, string> {
+fn host_release_triple() -> Result<string, string> {
     let os = host_os();
     let arch = host_arch();
     let triple = release_triple(os, arch, os == "linux" && host_is_musl());
@@ -167,64 +125,552 @@ fn install_coil(string home, string channel, bool fallback) -> Result<int, strin
             arch,
         );
     }
-    let repo = env_or("COIL_LANG_URL", "https://github.com/ardax-corp/coil-lang");
-    let asset = "coil-" + triple + ".tar.gz";
-    let tmp = scratch_file("setup")?;
-    ensure_dir(tmp)?;
-    if fallback && channel == "stable" && !has_release(tmp, release_base(repo, channel)) {
-        say(
-            "note: coil-lang has no stable release yet; using the edge snapshot (`--channel edge`)",
-        );
-        channel = "edge";
-    }
-    let base = release_base(repo, channel);
-    let done = fetch_coil(tmp, home, base, asset, channel);
-    sh_run("rm -rf \"$1\"", strs(tmp))?;
-    done?;
-    say("installed " + join2(home, "bin/coil"));
-    return 0;
+    return triple;
 }
 
-fn read_or_raise(string p) -> Result<string, string> {
-    return match read_text(p) {
+// --- install record ----------------------------------------------------------
+
+/// What setup / self-update installed, kept in $COIL_HOME/install.toml so
+/// self-update knows the channel and what it has.
+class Install {
+    pub channel: string,
+    pub coil_sha256: string,
+    pub spool_sha256: string,
+    pub spool_path: string,
+}
+
+fn record_path(string home) -> string {
+    return join2(home, "install.toml");
+}
+
+fn record_field(string body, string key) -> string {
+    for line in lines_of(body) {
+        let t = trim_or(line);
+        if t.starts_with(key + " = \"") && t.ends_with("\"") {
+            return t.slice(key.len() + 4, t.len() - 1).unwrap_or("");
+        }
+    }
+    return "";
+}
+
+fn read_record(string home) -> Install {
+    let body = match read_text(record_path(home)) {
         Result::Ok(s) => s,
-        Result::Err(_) => raise "cannot read " + p,
+        Result::Err(_) => "",
+    };
+    return new Install(
+        record_field(body, "channel"),
+        record_field(body, "coil_sha256"),
+        record_field(body, "spool_sha256"),
+        record_field(body, "spool_path"),
+    );
+}
+
+fn write_record(string home, Install r) -> Result<int, string> {
+    let body = "# Written by `spool setup` / `spool self-update`.\n" +
+        format("channel = \"%s\"\n", r.channel) +
+        format("coil_sha256 = \"%s\"\n", r.coil_sha256) +
+        format("spool_sha256 = \"%s\"\n", r.spool_sha256) +
+        format("spool_path = \"%s\"\n", r.spool_path);
+    return match write_text(record_path(home), body) {
+        Result::Ok(_) => 0,
+        Result::Err(e) => raise format("cannot write %s: %s", record_path(home), e.show()),
     };
 }
 
-fn cmd_setup(Vec<string> rest) -> Result<int, string> {
-    // --coil-only is what setup always does now; kept so scripts still run.
-    let p = parse_args(rest, strs("--channel"), strs2("--coil-only", "--stdlib-only"))?;
-    if positionals(p).len() > 0 {
-        raise "usage: spool setup [--channel stable|edge|TAG]";
+// --- helpers -------------------------------------------------------------------
+
+fn octal_mode(int mode) -> string {
+    let digits = "";
+    let m = mode & 4095;
+    let i = 0;
+    while i < 4 {
+        digits = (m & 7).show() + digits;
+        m = m >> 3;
+        i = i + 1;
     }
-    if has(p, "--stdlib-only") {
-        raise "there is no global stdlib any more: each project declares `stdlib` under [dependencies] (spool new adds it)";
+    return digits;
+}
+
+/// Gives the unpacked files their archive modes (coil cannot set a file's
+/// mode itself, so this runs `chmod`, once per distinct mode).
+fn apply_modes(Vec<Entry> files) -> Result<int, string> {
+    let modes: Vec<int> = Vec::new();
+    for f in files {
+        let seen = false;
+        for m in modes {
+            if m == f.mode {
+                seen = true;
+            }
+        }
+        if !seen {
+            modes.push(f.mode);
+        }
     }
-    let channel = opt(p, "--channel");
+    for m in modes {
+        let a: Vec<string> = Vec::new();
+        a.push(octal_mode(m));
+        for f in files {
+            if f.mode == m {
+                a.push(f.path);
+            }
+        }
+        if spawn("chmod", a)? != 0 {
+            raise "chmod failed on the unpacked files";
+        }
+    }
+    return 0;
+}
+
+fn make_executable(string path) -> Result<int, string> {
+    if spawn("chmod", strs2("0755", path))? != 0 {
+        raise "chmod failed on " + path;
+    }
+    return 0;
+}
+
+fn remove_tree(string p) {
+    if path_exists(p) {
+        let _ = remove_dir_all(p);
+    }
+}
+
+/// The first line `program --version` prints, or "".
+fn version_of(string program) -> string {
+    return match sh_capture("\"$1\" --version 2>/dev/null", strs(program)) {
+        Result::Ok(out) => {
+            let (code, text) = out;
+            if code != 0 {
+                return "";
+            }
+            return trim_or(first_line(text));
+        },
+        Result::Err(_) => "",
+    };
+}
+
+/// The path of the running spool executable.
+fn self_path() -> Result<string, string> {
+    let argv = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => no_strs(),
+    };
+    if argv.len() == 0 {
+        raise "cannot tell where this spool is";
+    }
+    let me = argv[0];
+    if !me.contains("/") {
+        for dir in env_or("PATH", "").split(":") {
+            let cand = join2(dir, me);
+            if dir.len() > 0 && is_file(cand).unwrap_or(false) {
+                me = cand;
+                break;
+            }
+        }
+    }
+    return match realpath(me) {
+        Result::Ok(p) => p,
+        Result::Err(_) => raise "cannot tell where this spool is (" + me + ")",
+    };
+}
+
+/// SHA256SUMS of a release, or a failure that names the channel.
+fn release_sums(string base, string channel) -> Result<string, string> {
+    return match fetch_text(base + "/SHA256SUMS") {
+        Result::Ok(s) => s,
+        Result::Err(e) => raise format("%s (is there a `%s` release?)", e, channel),
+    };
+}
+
+fn has_release(string base) -> bool {
+    return fetch_text(base + "/SHA256SUMS").is_ok();
+}
+
+/// Downloads `asset` from `base`, checked against `want`, into a scratch
+/// directory and unpacks it there as `out` (`strip` leading path components
+/// dropped: coil archives hold one directory, spool's just `spool`).
+/// Returns the scratch directory (the caller removes it).
+fn fetch_unpack(string base, string asset, string want, string label, int strip) -> Result<(string, Vec<Entry>), string> {
+    let tmp = scratch_file("setup")?;
+    ensure_dir(tmp)?;
+    let archive = join2(tmp, asset);
+    say(format("downloading %s", label));
+    match download(base + "/" + asset, archive, want) {
+        Result::Ok(_) => 0,
+        Result::Err(e) => {
+            remove_tree(tmp);
+            raise e;
+        },
+    };
+    say("checksum ok (sha256 " + want.slice(0, 12).unwrap_or(want) + "...)");
+    let files = match extract_tar_gz(archive, join2(tmp, "out"), strip) {
+        Result::Ok(f) => f,
+        Result::Err(e) => {
+            remove_tree(tmp);
+            raise format("cannot unpack %s: %s", asset, e);
+        },
+    };
+    let _ = remove_file(archive);
+    match apply_modes(files) {
+        Result::Ok(_) => 0,
+        Result::Err(e) => {
+            remove_tree(tmp);
+            raise e;
+        },
+    };
+    return (tmp, files);
+}
+
+// --- coil ----------------------------------------------------------------------
+
+fn coil_repo() -> string {
+    return env_or("COIL_LANG_URL", "https://github.com/ardax-corp/coil-lang");
+}
+
+fn spool_repo() -> string {
+    return env_or("SPOOL_URL", "https://github.com/ardax-corp/spool");
+}
+
+/// The channel to use: `asked` when given, else `fallback` (setup: stable,
+/// falling back to edge while coil-lang has no tagged release).
+fn pick_channel(string asked, string fallback) -> Result<string, string> {
+    let channel = asked;
     if channel.len() == 0 {
         channel = env_or("COIL_CHANNEL", "");
     }
-    let fallback = channel.len() == 0;
-    if fallback {
-        channel = "stable";
+    if channel.len() == 0 {
+        channel = fallback;
+        if channel == "stable" && !has_release(release_base(coil_repo(), "stable")) {
+            say("note: coil-lang has no stable release yet; using the edge snapshot (`--channel edge`)");
+            channel = "edge";
+        }
     }
     if !valid_channel(channel) {
         raise format("invalid channel `%s` (use stable, edge or a release tag)", channel);
     }
+    return channel;
+}
+
+/// Installs coil from `channel` into `home/bin` unless the installed one is
+/// already that build (`force` reinstalls). Files in `home/bin` that are
+/// not part of the coil archive (spool, when setup put it there) are kept.
+/// Returns the archive's sha256 and whether anything changed.
+fn install_coil(string home, string channel, string have_sha, bool force) -> Result<(string, bool), string> {
+    let triple = host_release_triple()?;
+    let base = release_base(coil_repo(), channel);
+    let asset = "coil-" + triple + ".tar.gz";
+    let want = listed_sum(release_sums(base, channel)?, asset);
+    if want.len() == 0 {
+        raise format("the %s coil release has no %s", channel, asset);
+    }
+    let bin = join2(home, "bin");
+    if !force && want == have_sha && path_exists(join2(bin, "coil")) {
+        say(format("coil is up to date (%s, %s)", channel, version_of(join2(bin, "coil"))));
+        return (want, false);
+    }
+    let got = fetch_unpack(base, asset, want, format("coil (%s, %s)", channel, triple), 1)?;
+    let (tmp, files) = got;
+    let fresh = join2(tmp, "out");
+    let v = version_of(join2(fresh, "coil"));
+    if v.len() == 0 {
+        remove_tree(tmp);
+        raise "the downloaded coil does not run on this machine";
+    }
+    // Keep what else lives in bin/ (spool itself, usually).
+    let old = match list_dir(bin) {
+        Result::Ok(v) => v,
+        Result::Err(_) => no_strs(),
+    };
+    for name in old {
+        let dst = join2(fresh, name);
+        if !path_exists(dst) && is_file(join2(bin, name)).unwrap_or(false) {
+            let _ = copy(join2(bin, name), dst);
+            let _ = make_executable(dst);
+        }
+    }
+    swap_dir(bin, fresh)?;
+    remove_tree(tmp);
+    say(format("installed %s in %s", v, bin));
+    return (want, true);
+}
+
+/// Puts `fresh` in place of `dir`: a failure part way leaves the old one.
+fn swap_dir(string dir, string fresh) -> Result<int, string> {
+    ensure_dir(path_dirname(dir))?;
+    let old = dir + ".old";
+    remove_tree(old);
+    if path_exists(dir) {
+        match rename(dir, old) {
+            Result::Ok(_) => 0,
+            Result::Err(e) => raise format("cannot move %s aside: %s", dir, e.show()),
+        };
+    }
+    match rename(fresh, dir) {
+        Result::Ok(_) => 0,
+        Result::Err(e) => {
+            let _ = rename(old, dir);
+            raise format("cannot move the new toolkit into %s: %s", dir, e.show());
+        },
+    };
+    remove_tree(old);
+    return 0;
+}
+
+// --- spool ---------------------------------------------------------------------
+
+/// Copies this spool to `dest` (made executable), unless it already is there.
+fn place_self(string dest) -> Result<string, string> {
+    let me = self_path()?;
+    let there = match realpath(dest) {
+        Result::Ok(p) => p,
+        Result::Err(_) => "",
+    };
+    if there == me {
+        return dest;
+    }
+    ensure_dir(path_dirname(dest))?;
+    replace_file(me, dest)?;
+    return dest;
+}
+
+/// Writes `src` over `dest` by way of `dest.new` and a rename, so a running
+/// program at `dest` keeps working and `dest` is never half written.
+fn replace_file(string src, string dest) -> Result<int, string> {
+    let next = dest + ".new";
+    match copy(src, next) {
+        Result::Ok(_) => 0,
+        Result::Err(e) => raise format("cannot write %s: %s", next, e.show()),
+    };
+    make_executable(next)?;
+    return match rename(next, dest) {
+        Result::Ok(_) => 0,
+        Result::Err(e) => {
+            let _ = remove_file(next);
+            raise format("cannot replace %s: %s", dest, e.show());
+        },
+    };
+}
+
+/// Replaces the spool at `target` with the newest `channel` build unless it
+/// is already that build. Returns the archive's sha256 and whether it changed.
+fn update_spool(string target, string channel, string have_sha, bool force) -> Result<(string, bool), string> {
+    let triple = host_release_triple()?;
+    let base = release_base(spool_repo(), channel);
+    let asset = "spool-" + triple + ".tar.gz";
+    let want = listed_sum(release_sums(base, channel)?, asset);
+    if want.len() == 0 {
+        raise format("the %s spool release has no %s", channel, asset);
+    }
+    if !force && want == have_sha {
+        say(format("spool is up to date (%s)", channel));
+        return (want, false);
+    }
+    let got = fetch_unpack(base, asset, want, format("spool (%s, %s)", channel, triple), 0)?;
+    let (tmp, _) = got;
+    let fresh = join2(join2(tmp, "out"), "spool");
+    if !path_exists(fresh) {
+        remove_tree(tmp);
+        raise format("%s has no spool in it", asset);
+    }
+    let v = version_of(fresh);
+    if v.len() == 0 {
+        remove_tree(tmp);
+        raise "the downloaded spool does not run on this machine";
+    }
+    let done = replace_file(fresh, target);
+    remove_tree(tmp);
+    done?;
+    say(format("updated %s to %s", target, v));
+    return (want, true);
+}
+
+// --- PATH ----------------------------------------------------------------------
+
+fn on_path(string dir) -> bool {
+    return (":" + env_or("PATH", "") + ":").contains(":" + dir + ":");
+}
+
+/// The shell start-up file to add PATH to: zsh and bash ones by $SHELL,
+/// else ~/.profile.
+fn shell_rc(string home) -> string {
+    let sh = env_or("SHELL", "");
+    if sh.ends_with("/zsh") {
+        return join2(home, ".zshrc");
+    }
+    if sh.ends_with("/bash") {
+        return join2(home, ".bashrc");
+    }
+    return join2(home, ".profile");
+}
+
+fn path_line(string dir) -> string {
+    return format("export PATH=\"%s:$PATH\"", dir);
+}
+
+/// Adds `dir` to PATH in the shell start-up file (once).
+fn add_to_path(string dir) -> Result<string, string> {
+    let rc = shell_rc(home_dir()?);
+    let line = path_line(dir);
+    let body = match read_text(rc) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "",
+    };
+    if body.contains(line) {
+        return rc;
+    }
+    if body.len() > 0 && !body.ends_with("\n") {
+        body = body + "\n";
+    }
+    body = body + "# Added by `spool setup`.\n" + line + "\n";
+    return match write_text(rc, body) {
+        Result::Ok(_) => rc,
+        Result::Err(e) => raise format("cannot write %s: %s", rc, e.show()),
+    };
+}
+
+// --- commands ------------------------------------------------------------------
+
+fn bool_flags() -> Vec<string> {
+    let v = strs3("--coil-only", "--stdlib-only", "--path");
+    v.push("--force");
+    return v;
+}
+
+fn cmd_setup(Vec<string> rest) -> Result<int, string> {
+    let p = parse_args(
+        rest,
+        strs2("--channel", "--bin-dir"),
+        bool_flags(),
+    )?;
+    if positionals(p).len() > 0 {
+        raise "usage: spool setup [--channel stable|edge|TAG] [--bin-dir DIR] [--path] [--coil-only] [--force]";
+    }
+    if has(p, "--stdlib-only") {
+        raise "there is no global stdlib any more: each project declares `stdlib` under [dependencies] (spool new adds it)";
+    }
+    let channel = pick_channel(opt(p, "--channel"), "stable")?;
     let home = coil_home()?;
     ensure_dir(home)?;
-    install_coil(home, channel, fallback)?;
+    let rec = read_record(home);
+    let coil = install_coil(home, channel, rec.coil_sha256, has(p, "--force"))?;
+    let (coil_sha, _) = coil;
+    rec.channel = channel;
+    rec.coil_sha256 = coil_sha;
+    let bin = join2(home, "bin");
+    // spool next to coil (or in --bin-dir), unless --coil-only.
+    if !has(p, "--coil-only") {
+        let dir = opt(p, "--bin-dir");
+        if dir.len() == 0 {
+            dir = bin;
+        }
+        let placed = place_self(join2(dir, "spool"))?;
+        rec.spool_path = placed;
+        say("spool is at " + placed);
+        if !on_path(dir) {
+            if has(p, "--path") {
+                let rc = add_to_path(dir)?;
+                say(format("added %s to PATH in %s (open a new shell)", dir, rc));
+            } else {
+                say(format("%s is not on PATH; add it with `spool setup --path`, or:", dir));
+                eprintln("    " + path_line(dir));
+            }
+        }
+    }
+    write_record(home, rec)?;
     let default_home = match home_dir() {
         Result::Ok(h) => join2(h, ".coil"),
         Result::Err(_) => "",
     };
     if home != default_home {
-        // spool itself only looks in ~/.coil.
-        say(format("note: set COIL=%s so spool finds it", join2(home, "bin/coil")));
-    } else if !(":" + env_or("PATH", "") + ":").contains(":" + join2(home, "bin") + ":") {
-        say(format("note: %s is not on PATH; spool still finds coil there", join2(home, "bin")));
+        say(format("note: keep COIL_HOME=%s set (or that bin/ on PATH) so spool finds this coil", home));
     }
     say("done; `spool doctor` checks the result");
     return 0;
+}
+
+fn cmd_self_update(Vec<string> rest) -> Result<int, string> {
+    let p = parse_args(rest, strs("--channel"), strs3("--coil-only", "--spool-only", "--force"))?;
+    if positionals(p).len() > 0 {
+        raise "usage: spool self-update [--channel stable|edge|TAG] [--coil-only | --spool-only] [--force]";
+    }
+    if has(p, "--coil-only") && has(p, "--spool-only") {
+        raise "--coil-only and --spool-only exclude each other";
+    }
+    let home = coil_home()?;
+    let rec = read_record(home);
+    let fallback = rec.channel;
+    if fallback.len() == 0 {
+        fallback = "stable";
+    }
+    let channel = pick_channel(opt(p, "--channel"), fallback)?;
+    let force = has(p, "--force");
+    rec.channel = channel;
+    if !has(p, "--spool-only") {
+        ensure_dir(home)?;
+        let coil = install_coil(home, channel, rec.coil_sha256, force)?;
+        let (sha, _) = coil;
+        rec.coil_sha256 = sha;
+    }
+    if !has(p, "--coil-only") {
+        let target = self_path()?;
+        let spool = update_spool(target, channel, rec.spool_sha256, force)?;
+        let (sha, _) = spool;
+        rec.spool_sha256 = sha;
+    }
+    write_record(home, rec)?;
+    return 0;
+}
+
+// --- doctor ----------------------------------------------------------------------
+
+/// The Install panel of `spool doctor`: what setup installed and, with
+/// `online`, whether the channel has newer coil / spool builds.
+fn install_section(bool online) -> Result<Section, string> {
+    let s = section("Install");
+    let home = coil_home()?;
+    let rec = read_record(home);
+    if rec.channel.len() == 0 {
+        s.ok("installed by", "not `spool setup` (no " + record_path(home) + ")");
+        return s;
+    }
+    s.ok("channel", rec.channel);
+    let bin = join2(home, "bin");
+    s.want("PATH", bin, on_path(bin));
+    if !online {
+        return s;
+    }
+    let triple = match host_release_triple() {
+        Result::Ok(t) => t,
+        Result::Err(e) => {
+            s.warn("updates", e);
+            return s;
+        },
+    };
+    let (cs, ct) = update_status(coil_repo(), rec.channel, "coil-" + triple + ".tar.gz", rec.coil_sha256);
+    s.want("coil update", ct, cs == 0);
+    let (ss, st) = update_status(spool_repo(), rec.channel, "spool-" + triple + ".tar.gz", rec.spool_sha256);
+    s.want("spool update", st, ss == 0);
+    return s;
+}
+
+/// (status, text) for whether the `channel` release of `repo` has a build of
+/// `asset` other than `have`: 0 up to date, 1 newer or cannot tell.
+fn update_status(string repo, string channel, string asset, string have) -> (int, string) {
+    let sums = match fetch_text(release_base(repo, channel) + "/SHA256SUMS") {
+        Result::Ok(t) => t,
+        Result::Err(e) => {
+            return (1, "cannot check: " + e);
+        },
+    };
+    let want = listed_sum(sums, asset);
+    if want.len() == 0 {
+        return (1, "the " + channel + " release has no " + asset);
+    }
+    if want == have {
+        return (0, "up to date");
+    }
+    if have.len() == 0 {
+        return (1, "not a release build; `spool self-update` installs the " + channel + " one");
+    }
+    return (1, "a newer " + channel + " build is out: `spool self-update`");
 }

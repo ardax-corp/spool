@@ -25,7 +25,8 @@ fn env_or(string key, string fallback) -> string {
     };
 }
 
-/// `$COIL`, then `coil` on PATH, then ~/.coil/bin/coil. "" when none.
+/// `$COIL`, then `coil` on PATH, then $COIL_HOME/bin/coil (where `spool
+/// setup` puts it), then ~/.coil/bin/coil. "" when none.
 fn find_coil() -> string {
     let c = env_or("COIL", "");
     if c.len() > 0 {
@@ -34,6 +35,10 @@ fn find_coil() -> string {
     let on_path = which("coil");
     if on_path.len() > 0 {
         return on_path;
+    }
+    let home = env_or("COIL_HOME", "");
+    if home.len() > 0 && path_exists(join2(home, "bin/coil")) {
+        return join2(home, "bin/coil");
     }
     match home_dir() {
         Result::Ok(h) => {
