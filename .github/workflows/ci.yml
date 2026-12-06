@@ -47,8 +47,16 @@ jobs:
           echo "COIL=$coil" >> "$GITHUB_ENV"
 
       # Packages target/spool with that coil ($COIL is tried first).
+      # An edge coil carries its native runtime: spool must come out as a
+      # native executable, not the slower JIT runner.
       - name: Bootstrap spool
-        run: ./bootstrap.sh
+        run: |
+          set -o pipefail
+          ./bootstrap.sh 2>&1 | tee bootstrap.log
+          if grep -q -- '--no-aot' bootstrap.log; then
+            echo "::error::bootstrap found no native runtime and packaged the JIT runner"
+            exit 1
+          fi
 
       - name: Doctor
         run: ./target/spool doctor
