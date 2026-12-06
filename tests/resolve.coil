@@ -71,3 +71,19 @@ test("a ref = HEAD lock row satisfies latest until update (#32)") {
     // A latest lock row does not satisfy a range.
     assert!(locked_ok(row, "https://x/c.git", one("^1.0"), "") == false);
 }
+
+test("an exact commit pin satisfies latest") {
+    // spool pins coil-tls at a commit while coil-http asks for its latest:
+    // the commit is the one both get.
+    let sha = "ed7b96c76730b504c04588e77ab0d32670345359";
+    let cons = two(
+        make_con("c", "https://x/c.git", "@" + sha, "app"),
+        make_con("c", "https://x/c.git", "latest", "lib"),
+    );
+    assert!(pin_err(two("@" + sha, "latest"), cons) == "ok:" + sha);
+    assert!(pin_err(two("latest", "@" + sha), cons) == "ok:" + sha);
+    // Two different commits still conflict.
+    let other = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let e = pin_err(two("@" + sha, "@" + other), cons);
+    assert!(e.contains("diamond conflict for c"));
+}
