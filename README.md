@@ -26,80 +26,89 @@ project declares it as a dependency (see [The stdlib](#the-stdlib)).
 
 The [`edge` pre-release](https://github.com/ardax-corp/spool/releases/tag/edge)
 is rebuilt from `main` after every green CI run. It is a snapshot, not a
-stable release. It currently has:
+stable release. Download the one `spool` file for your machine:
 
-| Platform | Archive |
+| Platform | File |
 |---|---|
-| Linux x86-64 (glibc) | `spool-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux ARM64 (glibc) | `spool-aarch64-unknown-linux-gnu.tar.gz` |
-| Linux x86-64 (musl) | `spool-x86_64-unknown-linux-musl.tar.gz` |
-| macOS, Apple silicon | `spool-aarch64-apple-darwin.tar.gz` |
+| Linux x86-64 (glibc) | `spool-x86_64-unknown-linux-gnu` |
+| Linux ARM64 (glibc) | `spool-aarch64-unknown-linux-gnu` |
+| Linux x86-64 (musl) | `spool-x86_64-unknown-linux-musl` |
+| macOS, Apple silicon | `spool-aarch64-apple-darwin` |
 
-plus a `SHA256SUMS` file. A pushed `v*` tag publishes the same archives in a
-release of its own. There is no build for macOS on Intel or for Windows
-(spool needs a POSIX `sh`; use WSL); on those, use `bootstrap.sh` below
-where the platform is supported. Each archive holds a single `spool`
-executable.
-
-**1. spool.** Download, verify and install it (set `TRIPLE` to your row
-above):
+and let it install the rest:
 
 ```bash
-TRIPLE=x86_64-unknown-linux-gnu    # or aarch64-unknown-linux-gnu, x86_64-unknown-linux-musl, aarch64-apple-darwin
-BASE=https://github.com/ardax-corp/spool/releases/download/edge
-mkdir -p ~/.local/bin && cd "$(mktemp -d)"
-curl -fLO "$BASE/spool-$TRIPLE.tar.gz" -O "$BASE/SHA256SUMS"
-grep " spool-$TRIPLE.tar.gz\$" SHA256SUMS | sha256sum -c -    # macOS: shasum -a 256 -c -
-tar xzf "spool-$TRIPLE.tar.gz" -C ~/.local/bin
+chmod +x spool-x86_64-unknown-linux-gnu
+./spool-x86_64-unknown-linux-gnu setup --channel edge --path
 ```
 
-**2. coil.** Let spool fetch it into `~/.coil`, where it looks for it:
+That is the whole install. `spool setup`:
 
-```bash
-~/.local/bin/spool setup --channel edge   # or stable (default), or a release tag
-```
+- downloads `coil-<triple>.tar.gz` (the musl archive on a musl host) from
+  the coil-lang release of the channel, with a progress bar, and checks its
+  sha256 against the release's `SHA256SUMS` while it arrives (a release
+  without one, or a mismatch, is refused);
+- unpacks the toolkit into `~/.coil/bin` (`coil` and its helpers,
+  `coil-fmt`, `coil-test`, `coil-lsp`, …), swapped in only once complete;
+- copies itself to `~/.coil/bin/spool` (`--bin-dir DIR` puts it elsewhere,
+  `--coil-only` skips it);
+- with `--path`, adds `~/.coil/bin` to `PATH` in your shell's start-up
+  file (`~/.zshrc`, `~/.bashrc` or `~/.profile`); without it, prints the
+  line to add.
 
-Without `--channel` (or `COIL_CHANNEL`), `stable` falls back to `edge`
-with a note while coil-lang has no tagged release; an explicit
-`--channel stable` does not.
+spool does all of this itself (its own https client, sha256 and tar.gz
+reader): no `curl`, `tar` or `sha256sum` needed. Without `--channel` (or
+`COIL_CHANNEL`), `stable` falls back to `edge` with a note while coil-lang
+has no tagged release; an explicit `--channel stable` does not.
+`COIL_HOME=DIR` installs into `DIR` instead (spool finds coil there while
+`COIL_HOME` is set); `COIL_LANG_URL` and `SPOOL_URL` point at other
+repositories. It does not install a stdlib: projects declare their own (an
+old `~/.coil/stdlib` is unused and can be deleted).
 
-`spool setup` downloads `coil-<triple>.tar.gz` (the musl archive on a
-musl host) from the coil-lang release of
-that channel, checks it against the release's `SHA256SUMS` (a release without
-one, or a mismatch, is refused), and unpacks the toolkit into `~/.coil/bin`
-with its helper binaries (`coil-fmt`, `coil-test`, `coil-lsp`, …) next to
-`coil`. Run it again to update; the toolkit is swapped in only once it is
-complete. `COIL_HOME=DIR` installs into `DIR` instead; spool itself only
-looks in `~/.coil`, so then set `COIL` as it tells you. `COIL_LANG_URL`
-points it at another repository. It does not install a stdlib: projects
-declare their own (an old `~/.coil/stdlib` is unused and can be deleted).
+**Updating.** `spool self-update` brings coil and spool to the newest build
+of the channel setup used (kept in `~/.coil/install.toml`; `--channel`
+switches it). It checks the release's `SHA256SUMS` first and downloads only
+what changed; `--coil-only` / `--spool-only` limit it, `--force` reinstalls.
+spool replaces its own executable in place.
 
-**3. Check.** Put `~/.local/bin` (and, if you like, `~/.coil/bin`) on your
-`PATH` and run:
+**Checking.** `spool doctor` shows the toolchain, system, install and
+project as panels (`--plain` for plain lines, `--json` for scripts,
+`--online` to also ask the releases whether an update is out).
 
-```bash
-spool doctor
-```
+The release also has `spool-<triple>.tar.gz` (the same executable in an
+archive, which `self-update` takes) and `SHA256SUMS`; a pushed `v*` tag
+publishes the same files in a release of its own. There is no build for
+macOS on Intel or for Windows (spool needs a POSIX `sh`; use WSL); on those,
+use `bootstrap.sh` below where the platform is supported.
 
-To do step 2 by hand instead, unpack the coil-lang
-[`edge` release](https://github.com/ardax-corp/coil-lang/releases/tag/edge)
-archive into `~/.coil/bin` (verify it against `SHA256SUMS` the same way as
-spool).
+### Downloads
+
+`spool setup`, `self-update` and `spool download` use spool's own https
+client (coil-http with coil-tls, linked into the executable). It follows
+redirects (never from https to http), honours `HTTPS_PROXY` / `NO_PROXY`,
+and trusts the bundled Mozilla roots plus `SPOOL_CA_FILE` (or
+`SSL_CERT_FILE`), for a proxy that inspects TLS. Files of 8 MiB or more come
+in parallel byte ranges when the server allows it (`SPOOL_DOWNLOAD_JOBS`,
+default 4; 1 turns it off). A progress bar shows on a terminal
+(`SPOOL_PROGRESS=0` hides it). `SPOOL_DOWNLOADER=curl` hands every download
+to `curl` instead, for a network the built-in client cannot get through.
 
 ### What spool needs
 
-spool finds coil in this order: `$COIL`, `coil` on `PATH`, then
-`~/.coil/bin/coil`. The stdlib is not looked up anywhere: it is the
+spool finds coil in this order: `$COIL`, `coil` on `PATH`,
+`$COIL_HOME/bin/coil`, then `~/.coil/bin/coil`. The stdlib is not looked up anywhere: it is the
 `stdlib` dependency of the project, fetched and locked like any other.
 Plain `coil` does not look for modules on its own; `--root` is how a compile
 is told where modules live, and spool passes it for you.
 
-Runtime requirements: host `git` and `sh`. `curl` is needed for `download`.
+Runtime requirements: host `git` and `sh` (and `chmod`, which every POSIX system has).
 
 ### With bootstrap.sh
 
 `bootstrap.sh` builds spool from this checkout and can fetch everything
-else in one go. It needs `git`, `sh` and `curl`:
+else in one go. It needs `git`, `sh`, `curl` and `tar` (spool itself does
+not); it links coil-tls's `libtls.a` from that library's edge release, or
+builds it with `cargo` when there is none for the host:
 
 ```bash
 git clone https://github.com/ardax-corp/spool.git && cd spool
@@ -211,7 +220,9 @@ way the library resolves them itself.
 | `download [EXE]` | fetch FFI natives for the project (shared libraries and prebuilt static archives) or a packaged EXE |
 | `allow-include <name>` | allow a dependency's include-hook |
 | `allow-comptime <name>` | let a dependency's compile-time code use its own `[comptime]` grants |
-| `doctor` | check coil, its native runtime (`libcoil_rt.a`), `cc`, stdlib, git, sh, curl, cache and project roots |
+| `doctor [--plain\|--json] [--online]` | check coil, its native runtime (`libcoil.a`), `cc`, git, sh, downloads, the install, stdlib and project roots |
+| `setup [--channel C] [--path]` | install coil (and spool itself) into `~/.coil/bin` |
+| `self-update [--coil-only\|--spool-only]` | update coil and spool to the newest build of their channel |
 | `cache dir` / `cache clean` | show or clear the shared git cache |
 | `cache gc [--dry-run]` | remove cached checkouts and clones no known project's `coil.lock` uses, and prebuilt static natives none declares (see [Cache](#cache)) |
 
