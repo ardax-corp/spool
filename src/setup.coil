@@ -9,14 +9,14 @@
 // global stdlib: every project declares its own under [dependencies].
 use term::{eprintln, println};
 use text::{Searchable, Text};
-use string::format;
 use env::{args};
 use util::{join2, ensure_dir, home_dir, lines_of, path_exists, path_dirname, trim_or};
 use proc::{spawn, scratch_file, sh_capture, first_line};
 use toolchain::env_or;
 use natives::{host_os, host_arch};
 use argv::{parse_args, opt, has, strs, strs2, strs3, no_strs, positionals};
-use io::file::{read_text, write_text};
+use io::file::{read_text, write_text, read_bytes};
+use string::{format, from_bytes};
 use io::fs::{list_dir, realpath, rename, remove_dir_all, remove_file, copy, is_file};
 use fetch::{download, fetch_text};
 use untar::{extract_tar_gz, Entry};
@@ -99,7 +99,44 @@ fn coil_home() -> Result<string, string> {
 }
 
 /// Whether this Linux uses musl: its dynamic loader is `ld-musl-*`.
+/// The C library an executable's ELF header asks for, from its
+/// interpreter path (`/lib/ld-musl-*` or `ld-linux*`): "musl", "glibc", or
+/// "" when the first 4 KiB name neither (static, or not ELF).
+fn interp_libc(Vec<byte> exe) -> string {
+    let n = exe.len();
+    if n > 4096 {
+        n = 4096;
+    }
+    let head: Vec<byte> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        let b = exe[i];
+        // Keep the printable bytes, so the interpreter path reads as text.
+        if (b as int) < 32 || (b as int) > 126 {
+            b = 32 as byte;
+        }
+        head.push(b);
+        i = i + 1;
+    }
+    let text = from_bytes(head).unwrap_or("");
+    if text.contains("ld-musl-") {
+        return "musl";
+    }
+    if text.contains("ld-linux") {
+        return "glibc";
+    }
+    return "";
+}
+
+/// Whether this Linux host's own programs use musl. `/bin/sh`'s ELF
+/// interpreter says so; a glibc system that only has the musl package
+/// installed (an `ld-musl-*` in /lib) still runs glibc builds. Without a
+/// readable dynamic /bin/sh, a musl loader in /lib is the tell.
 fn host_is_musl() -> bool {
+    let libc = interp_libc(read_bytes("/bin/sh").unwrap_or(Vec::new()));
+    if libc.len() > 0 {
+        return libc == "musl";
+    }
     for dir in strs2("/lib", "/usr/lib") {
         let names = match list_dir(dir) {
             Result::Ok(v) => v,

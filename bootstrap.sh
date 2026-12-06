@@ -233,6 +233,20 @@ EOF
 
 # --- coil discovery ---------------------------------------------------------
 
+# Whether this host's own programs use musl: /bin/sh's ELF interpreter says
+# so (a glibc system with the musl package installed has an ld-musl in /lib
+# too). Without a dynamic /bin/sh, Alpine's loader is the tell (its ldd
+# prints no "musl" for --version).
+host_is_musl() {
+  local interp
+  interp="$(head -c 4096 /bin/sh 2>/dev/null | tr -c '[:print:]' ' ')"
+  case "$interp" in
+    *ld-musl-*) return 0 ;;
+    *ld-linux*) return 1 ;;
+  esac
+  ls /lib/ld-musl-* >/dev/null 2>&1 || ldd --version 2>&1 | grep -qi musl
+}
+
 host_triple() {
   local os arch
   os="$(uname -s)"
@@ -243,8 +257,7 @@ host_triple() {
   esac
   case "$os" in
     Linux)
-      # Alpine's ldd prints no "musl" for --version; its loader is the tell.
-      if ls /lib/ld-musl-* >/dev/null 2>&1 || ldd --version 2>&1 | grep -qi musl; then
+      if host_is_musl; then
         printf '%s-unknown-linux-musl\n' "$arch"
       else
         printf '%s-unknown-linux-gnu\n' "$arch"
