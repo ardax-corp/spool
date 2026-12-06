@@ -1,6 +1,6 @@
 use tests::assert;
 use util::{valid_pkg_name, valid_git_url};
-use cli::{parse_args, opt, has, positionals, raw_args, strs, strs2};
+use argv::{parse_args, opt, has, positionals, raw_args, strs, strs2};
 
 test("package names are plain identifiers") {
     assert!(valid_pkg_name("greet"));

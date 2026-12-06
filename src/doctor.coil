@@ -1,0 +1,212 @@
+// `spool doctor`'s report: checks grouped in sections, shown as bordered
+// panels on a terminal (coil-tui, printed once), as plain lines when piped
+// or with --plain, and as JSON with --json.
+use string::{format, to_bytes};
+use text::{Searchable, Text};
+use cli::style::{Style, fg, plain, green, yellow, red, bright_black};
+use cli::color::{ColorLevel};
+use cli::width::{width};
+use tui::node::Node;
+use tui::print::{render_inline};
+use tui::widgets::layout::{block, column, row};
+use tui::widgets::text::{text, styled};
+
+/// One line of the report.
+readonly class Check {
+    pub label: string,
+    pub value: string,
+    /// 0 ok, 1 warning (works, with less), 2 missing (needed).
+    pub status: int,
+}
+
+/// A titled group of checks.
+class Section {
+    pub title: string,
+    pub checks: Vec<Check>,
+}
+
+fn section(string title) -> Section {
+    return new Section(title, Vec::new());
+}
+
+impl Section {
+    pub fn ok(string label, string value) {
+        self.checks.push(new Check(label, value, 0));
+    }
+
+    pub fn warn(string label, string value) {
+        self.checks.push(new Check(label, value, 1));
+    }
+
+    pub fn missing(string label, string value) {
+        self.checks.push(new Check(label, value, 2));
+    }
+
+    /// `ok` when `good`, else `missing`.
+    pub fn need(string label, string value, bool good) {
+        if good {
+            self.ok(label, value);
+        } else {
+            self.missing(label, value);
+        }
+    }
+
+    /// `ok` when `good`, else `warn`.
+    pub fn want(string label, string value, bool good) {
+        if good {
+            self.ok(label, value);
+        } else {
+            self.warn(label, value);
+        }
+    }
+}
+
+/// Whether nothing needed is missing.
+fn healthy(Vec<Section> sections) -> bool {
+    for s in sections {
+        for c in s.checks {
+            if c.status == 2 {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn plain_mark(int status) -> string {
+    if status == 0 {
+        return "ok     ";
+    }
+    if status == 1 {
+        return "warn   ";
+    }
+    return "missing";
+}
+
+/// The report as plain lines (the format before the panels, so logs and
+/// scripts that grep it keep working).
+fn render_plain(string head, Vec<Section> sections) -> string {
+    let out = head + "\n";
+    for s in sections {
+        out = out + s.title + "\n";
+        for c in s.checks {
+            out = out + format("  [%s] %s %s\n", plain_mark(c.status), c.label, c.value);
+        }
+    }
+    return out;
+}
+
+fn json_str(string s) -> string {
+    let out = "\"";
+    let b = to_bytes(s);
+    let i = 0;
+    while i < b.len() {
+        let c = b[i] as int;
+        if c == 34 {
+            out = out + "\\\"";
+        } else if c == 92 {
+            out = out + "\\\\";
+        } else if c == 10 {
+            out = out + "\\n";
+        } else if c == 9 {
+            out = out + "\\t";
+        } else if c < 32 {
+            let hexd = "0123456789abcdef";
+            out = out + "\\u00" + hexd.slice(c / 16, c / 16 + 1).unwrap_or("0") + hexd.slice(c % 16, c % 16 + 1).unwrap_or("0");
+        } else {
+            out = out + s.slice(i, i + 1).unwrap_or("");
+        }
+        i = i + 1;
+    }
+    return out + "\"";
+}
+
+fn status_name(int status) -> string {
+    if status == 0 {
+        return "ok";
+    }
+    if status == 1 {
+        return "warn";
+    }
+    return "missing";
+}
+
+/// The report as one JSON object: `{"ok": bool, "sections": [{"title",
+/// "checks": [{"label", "value", "status"}]}]}`.
+fn render_json(Vec<Section> sections) -> string {
+    let parts: Vec<string> = Vec::new();
+    for s in sections {
+        let checks: Vec<string> = Vec::new();
+        for c in s.checks {
+            checks.push(
+                format(
+                    "{\"label\":%s,\"value\":%s,\"status\":%s}",
+                    json_str(c.label),
+                    json_str(c.value),
+                    json_str(status_name(c.status)),
+                ),
+            );
+        }
+        parts.push(format("{\"title\":%s,\"checks\":[%s]}", json_str(s.title), checks.join(",")));
+    }
+    let ok = "false";
+    if healthy(sections) {
+        ok = "true";
+    }
+    return format("{\"ok\":%s,\"sections\":[%s]}", ok, parts.join(","));
+}
+
+fn mark_of(int status) -> (string, Style) {
+    if status == 0 {
+        return ("✔", fg(green()));
+    }
+    if status == 1 {
+        return ("!", fg(yellow()));
+    }
+    return ("✘", fg(red()));
+}
+
+/// `s` cut to `w` columns, with `…` in the middle when it is longer (paths
+/// keep their start and their end).
+fn fit(string s, int w) -> string {
+    if w < 2 || s.len() <= w {
+        return s;
+    }
+    let head = (w - 1) / 2;
+    let tail = w - 1 - head;
+    return s.slice(0, head).unwrap_or("") + "…" + s.slice(s.len() - tail, s.len()).unwrap_or("");
+}
+
+/// The report as bordered panels, `cols` wide, styled at `level`.
+fn render_panels(string head, Vec<Section> sections, int cols, ColorLevel level) -> string {
+    let label_w = 0;
+    for s in sections {
+        for c in s.checks {
+            if width(c.label) > label_w {
+                label_w = width(c.label);
+            }
+        }
+    }
+    // Two borders, the mark and its space, the label and two spaces.
+    let value_w = cols - label_w - 7;
+    let panels: Vec<Node> = Vec::new();
+    for s in sections {
+        let rows: Vec<Node> = Vec::new();
+        for c in s.checks {
+            let (mark, st) = mark_of(c.status);
+            let value_style = plain();
+            if c.status != 0 {
+                value_style = fg(bright_black());
+            }
+            rows.push(
+                row([
+                    styled(mark, st).fixed(2),
+                    text(c.label).fixed(label_w + 2),
+                    styled(fit(c.value, value_w), value_style).fill(1),
+                ]).fixed(1),
+            );
+        }
+        panels.push(block(s.title, column(rows)).fixed(rows.len() + 2));
+    }
+    return head + "\n" + render_inline(column(panels), cols, level);
+}
