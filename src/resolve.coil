@@ -172,7 +172,8 @@ fn latest_ref() -> string {
 }
 
 /// The single pin among reqs, "" when none; mixed / different pins raise.
-/// `@<rev>` pins `rev`; `latest` pins `HEAD` (see latest_ref).
+/// `@<rev>` pins `rev`; `latest` pins `HEAD` (see latest_ref). An exact
+/// commit (`@<40 hex>`) also satisfies `latest`: that commit is the pin.
 fn pin_of(string name, Vec<string> reqs, Vec<string> cons) -> Result<string, string> {
     let pin = "";
     let ranges = 0;
@@ -186,6 +187,13 @@ fn pin_of(string name, Vec<string> reqs, Vec<string> cons) -> Result<string, str
                 p = strip_at(r);
             }
             if pin.len() > 0 && pin != p {
+                if pin == latest_ref() && is_hex_sha(p) {
+                    pin = p;
+                    continue;
+                }
+                if p == latest_ref() && is_hex_sha(pin) {
+                    continue;
+                }
                 raise format_diamond(name, cons);
             }
             pin = p;
