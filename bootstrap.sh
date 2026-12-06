@@ -428,11 +428,11 @@ build_coil_from_source() {
   # coil-lsp, coil-debug, coil-dissect) and the coil-embed packaging runner.
   ( cd "$src" && cargo build --release ) >&2 \
     || die "cargo build failed in $src"
-  # libcoil_rt.a, which an AOT `coil package` links (the small build needs
-  # rust-src; without it fall back to the plain one).
+  # libcoil.a, the runtime an AOT `coil package` links (the small build
+  # needs rust-src; without it fall back to the plain one).
   if [[ -f "$src/scripts/build_runtime.sh" ]]; then
     ( cd "$src" && sh scripts/build_runtime.sh || COIL_RT_PLAIN=1 sh scripts/build_runtime.sh ) >&2 \
-      || say "warning: could not build libcoil_rt.a; spool packages the JIT runner (--no-aot)"
+      || say "warning: could not build libcoil.a; spool packages the JIT runner (--no-aot)"
   fi
   local bin="$src/target/release/coil"
   coil_is_valid "$bin" || die "freshly built coil at $bin is not usable"
@@ -491,14 +491,31 @@ say "coil-stdlib: $STDLIB_DIR ($(git -C "$STDLIB_DIR" rev-parse --short HEAD 2>/
 say "coil-toml:   $TOML_DIR ($(git -C "$TOML_DIR" rev-parse --short HEAD 2>/dev/null || echo local))"
 say "coil-json:   $JSON_DIR ($(git -C "$JSON_DIR" rev-parse --short HEAD 2>/dev/null || echo local))"
 
-# `--no-aot` when this coil has no native runtime to link (a release without
-# libcoil_rt.a beside it), so bootstrap still packages the JIT runner.
+# The native runtime an AOT `coil package` links for coil $1, as coil finds
+# it: COIL_RT_LIB, libcoil.a beside it, the copy embedded at the end of coil
+# (a release), else libcoil_rt.a (its name before coil-lang renamed it).
+# Prints the path, or "embedded"; fails when there is none.
+coil_runtime() {
+  local bin="$1" dir
+  if [[ -n "${COIL_RT_LIB:-}" && -f "$COIL_RT_LIB" ]]; then
+    printf '%s\n' "$COIL_RT_LIB"; return 0
+  fi
+  dir="$(dirname "$(readlink -f "$bin")")"
+  [[ -f "$dir/libcoil.a" ]] && { printf '%s\n' "$dir/libcoil.a"; return 0; }
+  if [[ "$(tail -c 8 "$bin" 2>/dev/null | head -c 6)" == COILRT ]]; then
+    printf '%s\n' embedded; return 0
+  fi
+  [[ -f "$dir/libcoil_rt.a" ]] && { printf '%s\n' "$dir/libcoil_rt.a"; return 0; }
+  return 1
+}
+
+# `--no-aot` when this coil has no native runtime to link, so bootstrap
+# still packages the JIT runner (slower: it compiles when it starts).
 aot_flags() {
   local bin="$1"
-  [[ -n "${COIL_RT_LIB:-}" && -f "$COIL_RT_LIB" ]] && return 0
-  [[ -f "$(dirname "$(readlink -f "$bin")")/libcoil_rt.a" ]] && return 0
+  coil_runtime "$bin" >/dev/null && return 0
   if "$bin" package --help 2>&1 | grep -q -- '--no-aot'; then
-    say "no libcoil_rt.a beside $bin: packaging the JIT runner (--no-aot)"
+    say "no native runtime (libcoil.a) for $bin: packaging the JIT runner (--no-aot)"
     printf '%s\n' --no-aot
   fi
 }
@@ -533,9 +550,16 @@ if [[ -n "$INSTALL_DIR" ]]; then
         bin="$(dirname "$COIL_BIN")/$tool"
         [[ -x "$bin" ]] && install -m 0755 "$bin" "$COIL_HOME/bin/$tool"
       done
-      # The native runtime an AOT `coil package` links, beside coil.
-      [[ -f "$(dirname "$COIL_BIN")/libcoil_rt.a" ]] \
-        && install -m 0644 "$(dirname "$COIL_BIN")/libcoil_rt.a" "$COIL_HOME/bin/libcoil_rt.a"
+      # The native runtime an AOT `coil package` links, beside coil. A
+      # libcoil_rt.a (the old name) left there by an earlier install would
+      # not match this coil.
+      rm -f "$COIL_HOME/bin/libcoil_rt.a"
+      for rt in libcoil.a libcoil_rt.a; do
+        if [[ -f "$(dirname "$COIL_BIN")/$rt" ]]; then
+          install -m 0644 "$(dirname "$COIL_BIN")/$rt" "$COIL_HOME/bin/$rt"
+          break
+        fi
+      done
       say "installed $COIL_HOME/bin/coil"
       ;;
   esac

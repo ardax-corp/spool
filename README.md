@@ -111,8 +111,9 @@ git clone https://github.com/ardax-corp/spool.git && cd spool
 
 Without a coil release for your platform (or with `--from-source`), it
 builds coil from source, which needs `cargo`, libffi and pcre2 dev files.
-`spool build` makes an AOT executable, which needs `libcoil_rt.a` beside
-coil. A source build also builds it
+`spool build` makes an AOT executable, which needs coil's native runtime,
+`libcoil.a`. A release ships it beside coil (and inside it); a source build
+also builds it
 (`scripts/build_runtime.sh`, which wants `rustup component add rust-src`, and
 falls back to a plain build); `--install` copies it next to `~/.coil/bin/coil`.
 A coil without it still bootstraps spool as the JIT runner (`--no-aot`).
@@ -211,7 +212,7 @@ way the library resolves them itself.
 | `download [EXE]` | fetch FFI natives for the project (shared libraries and prebuilt static archives) or a packaged EXE |
 | `allow-include <name>` | allow a dependency's include-hook |
 | `allow-comptime <name>` | let a dependency's compile-time code use its own `[comptime]` grants |
-| `doctor` | check coil, its native runtime (`libcoil_rt.a`), `cc`, stdlib, git, sh, curl, cache and project roots |
+| `doctor` | check coil, its native runtime (`libcoil.a`), `cc`, stdlib, git, sh, curl, cache and project roots |
 | `cache dir` / `cache clean` | show or clear the shared git cache |
 | `cache gc [--dry-run]` | remove cached checkouts and clones no known project's `coil.lock` uses, and prebuilt static natives none declares (see [Cache](#cache)) |
 
@@ -484,7 +485,7 @@ coil's `expected library at <checkout>/native/libtls.so`.
 `spool build` and `spool run` make one of two kinds of executable:
 
 - **native** (the default): `coil package` compiles the program to machine
-  code and links it with coil's runtime (`libcoil_rt.a`, beside `coil`) using
+  code and links it with coil's runtime (`libcoil.a`, beside `coil`) using
   the host C compiler (`cc`, or `$CC`). It builds for the host only. When the
   host cannot link one, coil warns and packages the JIT runner instead.
 - **jit**: the JIT runner with the compiled program inside (`coil package
