@@ -1,0 +1,148 @@
+// spool's tar reader (src/untar.coil) on tar images built here: files,
+// directories, symlinks, GNU long names, pax paths, and entries that would
+// land outside the destination.
+use tests::assert;
+use string::{to_bytes, from_bytes, format};
+use text::{Searchable};
+use io::file::{read_bytes};
+use io::fs::{remove_dir_all, read_link};
+use untar::{extract_tar, strip_path, Entry};
+use util::{path_exists};
+
+fn zeros(int n) -> Vec<byte> {
+    let out: Vec<byte> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        out.push(0 as byte);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn put(Vec<byte> b, int at, string s) {
+    let bytes = to_bytes(s);
+    let i = 0;
+    while i < bytes.len() {
+        b[at + i] = bytes[i];
+        i = i + 1;
+    }
+}
+
+fn octal(int n, int digits) -> string {
+    let s = "";
+    let i = 0;
+    while i < digits {
+        s = (n % 8).show() + s;
+        n = n / 8;
+        i = i + 1;
+    }
+    return s;
+}
+
+// One header block plus its data, padded to 512.
+fn entry(string name, int mode, string kind, string link, Vec<byte> data) -> Vec<byte> {
+    let h = zeros(512);
+    put(h, 0, name);
+    put(h, 100, octal(mode, 7));
+    put(h, 124, octal(data.len(), 11));
+    put(h, 156, kind);
+    put(h, 157, link);
+    put(h, 257, "ustar");
+    let out = h;
+    for b in data {
+        out.push(b);
+    }
+    while out.len() % 512 != 0 {
+        out.push(0 as byte);
+    }
+    return out;
+}
+
+fn cat(Vec<Vec<byte>> parts) -> Vec<byte> {
+    let out: Vec<byte> = Vec::new();
+    for p in parts {
+        for b in p {
+            out.push(b);
+        }
+    }
+    for b in zeros(1024) {
+        out.push(b);
+    }
+    return out;
+}
+
+fn none() -> Vec<byte> {
+    return Vec::new();
+}
+
+fn dest(string name) -> string {
+    let d = "/tmp/spool_untar_test_" + name;
+    let _ = remove_dir_all(d);
+    return d;
+}
+
+fn text_at(string path) -> string {
+    return from_bytes(read_bytes(path).unwrap_or(Vec::new())).unwrap_or("");
+}
+
+test("files, directories and symlinks, first component stripped") {
+    let d = dest("basic");
+    let tar = cat([
+        entry("coil/", 493, "5", "", none()),
+        entry("coil/bin/coil", 493, "0", "", to_bytes("#!coil")),
+        entry("coil/README", 420, "0", "", to_bytes("hello")),
+        entry("coil/bin/latest", 511, "2", "coil", none()),
+    ]);
+    let files = match extract_tar(tar, d, 1) {
+        Result::Ok(f) => f,
+        Result::Err(e) => panic e,
+    };
+    assert!(files.len() == 2, format("%i files", files.len()));
+    assert!(files[0].path == d + "/bin/coil" && files[0].mode == 493, files[0].path);
+    assert!(files[1].mode == 420, "README mode");
+    assert!(text_at(d + "/bin/coil") == "#!coil", "content");
+    assert!(text_at(d + "/README") == "hello", "content");
+    assert!(read_link(d + "/bin/latest").unwrap_or("") == "coil", "symlink");
+    let _ = remove_dir_all(d);
+}
+
+test("GNU long names and pax paths name the next entry") {
+    let d = dest("long");
+    let long = "top/" + "a".repeat(120) + "/file.txt";
+    let tar = cat([
+        entry("././@LongLink", 420, "L", "", to_bytes(long)),
+        entry("top/short", 420, "0", "", to_bytes("one")),
+        entry("PaxHeaders/x", 420, "x", "", to_bytes("30 path=top/from-pax.txt\n")),
+        entry("top/ignored", 420, "0", "", to_bytes("two")),
+    ]);
+    match extract_tar(tar, d, 1) {
+        Result::Ok(_) => 0,
+        Result::Err(e) => panic e,
+    };
+    assert!(text_at(d + "/" + "a".repeat(120) + "/file.txt") == "one", "long name");
+    assert!(text_at(d + "/from-pax.txt") == "two", "pax path");
+    assert!(path_exists(d + "/short") == false, "the header's own name is replaced");
+    let _ = remove_dir_all(d);
+}
+
+test("paths that leave the destination are refused") {
+    assert!(strip_path("/etc/passwd", 0).is_err(), "absolute");
+    assert!(strip_path("coil/../../x", 1).is_err(), "dot dot");
+    assert!(strip_path("coil/./bin//coil", 1).unwrap_or("") == "bin/coil", "normalised");
+    assert!(strip_path("coil", 1).unwrap_or("x") == "", "nothing left");
+    let d = dest("escape");
+    let evil = cat([entry("x/../../evil", 420, "0", "", to_bytes("no"))]);
+    assert!(extract_tar(evil, d, 0).is_err(), "dot dot entry");
+    let link = cat([entry("x/l", 511, "2", "../../etc", none())]);
+    assert!(extract_tar(link, d, 0).is_err(), "symlink out");
+    let _ = remove_dir_all(d);
+}
+
+test("a truncated archive fails") {
+    let d = dest("trunc");
+    let tar = entry("x/f", 420, "0", "", to_bytes("0123456789"));
+    // Claim more data than there is.
+    put(tar, 124, octal(4096, 11));
+    assert!(extract_tar(tar, d, 0).is_err(), "truncated");
+    let _ = remove_dir_all(d);
+}
