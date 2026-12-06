@@ -16,6 +16,8 @@ allow_exit = true
 read = true
 write = true
 env = true
+# spool downloads coil, spool and natives itself (coil-http + coil-tls).
+net = true
 # spool runs git, cc and coil with the built-in `process` module.
 exec = true
 
@@ -26,3 +28,20 @@ stdlib = { git = "https://github.com/ardax-corp/coil-stdlib.git", rev = "597d093
 toml = { git = "https://github.com/ardax-corp/coil-toml.git", rev = "ab540479e25b092e5b90ae66a174946e6c7836c4" }
 # Read API (get/at/as_*) for coil test/mutate --json events: ardax-corp/coil-json#10.
 json = { git = "https://github.com/ardax-corp/coil-json.git", rev = "08aaef4ced0cbc74105e1ec6a371a670e95cb56c" }
+# Progress bars and terminal handling (bytes bars, multi-bar, inline render).
+cli = { git = "https://github.com/ardax-corp/coil-cli.git", rev = "b1f3e28841c0638cbce72f1c7a1d7f71630bbb20" }
+# Panels for `spool doctor` (render_inline: ardax-corp/coil-tui#21).
+tui = { git = "https://github.com/ardax-corp/coil-tui.git", rev = "d9c6bb0baa8359ad89ddc012fd9dd6d8a9be2cd9" }
+# Downloads without curl: proxies, redirects, streamed bodies (coil-http#53).
+http = { git = "https://github.com/ardax-corp/coil-http.git", rev = "e0c0407b890e6679812d5dec3bcda937252fcd72" }
+# https for coil-http; libtls.a is linked into spool (coil-tls#33, #34).
+tls = { git = "https://github.com/ardax-corp/coil-tls.git", rev = "ed7b96c76730b504c04588e77ab0d32670345359", trusted = true }
+# Unpacking coil and spool release archives without tar (coil-deflate#9, coil-gzip#10).
+gzip = { git = "https://github.com/ardax-corp/coil-gzip.git", rev = "17b75a04e78ab627f2552b323ab84aaeeeea3944" }
+deflate = { git = "https://github.com/ardax-corp/coil-deflate.git", rev = "af98427aa6044ce39666ced7f53d627838b6772b" }
+
+[ffi]
+# coil-tls loads its Rust library as `tls`: linked into the packaged spool,
+# loaded from where bootstrap.sh puts it for `spool test` / `spool run`.
+allow = ["tls"]
+search_paths = ["./.bootstrap/tls-native/native"]

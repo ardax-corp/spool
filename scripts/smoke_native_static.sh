@@ -178,8 +178,15 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
   SHA="$(shasum -a 256 "$SRV/$TARGET/libpre.a" | awk '{print $1}')"
 fi
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
-  -addext subjectAltName=DNS:localhost -keyout "$S/key.pem" -out "$S/cert.pem" >/dev/null 2>&1
+# A throwaway CA and a localhost certificate it signs (rustls, which spool
+# downloads with, takes no self-signed leaf as its own anchor).
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=spool-smoke-ca \
+  -keyout "$S/ca-key.pem" -out "$S/ca.pem" >/dev/null 2>&1
+openssl req -newkey rsa:2048 -nodes -subj /CN=localhost \
+  -keyout "$S/key.pem" -out "$S/req.pem" >/dev/null 2>&1
+printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > "$S/ext.cnf"
+openssl x509 -req -in "$S/req.pem" -CA "$S/ca.pem" -CAkey "$S/ca-key.pem" -CAcreateserial \
+  -days 1 -extfile "$S/ext.cnf" -out "$S/cert.pem" >/dev/null 2>&1
 PORT_FILE="$S/port"
 cat > "$S/serve.py" <<'PY'
 import functools, http.server, ssl, sys
@@ -198,7 +205,10 @@ trap 'kill "$SRV_PID" 2>/dev/null || true' EXIT
 for _ in $(seq 50); do [[ -s "$PORT_FILE" ]] && break; sleep 0.1; done
 [[ -s "$PORT_FILE" ]] || fail "https server did not start"
 PORT="$(cat "$PORT_FILE")"
-export CURL_CA_BUNDLE="$S/cert.pem"
+# spool downloads with its own https client, trusting this CA (curl too,
+# under SPOOL_DOWNLOADER=curl).
+export SPOOL_CA_FILE="$S/ca.pem"
+export CURL_CA_BUNDLE="$S/ca.pem"
 export NO_PROXY="localhost,127.0.0.1${NO_PROXY:+,$NO_PROXY}"
 export no_proxy="$NO_PROXY"
 
