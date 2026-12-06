@@ -6,7 +6,13 @@ use io::fs::{remove_file};
 use clock::{wall_nanos};
 use string::{format};
 use text::{Searchable};
-use util::{join2, ensure_dir, home_dir, trim_or};
+use util::{join2, ensure_dir, home_dir, trim_or, path_exists};
+use sha256::{sha256_file};
+use env::{var};
+use task::{sleep};
+use conv::{parse_int};
+use cli::progress::{spinner};
+use cli::term::{stderr_is_tty};
 
 fn spawn(string program, Vec<string> argv) -> Result<int, string> {
     return match exec(program, argv) {
@@ -114,17 +120,58 @@ fn which(string program) -> string {
     };
 }
 
-/// sha256 (lowercase hex) of `file`, via sha256sum or shasum.
+/// sha256 (lowercase hex) of `file`, computed in spool (src/sha256.coil):
+/// no sha256sum / shasum needed.
 fn sha256_of(string file) -> Result<string, string> {
+    return sha256_file(file)?;
+}
+
+/// Whether to draw spinners and bars: stderr is a terminal and
+/// SPOOL_PROGRESS is not 0.
+fn progress_on() -> bool {
+    let off = match var("SPOOL_PROGRESS") {
+        Result::Ok(v) => v == "0",
+        Result::Err(_) => false,
+    };
+    return !off && stderr_is_tty();
+}
+
+/// `sh_capture`, with a spinner labelled `label` on stderr while it runs
+/// (on a terminal), cleared when it ends. The script runs as a background
+/// job that leaves its exit code in a file, so spool can keep drawing.
+fn sh_capture_spinning(string label, string script, Vec<string> args) -> Result<(int, string), string> {
+    if !progress_on() {
+        return sh_capture(script, args)?;
+    }
+    let out = scratch_file("out")?;
+    let status = out + ".status";
     let a: Vec<string> = Vec::new();
-    a.push(file);
-    let res = sh_capture(
-        "if command -v sha256sum >/dev/null 2>&1; then sha256sum \"$1\"; else shasum -a 256 \"$1\"; fi | awk '{print $1}'",
+    a.push(out);
+    a.push(status);
+    a.push(script);
+    for x in args {
+        a.push(x);
+    }
+    let started = sh_run(
+        "o=\"$1\"; st=\"$2\"; s=\"$3\"; shift 3; " +
+        "( sh -c \"$s\" spool \"$@\" > \"$o\"; echo $? > \"$st.tmp\"; mv \"$st.tmp\" \"$st\" ) </dev/null &",
         a,
     )?;
-    let (code, body) = res;
-    if code != 0 {
-        raise format("sha256 failed for %s", file);
+    if started != 0 {
+        raise "cannot start: " + label;
     }
-    return first_line(body);
+    let sp = spinner(label, true);
+    while !path_exists(status) {
+        sp.tick();
+        sleep(50);
+    }
+    sp.finish("");
+    let code = match parse_int(trim_or(read_text(status).unwrap_or(""))) {
+        Result::Ok(n) => n,
+        Result::Err(_) => 1,
+    };
+    let body = read_text(out).unwrap_or("");
+    let _ = remove_file(out);
+    let _ = remove_file(status);
+    return (code, body);
 }

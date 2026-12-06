@@ -14,6 +14,7 @@ use text::{Searchable, Text};
 use string::format;
 use util::{join2, ensure_dir, path_exists, path_dirname, home_dir, lines_of, trim_or, tsv_field};
 use proc::{sh_capture, sh_run, first_line, sha256_of};
+use fetch::{download};
 use toolchain::{ffi_native_flags, abs_under, package_native_rows, own_native_file};
 use manifest::{manifest_body, ffi_natives_parse, native_name, native_package, native_version, native_url, native_path, native_sha256, native_static, native_static_url, native_static_sha256, native_link_args};
 
@@ -91,18 +92,12 @@ fn cache_dir_for(string root, string package, string version, string hash16) -> 
     return join2(join2(join2(join2(root, "cache"), package), version), hash16);
 }
 
-/// Fetch `url` (https only) to `part`; on failure `part` is removed.
-fn curl_to(string part, string url) -> Result<int, string> {
+/// Fetch `url` (https only) to `part` and return its sha256; on failure
+/// `part` is removed. The built-in client (src/fetch.coil), or curl with
+/// SPOOL_DOWNLOADER=curl.
+fn fetch_part(string part, string url) -> Result<string, string> {
     drop_file(part);
-    let a: Vec<string> = Vec::new();
-    a.push(part);
-    a.push(url);
-    let code = sh_run("curl -fsSL --proto '=https' --proto-redir '=https' -o \"$1\" \"$2\"", a)?;
-    if code != 0 {
-        drop_file(part);
-        raise format("failed to fetch %s", url);
-    }
-    return 0;
+    return download(url, part, "")?;
 }
 
 /// A project row `coil natives dump` marks `missing`: its local file is not
@@ -131,7 +126,7 @@ fn fetch_missing(
     }
     ensure_dir(dest_dir)?;
     let part = dest + ".part";
-    curl_to(part, url)?;
+    let got = fetch_part(part, url)?;
     if sha.len() == 0 {
         match rename(part, dest) {
             Result::Ok(_) => 0,
@@ -143,13 +138,12 @@ fn fetch_missing(
                 package,
                 version,
                 dest,
-                sha256_of(dest)?,
+                got,
                 name,
             ),
         );
         return true;
     }
-    let got = sha256_of(part)?;
     if got != sha {
         drop_file(part);
         raise format("sha256 mismatch for %s: expected %s, got %s", package, sha, got);
@@ -204,8 +198,7 @@ fn fetch_one(
     }
     ensure_dir(dest_dir)?;
     let part = dest + ".part";
-    curl_to(part, url)?;
-    let got = sha256_of(part)?;
+    let got = fetch_part(part, url)?;
     if got != sha {
         drop_file(part);
         raise format("sha256 mismatch for %s: expected %s, got %s", package, sha, got);
@@ -610,8 +603,7 @@ fn fetch_static(string r) -> Result<(string, bool), string> {
     }
     ensure_dir(dir)?;
     let part = dest + ".part";
-    curl_to(part, url)?;
-    let got = sha256_of(part)?;
+    let got = fetch_part(part, url)?;
     if got != sha {
         drop_file(part);
         raise format("static_sha256 mismatch for native %s (%s): expected %s, got %s", name, url, sha, got);
