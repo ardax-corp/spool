@@ -122,12 +122,16 @@ fn checkout_path(string tree) -> Result<string, string> {
 /// bare clone and its worktree list, and git does not serialise `clone`,
 /// `fetch` and `worktree` against each other. A lock whose owner is gone
 /// (spool killed) is taken over; after ten minutes the waiter gives up
-/// (exit 5).
+/// (exit 5). A takeover holds `<bare>.lock.takeover` and removes the lock
+/// only if it still names the dead pid the waiter read: the owner may have
+/// let it go and another install taken it in between (spool#84).
 fn bare_lock_script() -> string {
     return "lock=\"$1.lock\"; n=0; " +
            "while ! mkdir \"$lock\" 2>/dev/null; do " +
            "pid=$(cat \"$lock/pid\" 2>/dev/null); " +
-           "if [ -n \"$pid\" ] && ! kill -0 \"$pid\" 2>/dev/null; then rm -rf \"$lock\"; continue; fi; " +
+           "if [ -n \"$pid\" ] && ! kill -0 \"$pid\" 2>/dev/null && mkdir \"$lock.takeover\" 2>/dev/null; then " +
+           "if [ \"$(cat \"$lock/pid\" 2>/dev/null)\" = \"$pid\" ]; then rm -rf \"$lock\"; fi; " +
+           "rmdir \"$lock.takeover\"; continue; fi; " +
            "n=$((n+1)); if [ \"$n\" -ge 6000 ]; then exit 5; fi; sleep 0.1; " +
            "done; echo $$ > \"$lock/pid\"; trap 'rm -rf \"$lock\"' EXIT; ";
 }
