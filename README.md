@@ -227,7 +227,7 @@ way the library resolves them itself.
 | Command | What it does |
 |---|---|
 | `new <name> [--lib] [--no-git]` / `init` | scaffold `coil.toml`, `src/`, `tests/`, `.gitignore` (and `git init`) |
-| `build [-o PATH] [-O LEVEL] [--jit \| --native]` | `coil package` of `[entry].file` (default `src/main.coil`) into `target/<name>`: a native executable, or the JIT runner with `--jit` (see [Packaging mode](#packaging-mode)); the shared natives it pins go into the natives cache. A `lib` or `module` project builds for a host instead (see [Embedding](#embedding)) |
+| `build [-o PATH] [-O LEVEL] [--jit \| --native] [--target TRIPLE]` | `coil package` of `[entry].file` (default `src/main.coil`) into `target/<name>`: a native executable, or the JIT runner with `--jit` (see [Packaging mode](#packaging-mode)); the shared natives it pins go into the natives cache. `--target` builds for another OS or CPU into `target/<triple>/<name>` (see [Cross builds](#cross-builds)). A `lib` or `module` project builds for a host instead (see [Embedding](#embedding)) |
 | `run [-O LEVEL] [--jit \| --native] [-- ARGS]` | build, then exec `target/<name>` with ARGS and its exit code |
 | `check` | `coil compile` without packaging |
 | `clean [--all]` | remove `target/` (`--all`: also `.spool/`) |
@@ -246,10 +246,11 @@ way the library resolves them itself.
 | `update [name]` | re-resolve to the newest allowed versions (moves `rev` branches and `latest`) |
 | `tree` | print the dependency graph |
 | `outdated` | locked vs newest compatible vs newest tag (`latest`: locked sha vs the current tip) |
-| `download [EXE]` | fetch FFI natives for the project (shared libraries and prebuilt static archives) or a packaged EXE |
+| `download [EXE] [--target TRIPLE]` | fetch FFI natives for the project (shared libraries and prebuilt static archives; `--target`: the static archives for that target) or a packaged EXE |
 | `allow-include <name>` | allow a dependency's include-hook |
 | `allow-comptime <name>` | let a dependency's compile-time code use its own `[comptime]` grants |
-| `doctor [--plain\|--json] [--online]` | check coil, its native runtime (`libcoil.a`), `cc`, git, sh, downloads, the install, your shell (`PATH`, completions), stdlib and project roots |
+| `target add\|list\|remove TRIPLE...` | install, list or delete the link kits cross builds need (see [Cross builds](#cross-builds)) |
+| `doctor [--plain\|--json] [--online]` | check coil, its native runtime (`libcoil.a`), `cc`, git, sh, downloads, the install, cross-build targets (lld, installed kits), your shell (`PATH`, completions), stdlib and project roots |
 | `setup [--channel C] [--path] [--completions] [--shell S]` | install coil (and spool itself) into `~/.coil/bin`; put it on `PATH` and load tab completion in your shell |
 | `completions SHELL` | print spool's tab-completion script (bash, zsh, fish, powershell, elvish, nushell, clink) |
 | `self-update [--coil-only\|--spool-only]` | update coil and spool to the newest build of their channel |
@@ -526,8 +527,9 @@ coil's `expected library at <checkout>/native/libtls.so`.
 
 - **native** (the default): `coil package` compiles the program to machine
   code and links it with coil's runtime (`libcoil.a`, beside `coil`) using
-  the host C compiler (`cc`, or `$CC`). It builds for the host only. When the
-  host cannot link one, coil warns and packages the JIT runner instead.
+  the host C compiler (`cc`, or `$CC`). When the host cannot link one, coil
+  warns and packages the JIT runner instead. `--target` builds for another
+  OS or CPU (see [Cross builds](#cross-builds)).
 - **jit**: the JIT runner with the compiled program inside (`coil package
   --no-aot`). It compiles to machine code when it starts and needs no linker.
 
@@ -565,8 +567,9 @@ link_args = ["-lSDL2", "-lm"]    # the archive's own libraries, after it
 - The archive comes from one of two places, prebuilt first:
   - `static_url = "https://…/{target}/libsdl.a"` with its `static_sha256`
     (required: coil pins no linked archive, so this hash is its only check).
-    `{target}` is the host triple (`x86_64-unknown-linux-gnu`,
-    `x86_64-unknown-linux-musl`, `aarch64-apple-darwin`, …). spool fetches it
+    `{target}` is the triple of the build: the host's
+    (`x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`,
+    `aarch64-apple-darwin`, …), or the one `spool build --target` names. spool fetches it
     once into `~/.coil/natives/static/<package>/<version>/<sha256_16>/lib<name>.a`
     and links it from there. One `{target}` URL serves several targets
     with a different archive each, so `static_sha256` may also be a table
@@ -581,8 +584,56 @@ link_args = ["-lSDL2", "-lm"]    # the archive's own libraries, after it
   - `static`, a file in the declaring checkout that its build script (or
     `make`) produces, as for shared natives below. spool checks it exists
     before running coil.
-- Native builds are for the host only, and the executable still links libc,
-  libdl and pthread dynamically.
+- A native build for the host still links libc, libdl and pthread
+  dynamically; a cross build links what its target kit says (static musl on
+  Linux).
+
+### Cross builds
+
+`spool build --target TRIPLE` packages the program for another OS or CPU
+from any machine, with no C compiler, zig or SDK: coil compiles it for that
+target and links it with lld and the target's *link kit* (coil's runtime for
+that target, its startup objects, C library or stubs and import libraries).
+
+```bash
+spool target add x86_64-pc-windows-gnu aarch64-apple-darwin
+spool build --target x86_64-pc-windows-gnu    # target/x86_64-pc-windows-gnu/<name>.exe
+spool build --target aarch64-apple-darwin     # target/aarch64-apple-darwin/<name>
+```
+
+The cross targets are `x86_64-unknown-linux-musl` and
+`aarch64-unknown-linux-musl` (fully static, any distro),
+`x86_64-pc-windows-gnu`, `aarch64-apple-darwin` and `x86_64-apple-darwin`
+(ad-hoc signed); `spool target list --available` shows which of them the
+release has kits for. glibc Linux and `windows-msvc` build only on their own
+machines. `--target host` (or the host's own triple) is a normal build.
+
+- `spool target add TRIPLE...` downloads `coil-target-<triple>.tar.gz` from
+  the coil-lang release of the channel `spool setup` installed coil from
+  (`--channel` picks another), checks it against the release's `SHA256SUMS`
+  and unpacks it into `~/.coil/targets/<triple>` (`$COIL_HOME/targets`). A kit
+  links only with the coil build it was made with (`coil targets
+  --build-id`), so `add` refuses one from another build and says to run
+  `spool self-update`, which brings coil to the channel's newest build and
+  downloads every installed kit again. `--force` downloads again and skips
+  that check.
+- `spool target list` shows the host triple, the lld coil links with and each
+  installed kit (and whether this coil can use it); `--available` adds the
+  kits the release has. `spool target remove TRIPLE...` deletes kits.
+  `spool doctor` shows the same in its Targets panel.
+- lld comes with coil (`targets/lld/` beside it in the release archive);
+  `COIL_LLD` names another. coil also reads kits from `COIL_TARGETS_DIR`
+  and `targets/` beside it.
+- Natives go into a cross build statically: each `[[ffi.native]]` row needs a
+  `static_url` with `{target}` and a `static_sha256` entry for that triple
+  (see [Static natives](#static-natives)); `spool download --target TRIPLE`
+  fetches them ahead of time. A shared library spool has is the host's, so a
+  row with only `path`, or a `static` archive built on this machine, makes a
+  cross build fail and names the row. coil-tls, coil-crypto and coil-regex
+  publish archives for every target.
+- `[package] kind = "lib"` takes `--target` too (`target/<triple>/lib<name>.a`);
+  a `module` (`.ccoil`) runs on any target and takes none. `spool run` runs on
+  this machine only.
 
 ## Embedding
 
