@@ -95,6 +95,11 @@ fn report_flags(Spec s, string path) {
     s.switch(path, "plain", "", "coil's own text report");
 }
 
+/// Completion values for `--target`: the triples coil cross-builds for.
+fn cross_targets() -> string {
+    return "values:x86_64-pc-windows-gnu,aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl";
+}
+
 /// spool's command line as a completion spec.
 fn spool_spec() -> string {
     let s = new Spec(Vec::new());
@@ -117,6 +122,7 @@ fn spool_spec() -> string {
     opt_level(s, "build");
     s.switch("build", "jit", "", "Package the JIT runner");
     s.switch("build", "native", "", "Link a native executable (the default)");
+    s.valued("build", "target", "", "TRIPLE", cross_targets(), "Build for another OS/CPU (see spool target)");
     s.cmd("run", "Build, then run target/NAME ARGS");
     opt_level(s, "run");
     s.switch("run", "jit", "", "Package the JIT runner");
@@ -166,6 +172,7 @@ fn spool_spec() -> string {
     s.cmd("tree", "Print the dependency graph");
     s.cmd("outdated", "Compare locked tags with the remote");
     s.cmd("download", "Fetch FFI natives (project or packaged EXE)");
+    s.valued("download", "target", "", "TRIPLE", cross_targets(), "Fetch static archives for this target");
     s.arg("download", "EXE", "file", false, "A packaged executable");
     s.cmd("allow-include", "Allow a dependency's include-hook");
     s.arg("allow-include", "NAME", "", false, "Package name");
@@ -185,6 +192,16 @@ fn spool_spec() -> string {
     s.switch("self-update", "coil-only", "", "Update coil only");
     s.switch("self-update", "spool-only", "", "Update spool only");
     s.switch("self-update", "force", "", "Reinstall even when up to date");
+    s.cmd("target", "Link kits for cross builds");
+    s.cmd("target add", "Install link kits from coil's release");
+    s.valued("target add", "channel", "", "CHANNEL", "values:stable,edge", "Release channel or tag");
+    s.switch("target add", "force", "", "Download again, and take a kit from another coil build");
+    s.arg("target add", "TRIPLE", cross_targets(), true, "Target triples");
+    s.cmd("target list", "Installed kits and lld");
+    s.switch("target list", "available", "", "Also list the kits the release has");
+    s.valued("target list", "channel", "", "CHANNEL", "values:stable,edge", "Release channel or tag");
+    s.cmd("target remove", "Delete installed kits");
+    s.arg("target remove", "TRIPLE", cross_targets(), true, "Target triples");
     s.cmd("doctor", "Check the toolchain, system, install and project");
     s.switch("doctor", "plain", "", "Plain lines instead of panels");
     s.switch("doctor", "json", "", "One JSON object");
