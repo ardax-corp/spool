@@ -1,0 +1,92 @@
+use tests::assert;
+use text::{Searchable};
+use shells::{shell_kind, pick_shell, completion_shell, completion_ext, rc_file, path_line, path_advice, completion_line};
+
+test("shell names and paths map to the shells spool knows") {
+    assert!(shell_kind("/bin/bash") == "bash");
+    assert!(shell_kind("/usr/bin/zsh") == "zsh");
+    assert!(shell_kind("-zsh") == "zsh");
+    assert!(shell_kind("/opt/homebrew/bin/fish") == "fish");
+    assert!(shell_kind("/usr/local/bin/nu") == "nushell");
+    assert!(shell_kind("elvish") == "elvish");
+    assert!(shell_kind("/usr/bin/pwsh") == "powershell");
+    assert!(shell_kind("C:\\Program Files\\PowerShell\\7\\pwsh.exe") == "powershell");
+    assert!(shell_kind("/bin/tcsh") == "tcsh");
+    assert!(shell_kind("/bin/csh") == "tcsh");
+    assert!(shell_kind("/bin/dash") == "sh");
+    assert!(shell_kind("/bin/ksh") == "sh");
+}
+
+test("--shell wins over $SHELL; Windows defaults to PowerShell") {
+    assert!(pick_shell("fish", "/bin/bash", "linux") == "fish");
+    assert!(pick_shell("", "/bin/zsh", "macos") == "zsh");
+    assert!(pick_shell("", "", "windows") == "powershell");
+    assert!(pick_shell("", "", "linux") == "sh");
+}
+
+test("completion scripts exist for six shells") {
+    assert!(completion_shell("bash") == "bash");
+    assert!(completion_shell("nushell") == "nushell");
+    assert!(completion_shell("powershell") == "powershell");
+    assert!(completion_shell("tcsh") == "");
+    assert!(completion_shell("sh") == "");
+    assert!(completion_ext("nushell") == "nu");
+    assert!(completion_ext("powershell") == "ps1");
+    assert!(completion_ext("elvish") == "elv");
+    assert!(completion_ext("zsh") == "zsh");
+}
+
+test("each shell has its own start-up file") {
+    let h = "/home/u";
+    assert!(rc_file("bash", h, "linux", "", "") == "/home/u/.bashrc");
+    assert!(rc_file("bash", h, "macos", "", "") == "/home/u/.bash_profile");
+    assert!(rc_file("zsh", h, "linux", "", "") == "/home/u/.zshrc");
+    assert!(rc_file("zsh", h, "linux", "", "/home/u/.config/zsh") == "/home/u/.config/zsh/.zshrc");
+    assert!(rc_file("fish", h, "linux", "", "") == "/home/u/.config/fish/conf.d/coil.fish");
+    assert!(rc_file("fish", h, "linux", "/x", "") == "/x/fish/conf.d/coil.fish");
+    assert!(rc_file("nushell", h, "linux", "", "") == "/home/u/.config/nushell/config.nu");
+    assert!(rc_file("nushell", h, "macos", "", "") == "/home/u/Library/Application Support/nushell/config.nu");
+    assert!(rc_file("elvish", h, "linux", "", "") == "/home/u/.config/elvish/rc.elv");
+    assert!(rc_file("powershell", h, "linux", "", "") == "/home/u/.config/powershell/Microsoft.PowerShell_profile.ps1");
+    assert!(rc_file("tcsh", h, "linux", "", "") == "/home/u/.tcshrc");
+    assert!(rc_file("sh", h, "linux", "", "") == "/home/u/.profile");
+}
+
+test("PATH lines are in each shell's own syntax") {
+    let d = "/home/u/.coil/bin";
+    assert!(path_line("bash", d) == "export PATH='/home/u/.coil/bin':\"$PATH\"");
+    assert!(path_line("zsh", d) == path_line("sh", d));
+    assert!(path_line("fish", d) == "fish_add_path -g '/home/u/.coil/bin'");
+    assert!(path_line("nushell", d) == "$env.PATH = ($env.PATH | prepend '/home/u/.coil/bin')");
+    assert!(path_line("elvish", d) == "set paths = ['/home/u/.coil/bin' $@paths]");
+    assert!(path_line("powershell", d) == "$env:PATH = '/home/u/.coil/bin' + [IO.Path]::PathSeparator + $env:PATH");
+    assert!(path_line("tcsh", d) == "set path = ('/home/u/.coil/bin' $path)");
+}
+
+test("quotes in a path stay quoted") {
+    assert!(path_line("bash", "/a'b") == "export PATH='/a'\\''b':\"$PATH\"");
+    assert!(path_line("powershell", "/a'b").starts_with("$env:PATH = '/a''b'"));
+    assert!(path_line("nushell", "/a'b") == "$env.PATH = ($env.PATH | prepend r#'/a'b'#)");
+}
+
+test("PATH advice names the shell and the file, or the command") {
+    let a = path_advice("zsh", "/d", "/home/u/.zshrc", "linux");
+    assert!(a.len() == 2);
+    assert!(a[0].contains("zsh") && a[0].contains("/home/u/.zshrc"));
+    assert!(a[1] == path_line("zsh", "/d"));
+    let f = path_advice("fish", "/d", "/x", "linux");
+    assert!(f[1] == "fish_add_path '/d'");
+    let w = path_advice("powershell", "C:\\Users\\u\\.coil\\bin", "", "windows");
+    assert!(w[1].contains("SetEnvironmentVariable('Path'") && w[1].contains("'User'"));
+}
+
+test("completion lines load the script once it exists") {
+    let f = "/home/u/.coil/completions/spool.bash";
+    assert!(completion_line("bash", f) == "[ -f '/home/u/.coil/completions/spool.bash' ] && . '/home/u/.coil/completions/spool.bash'");
+    assert!(completion_line("zsh", "/c/spool.zsh").contains("compinit"));
+    assert!(completion_line("fish", "/c/spool.fish") == "test -f '/c/spool.fish'; and source '/c/spool.fish'");
+    assert!(completion_line("nushell", "/c/spool.nu") == "source '/c/spool.nu'");
+    assert!(completion_line("elvish", "/c/spool.elv") == "eval (slurp < '/c/spool.elv')");
+    assert!(completion_line("powershell", "/c/spool.ps1") == "if (Test-Path '/c/spool.ps1') { . '/c/spool.ps1' }");
+    assert!(completion_line("tcsh", "/c/x") == "");
+}

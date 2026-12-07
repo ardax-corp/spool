@@ -1,0 +1,51 @@
+use tests::assert;
+use text::{Searchable};
+use completions::{spool_spec, completion_shell_name, completion_shells};
+
+test("the spec starts with spool and lists every command") {
+    let spec = spool_spec();
+    assert!(spec.starts_with("cmd\tspool\t"));
+    let cmds = "new init build run check clean test coverage infect fmt debug dissect lsp coil install add remove update tree outdated download allow-include allow-comptime setup self-update doctor completions cache version help";
+    for c in cmds.split(" ") {
+        assert!(spec.contains("\ncmd\t" + c + "\t"));
+    }
+    assert!(spec.contains("\nalias\tremove\trm\n"));
+    assert!(spec.contains("\ncmd\tcache gc\t"));
+}
+
+test("forwarded commands take coil's flags") {
+    let spec = spool_spec();
+    assert!(spec.contains("\nlike\ttest\ttest\n"));
+    assert!(spec.contains("\nlike\tcoverage\ttest\n"));
+    assert!(spec.contains("\nlike\tinfect\tmutate\n"));
+    assert!(spec.contains("\nlike\tdebug\tdebug\n"));
+    assert!(spec.contains("\nlike\tdissect\tdissect\n"));
+}
+
+test("every record has its fields") {
+    for line in spool_spec().split("\n") {
+        if line.len() == 0 {
+            continue;
+        }
+        let f = line.split("\t");
+        let kind = f[0];
+        if kind == "cmd" || kind == "alias" || kind == "like" {
+            assert!(f.len() == 3);
+        } else if kind == "flag" {
+            assert!(f.len() == 7);
+        } else if kind == "arg" {
+            assert!(f.len() == 6);
+        } else {
+            assert!(false);
+        }
+    }
+}
+
+test("shell names and aliases") {
+    assert!(completion_shells().len() == 7);
+    assert!(completion_shell_name("bash") == "bash");
+    assert!(completion_shell_name("PWSH") == "powershell");
+    assert!(completion_shell_name("nu") == "nushell");
+    assert!(completion_shell_name("cmd") == "clink");
+    assert!(completion_shell_name("tcsh") == "");
+}
