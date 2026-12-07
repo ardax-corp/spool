@@ -1,0 +1,217 @@
+// spool's downloader (src/fetch.coil) against a loopback HTTP server: one
+// stream, parallel byte ranges, checksum mismatch and HTTP errors.
+use tests::assert;
+use io::Stream;
+use io::net::tcp::{listen, local_addr, connect_timeout};
+use io::{close};
+use io::sync::{write_all, accept_wait};
+use io::fs::{remove_file};
+use io::file::{read_bytes};
+use string::{to_bytes, from_bytes, format};
+use text::{Searchable, Text};
+use conv::{parse_int};
+use task::{scope, Scope};
+use http::conn::{HttpConn, read_http_head, close_conn};
+use fetch::{Fetch, download_with, fetch_text_with};
+use sha256::{sha256_hex};
+use util::{path_exists};
+
+fn payload(int n) -> Vec<byte> {
+    let out: Vec<byte> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        out.push(((i * 7 + i / 251) % 256) as byte);
+        i = i + 1;
+    }
+    return out;
+}
+
+// `bytes=A-B` of a request head, or (-1, -1).
+fn range_of(string head) -> (int, int) {
+    for line in head.split("\r\n") {
+        if line.to_lower().starts_with("range: bytes=") {
+            let spec = line.slice(13, line.len()).unwrap_or("");
+            match spec.split_once("-") {
+                Option::Some(pair) => {
+                    let (a, b) = pair;
+                    return (parse_int(a).unwrap_or(-1), parse_int(b).unwrap_or(-1));
+                },
+                Option::None => {},
+            };
+        }
+    }
+    return (-1, -1);
+}
+
+fn slice_of(Vec<byte> data, int from, int to) -> Vec<byte> {
+    let out: Vec<byte> = Vec::new();
+    let i = from;
+    while i <= to {
+        out.push(data[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Answers `conns` connections, one request each: `status` for a plain GET
+// (with Accept-Ranges when `ranges`), 206 with the slice for a Range. The
+// connection numbered `drop` (from 0; -1 for none) is closed after half its
+// body, as a network that drops a transfer does.
+fn serve(Stream listener, Vec<byte> data, int conns, int status, bool ranges, int drop) -> int {
+    let i = 0;
+    while i < conns {
+        let sock = match accept_wait(listener) {
+            Result::Ok(s) => s,
+            Result::Err(_) => panic "accept",
+        };
+        let c = HttpConn::wrap(sock);
+        let head = match read_http_head(c) {
+            Result::Ok(h) => from_bytes(h).unwrap_or(""),
+            Result::Err(e) => panic e.show(),
+        };
+        let (from, to) = range_of(head);
+        let body = data;
+        let first = format("HTTP/1.1 %i X\r\n", status);
+        if from >= 0 {
+            body = slice_of(data, from, to);
+            first = "HTTP/1.1 206 Partial Content\r\n" +
+                format("Content-Range: bytes %i-%i/%i\r\n", from, to, data.len());
+        } else if ranges {
+            first = first + "Accept-Ranges: bytes\r\n";
+        }
+        let resp = first + format("Content-Length: %i\r\nConnection: close\r\n\r\n", body.len());
+        let _ = write_all(sock, to_bytes(resp));
+        if i == drop {
+            body = slice_of(body, 0, body.len() / 2 - 1);
+        }
+        let _ = write_all(sock, body);
+        close_conn(c);
+        i = i + 1;
+    }
+    return i;
+}
+
+fn opts(int jobs) -> Fetch {
+    return new Fetch(false, jobs, false, "test", 1000);
+}
+
+// Downloads from a server answering `conns` connections; the result.
+fn run(Vec<byte> data, int conns, int status, bool ranges, Fetch f, string dest, string sha) -> Result<string, string> {
+    return run_drop(data, conns, status, ranges, -1, f, dest, sha);
+}
+
+// `run`, with connection `drop` cut short.
+fn run_drop(Vec<byte> data, int conns, int status, bool ranges, int drop, Fetch f, string dest, string sha) -> Result<string, string> {
+    let listener = match listen("127.0.0.1", 0) {
+        Result::Ok(l) => l,
+        Result::Err(_) => panic "listen",
+    };
+    let port = match local_addr(listener) {
+        Result::Ok(a) => {
+            let (_, p) = a;
+            p
+        },
+        Result::Err(_) => panic "local_addr",
+    };
+    let url = format("http://127.0.0.1:%i/file.bin", port);
+    let out = scope(fn (Scope s) use (listener, data, conns, status, ranges, drop, f, url, dest, sha, port) {
+        let srv = s.spawn(fn () use (listener, data, conns, status, ranges, drop) {
+            return serve(listener, data, conns, status, ranges, drop);
+        });
+        let r = download_with(f, url, dest, sha);
+        if drop >= 0 {
+            // A download that gave up leaves the server waiting: hand it
+            // its remaining connections so the test ends either way.
+            let k = 0;
+            while k < conns {
+                match connect_timeout("127.0.0.1", port, 1000) {
+                    Result::Ok(c) => {
+                        let _ = write_all(c, to_bytes("GET /x HTTP/1.1\r\nHost: x\r\n\r\n"));
+                        let _ = close(c);
+                    },
+                    Result::Err(_) => {},
+                };
+                k = k + 1;
+            }
+        }
+        let _ = srv.join();
+        return r;
+    });
+    return match out {
+        Result::Ok(r) => r,
+        Result::Err(_) => Result::Err("scope failed"),
+    };
+}
+
+fn tmp(string name) -> string {
+    return "/tmp/spool_fetch_test_" + name;
+}
+
+test("one stream, sha256 while it arrives") {
+    let data = payload(5000);
+    let dest = tmp("one");
+    let r = run(data, 1, 200, false, opts(4), dest, sha256_hex(data));
+    assert!(r.is_ok(), format("%v", r));
+    assert!(read_bytes(dest).unwrap_or(Vec::new()) == data, "content");
+    assert!(path_exists(dest + ".part") == false, "no .part left");
+    let _ = remove_file(dest);
+}
+
+test("parallel byte ranges join in order") {
+    let data = payload(10007);
+    let dest = tmp("parallel");
+    // The first GET, then one connection per range.
+    let r = run(data, 5, 200, true, opts(4), dest, "");
+    assert!(r.is_ok(), format("%v", r));
+    assert!(r.unwrap_or("") == sha256_hex(data), "sha of the joined file");
+    assert!(read_bytes(dest).unwrap_or(Vec::new()) == data, "content");
+    assert!(path_exists(dest + ".part.0") == false, "parts removed");
+    let _ = remove_file(dest);
+}
+
+test("a dropped transfer is retried") {
+    let data = payload(5000);
+    let dest = tmp("retry_one");
+    // The first connection is cut short; the second serves it whole.
+    let r = run_drop(data, 2, 200, false, 0, opts(1), dest, sha256_hex(data));
+    assert!(r.is_ok(), format("%v", r));
+    assert!(read_bytes(dest).unwrap_or(Vec::new()) == data, "content");
+    let _ = remove_file(dest);
+}
+
+test("a dropped byte range is fetched again") {
+    let data = payload(10007);
+    let dest = tmp("retry_range");
+    // The first GET, four ranges (one cut short), and that range again.
+    let r = run_drop(data, 6, 200, true, 2, opts(4), dest, "");
+    assert!(r.is_ok(), format("%v", r));
+    assert!(r.unwrap_or("") == sha256_hex(data), "sha of the joined file");
+    assert!(read_bytes(dest).unwrap_or(Vec::new()) == data, "content");
+    let _ = remove_file(dest);
+}
+
+test("checksum mismatch leaves nothing behind") {
+    let data = payload(300);
+    let dest = tmp("mismatch");
+    let r = run(data, 1, 200, false, opts(1), dest, sha256_hex(to_bytes("other")));
+    assert!(r.is_err(), "must fail");
+    assert!(path_exists(dest) == false, "no file");
+    assert!(path_exists(dest + ".part") == false, "no .part");
+}
+
+test("an HTTP error status fails") {
+    let dest = tmp("404");
+    let r = run(payload(10), 1, 404, false, opts(1), dest, "");
+    let msg = match r {
+        Result::Ok(_) => "",
+        Result::Err(e) => e,
+    };
+    assert!(msg.contains("HTTP 404"), msg);
+    assert!(path_exists(dest) == false, "no file");
+}
+
+test("plain http is refused by default") {
+    let f = new Fetch(true, 1, false, "", 1000);
+    let r = fetch_text_with(f, "http://127.0.0.1:1/x");
+    assert!(r.is_err(), "refused");
+}

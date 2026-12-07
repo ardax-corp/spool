@@ -1,11 +1,11 @@
 // spool — Coil project and dependency manager (standalone; build with bootstrap.sh).
 use env::{args, var, cwd, exit};
-use term::{println, eprintln};
+use term::{println, eprintln, print};
 use io::fs::remove_dir_all;
 use string::format;
 use text::{Joined, Searchable};
 use util::{join2, path_exists, path_dirname, path_is_absolute, ensure_dir, home_dir, trim_or, check_pkg_name, check_git_url, vec_has};
-use cli::{parse_args, opt, has, positionals, raw_args, at_most, strs, strs2, strs3, strs4, no_strs};
+use argv::{parse_args, opt, has, positionals, raw_args, at_most, strs, strs2, strs3, strs4, no_strs};
 use version::spool_version;
 use proc::{run_in, spawn, sh_run, sh_capture, which};
 use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, env_or, package_native_flags, packaged_shared_rows, package_mode, build_kind, coil_runtime_lib};
@@ -21,7 +21,10 @@ use config::cache_root;
 use git::ls_remote_tags;
 use tags::{parse_ls_remote, ls_remote_tag_names};
 use semver::has_version_tag;
-use setup::cmd_setup;
+use setup::{cmd_setup, cmd_self_update, install_section, self_path};
+use doctor::{Section, section, healthy, render_plain, render_json, render_panels};
+use cli::term::{stdout_is_tty, columns};
+use cli::color::{color_level_from_env};
 use cachegc::{cache_gc, register_project};
 
 fn usage() -> string {
@@ -71,8 +74,14 @@ Dependencies:
   allow-comptime <name>             give a dependency the compile-time grants it asks for
 
 Tooling:
-  setup [--channel stable|edge|TAG] fetch the coil toolchain into ~/.coil
-  doctor                            check the toolchain and environment
+  setup [--channel stable|edge|TAG] [--path] [--bin-dir DIR] [--coil-only]
+                                    install coil, and this spool, into ~/.coil/bin
+                                    (--path: add it to PATH in your shell profile)
+  self-update [--channel C] [--coil-only | --spool-only] [--force]
+                                    update coil and spool to their newest build
+  doctor [--plain | --json] [--online]
+                                    check the toolchain, system, install and project
+                                    (--online: also ask whether updates are out)
   cache dir | cache clean           show or clear the shared git cache
   cache gc [--dry-run]              remove cached checkouts and static natives no project uses
   version, --version                print the spool version
@@ -82,8 +91,11 @@ Lifecycle flags (install/add/update/remove):
   --enable-scripts    run [scripts] and allowlisted include-hooks
   --ignore-scripts    never run hooks (wins over --enable-scripts)
 
-Environment: COIL, COIL_STDLIB_REPO, XDG_CACHE_HOME, SPOOL_PROJECT,
+Environment: COIL, COIL_HOME, COIL_STDLIB_REPO, XDG_CACHE_HOME, SPOOL_PROJECT,
              SPOOL_IGNORE_SCRIPTS=0
+Downloads:   HTTPS_PROXY / NO_PROXY, SPOOL_CA_FILE (extra CA bundle),
+             SPOOL_DOWNLOAD_JOBS (parallel parts, default 4), SPOOL_PROGRESS=0,
+             SPOOL_DOWNLOADER=curl (use curl instead of the built-in client)
 ";
 }
 
@@ -1021,91 +1033,114 @@ fn cmd_allow_comptime(Vec<string> rest) -> Result<int, string> {
 
 // ---- tooling ---------------------------------------------------------------
 
-fn doctor_line(string label, string value, bool ok) -> bool {
-    let mark = "ok     ";
-    if ok == false {
-        mark = "missing";
-    }
-    out(format("  [%s] %s %s", mark, label, value));
-    return ok;
-}
-
 fn cmd_doctor(Vec<string> rest) -> Result<int, string> {
-    parse_args(rest, no_strs(), no_strs())?;
-    out("spool " + spool_version());
-    let good = true;
+    let p = parse_args(rest, no_strs(), strs3("--plain", "--json", "--online"))?;
+    let head = "spool " + spool_version();
+    let sections: Vec<Section> = Vec::new();
+
+    let tc = section("Toolchain");
+    match self_path() {
+        Result::Ok(me) => tc.ok("spool", spool_version() + "  " + me),
+        Result::Err(_) => tc.ok("spool", spool_version()),
+    };
     let coil = find_coil();
     if coil.len() > 0 {
-        good = doctor_line("coil", coil + " (" + coil_version_output(coil) + ")", true) && good;
+        tc.ok("coil", coil_version_output(coil) + "  " + coil);
         // Native packages (spool build without --jit) link with the runtime
         // and the host C compiler; without them coil packages the JIT runner.
         let rt = coil_runtime_lib(coil);
         if rt.len() > 0 {
-            doctor_line("coil runtime", rt, true);
+            tc.ok("coil runtime", rt);
         } else {
-            doctor_line("coil runtime", "(libcoil.a beside coil, or COIL_RT_LIB; native builds need it)", false);
+            tc.warn("coil runtime", "(libcoil.a beside coil, or COIL_RT_LIB; native builds need it)");
         }
         let cc = env_or("CC", "cc");
         let cc_path = which(cc);
         if cc_path.len() > 0 {
-            doctor_line("cc", cc_path, true);
+            tc.ok("cc", cc_path);
         } else {
-            doctor_line("cc", "(" + cc + " not found; native builds link with it)", false);
+            tc.warn("cc", "(" + cc + " not found; native builds link with it)");
         }
-        doctor_line("coil mutate", "(spool infect)", coil_has_command(coil, "mutate"));
-        doctor_line(
-            "coil test --json",
-            "(rendered spool test / coverage)",
-            coil_streams_json(coil, "test"),
-        );
+        tc.want("coil mutate", "spool infect", coil_has_command(coil, "mutate"));
+        tc.want("coil test --json", "rendered spool test / coverage", coil_streams_json(coil, "test"));
     } else {
-        good = doctor_line("coil", "(spool setup, or set COIL)", false) && good;
+        tc.missing("coil", "not found: run `spool setup`, or set COIL");
     }
+    sections.push(tc);
+
+    let sys = section("System");
+    for tool in strs2("git", "sh") {
+        let w = which(tool);
+        if w.len() > 0 {
+            sys.ok(tool, w);
+        } else {
+            sys.missing(tool, "not found on PATH");
+        }
+    }
+    if env_or("SPOOL_DOWNLOADER", "") == "curl" {
+        let curl = which("curl");
+        sys.need("downloads", "curl (SPOOL_DOWNLOADER=curl)  " + curl, curl.len() > 0);
+    } else {
+        sys.ok("downloads", "built in: https, sha256 checked, no curl or tar");
+    }
+    let proxy = env_or("HTTPS_PROXY", env_or("https_proxy", ""));
+    if proxy.len() > 0 {
+        sys.ok("proxy", proxy);
+    }
+    let ca = env_or("SPOOL_CA_FILE", env_or("SSL_CERT_FILE", ""));
+    if ca.len() > 0 {
+        sys.want("CA bundle", ca, path_exists(ca));
+    }
+    sys.ok("cache", cache_root()?);
     match home_dir() {
         Result::Ok(h) => {
             if path_exists(join2(h, ".coil/stdlib")) {
-                out("  note: " + join2(h, ".coil/stdlib") + " is no longer used (each project declares its stdlib); you can delete it");
+                sys.warn("old stdlib", join2(h, ".coil/stdlib") + " is no longer used; you can delete it");
             }
         },
         Result::Err(_) => {},
     }
-    let tools = strs4("git", "sh", "curl", "tar");
-    let i = 0;
-    while i < tools.len() {
-        let w = which(tools[i]);
-        let ok = w.len() > 0;
-        if tools[i] == "git" || tools[i] == "sh" {
-            good = doctor_line(tools[i], w, ok) && good;
-        } else {
-            doctor_line(tools[i], w, ok);
-        }
-        i = i + 1;
-    }
-    let cache = cache_root()?;
-    doctor_line("cache", cache, true);
+    sections.push(sys);
+
+    sections.push(install_section(has(p, "--online"))?);
+
+    let proj = section("Project");
     match find_project() {
         Result::Ok(root) => {
-            doctor_line("project", root, true);
+            proj.ok("project", root);
             let stdlib = project_stdlib(root);
             if stdlib.len() > 0 {
-                doctor_line("stdlib", stdlib, true);
+                proj.ok("stdlib", stdlib);
             } else {
-                doctor_line("stdlib", no_stdlib_hint(), false);
+                proj.warn("stdlib", no_stdlib_hint());
             }
             match project_roots(root) {
                 Result::Ok(roots) => {
-                    out("  roots: " + roots.join(", "));
+                    proj.ok("roots", roots.join(", "));
                 },
                 Result::Err(e) => {
-                    good = doctor_line("coil.toml", e, false) && good;
+                    proj.missing("coil.toml", e);
                 },
             }
         },
         Result::Err(_) => {
-            out("  (no project in this directory)");
+            proj.ok("project", "none in this directory");
         },
     }
-    if good {
+    sections.push(proj);
+
+    if has(p, "--json") {
+        out(render_json(sections));
+    } else if has(p, "--plain") || !stdout_is_tty() {
+        print(render_plain(head, sections));
+    } else {
+        let cols = columns();
+        if cols > 100 {
+            cols = 100;
+        }
+        print(render_panels(head, sections, cols, color_level_from_env(true)));
+    }
+    if healthy(sections) {
         return 0;
     }
     return 1;
@@ -1231,6 +1266,9 @@ fn dispatch(string cmd, Vec<string> rest) -> Result<int, string> {
     }
     if cmd == "setup" {
         return cmd_setup(rest)?;
+    }
+    if cmd == "self-update" {
+        return cmd_self_update(rest)?;
     }
     raise format("unknown command `%s` (see spool help)", cmd);
 }

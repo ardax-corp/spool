@@ -5,6 +5,38 @@
 # [scripts] stores current-project lifecycle path/hash (not a [[package]] row).
 
 [[package]]
+name = 'cli'
+git = 'https://github.com/ardax-corp/coil-cli.git'
+tag = ''
+ref = 'b1f3e28841c0638cbce72f1c7a1d7f71630bbb20'
+rev = 'b1f3e28841c0638cbce72f1c7a1d7f71630bbb20'
+content_hash = 'aeffd56f93843e69d08e6675d8598c875561da94'
+
+[[package]]
+name = 'deflate'
+git = 'https://github.com/ardax-corp/coil-deflate.git'
+tag = ''
+ref = 'af98427aa6044ce39666ced7f53d627838b6772b'
+rev = 'af98427aa6044ce39666ced7f53d627838b6772b'
+content_hash = '21b255ad5e1e2e3885de8ff4adbee36a7666f0c5'
+
+[[package]]
+name = 'gzip'
+git = 'https://github.com/ardax-corp/coil-gzip.git'
+tag = ''
+ref = '17b75a04e78ab627f2552b323ab84aaeeeea3944'
+rev = '17b75a04e78ab627f2552b323ab84aaeeeea3944'
+content_hash = 'ec2ffdbec046c70c83e2ef76c5673f25a1eb0040'
+
+[[package]]
+name = 'http'
+git = 'https://github.com/ardax-corp/coil-http.git'
+tag = ''
+ref = 'e0c0407b890e6679812d5dec3bcda937252fcd72'
+rev = 'e0c0407b890e6679812d5dec3bcda937252fcd72'
+content_hash = 'a0f60dc579954accb0a15ceaaf8bbde55bbeb812'
+
+[[package]]
 name = 'json'
 git = 'https://github.com/ardax-corp/coil-json.git'
 tag = ''
@@ -21,10 +53,26 @@ rev = '597d093c9d316048b9e3587e828ef391006555b1'
 content_hash = '838c8fc6fb7aeedb6c9f27a853cb95beed1d58c2'
 
 [[package]]
+name = 'tls'
+git = 'https://github.com/ardax-corp/coil-tls.git'
+tag = ''
+ref = 'ed7b96c76730b504c04588e77ab0d32670345359'
+rev = 'ed7b96c76730b504c04588e77ab0d32670345359'
+content_hash = 'b153832f6d53eebbbe4c662580f33d732dca643e'
+
+[[package]]
 name = 'toml'
 git = 'https://github.com/ardax-corp/coil-toml.git'
 tag = ''
 ref = 'ab540479e25b092e5b90ae66a174946e6c7836c4'
 rev = 'ab540479e25b092e5b90ae66a174946e6c7836c4'
 content_hash = '825bde1662ee9bbc87d479eb12dc74ef243362b4'
+
+[[package]]
+name = 'tui'
+git = 'https://github.com/ardax-corp/coil-tui.git'
+tag = ''
+ref = 'd9c6bb0baa8359ad89ddc012fd9dd6d8a9be2cd9'
+rev = 'd9c6bb0baa8359ad89ddc012fd9dd6d8a9be2cd9'
+content_hash = 'e084de44974868567e4cb98bbca532c3e9c2283a'
 

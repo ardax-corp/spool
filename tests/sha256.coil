@@ -1,0 +1,36 @@
+// spool's own SHA-256 (src/sha256.coil) against FIPS 180-4 test vectors.
+use tests::assert;
+use string::{to_bytes};
+use sha256::{Sha256, sha256_hex};
+
+test("known digests") {
+    assert!(sha256_hex(to_bytes("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "empty");
+    assert!(sha256_hex(to_bytes("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "abc");
+    assert!(
+        sha256_hex(to_bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) ==
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        "two blocks",
+    );
+}
+
+test("fed in pieces") {
+    // One million `a`, fed 1000 at a time, and a 55/56/64-byte boundary mix.
+    let chunk: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < 1000 {
+        chunk.push(97 as byte);
+        i = i + 1;
+    }
+    let h = Sha256::new();
+    let n = 0;
+    while n < 1000 {
+        h.update(chunk, 1000);
+        n = n + 1;
+    }
+    assert!(h.hex() == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", "a million a");
+    let g = Sha256::new();
+    g.update(chunk, 55);
+    g.update(chunk, 9);
+    g.update(chunk, 1);
+    assert!(g.hex() == sha256_hex(to_bytes("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), "65 a in odd pieces");
+}

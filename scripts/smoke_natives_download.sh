@@ -70,7 +70,9 @@ echo "$out" | grep -q "nothing to download\|ok (0 installed"
 # coil-lang#1657: project mode, a row whose local file is not there yet. coil
 # dumps it as `missing` (no sha256). spool fetches it to the row's `path`;
 # with the row's own `sha256` the download must match it, without one it is
-# placed unchecked with a warning. A fake curl stands in for the network.
+# placed unchecked with a warning. A fake curl stands in for the network,
+# through the SPOOL_DOWNLOADER=curl escape hatch.
+export SPOOL_DOWNLOADER=curl
 PROJ="$TMP/proj"
 mkdir -p "$PROJ/src"
 GOOD_SHA="$(printf 'fake library' | { sha256sum 2>/dev/null || shasum -a 256; } | awk '{print $1}')"

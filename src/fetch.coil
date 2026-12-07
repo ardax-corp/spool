@@ -1,0 +1,503 @@
+// Downloads over coil-http and coil-tls, so spool needs no `curl`: https
+// only (redirects included), the system proxy (HTTPS_PROXY / NO_PROXY) and
+// an extra CA bundle (SPOOL_CA_FILE or SSL_CERT_FILE) honoured, the sha256
+// computed while the bytes arrive, a progress bar on a terminal, and large
+// files fetched in parallel byte ranges when the server allows it.
+//
+// SPOOL_DOWNLOADER=curl hands every download to `curl` instead (the old
+// path), for a network the built-in client cannot get through.
+use string::{format, from_bytes, to_bytes};
+use text::{Searchable, Text};
+use conv::{parse_int};
+use io::{Stream, open, close, read};
+use io::sync::{write_all};
+use io::fs::{rename, remove_file};
+use task::{scope, Scope};
+use http::client::Client;
+use http::request::Request;
+use http::stream::{BodyStream, zeroed};
+use http::url::HttpError;
+use cli::progress::{Bar, bytes_bar};
+use cli::term::{columns};
+use sha256::{Sha256, sha256_file};
+use toolchain::env_or;
+use proc::{sh_run, sh_capture, progress_on};
+use task::{sleep};
+use argv::{strs, strs2};
+
+/// Files at least this large are fetched in parallel ranges.
+const PARALLEL_MIN = 8388608;
+
+/// Tries per download (and per byte range): a connection a network drops
+/// mid-transfer is opened again, after 0.5 s, then 1 s.
+const ATTEMPTS = 3;
+
+/// How a download goes: where it may come from, how it is shown.
+readonly class Fetch {
+    /// Refuse anything but `https://` (tests serve plain http on loopback).
+    pub https_only: bool,
+    /// Parallel ranged requests for a large file; 1 fetches in one stream.
+    pub jobs: int,
+    /// Draw a progress bar on stderr.
+    pub progress: bool,
+    /// What the bar is labelled with.
+    pub label: string,
+    /// Files at least this large go in parallel ranges.
+    pub parallel_min: int,
+}
+
+/// The defaults: https only, SPOOL_DOWNLOAD_JOBS parts (4), and a bar when
+/// stderr is a terminal (SPOOL_PROGRESS=0 turns it off).
+fn fetch_opts(string label) -> Fetch {
+    let jobs = match parse_int(env_or("SPOOL_DOWNLOAD_JOBS", "4")) {
+        Result::Ok(n) => n,
+        Result::Err(_) => 4,
+    };
+    if jobs < 1 {
+        jobs = 1;
+    }
+    if jobs > 16 {
+        jobs = 16;
+    }
+    let progress = progress_on();
+    return new Fetch(true, jobs, progress, label, PARALLEL_MIN);
+}
+
+/// A client set up from the environment: proxy, CA bundle, timeouts,
+/// redirects.
+fn client() -> Client {
+    let c = Client::new();
+    c.proxy_from_env();
+    let ca = env_or("SPOOL_CA_FILE", env_or("SSL_CERT_FILE", ""));
+    if ca.len() > 0 {
+        c.ca_file(ca);
+    }
+    c.connect_timeout(30000);
+    c.follow_redirects(10);
+    return c;
+}
+
+fn use_curl() -> bool {
+    return env_or("SPOOL_DOWNLOADER", "") == "curl";
+}
+
+/// What went wrong, in words, with what to try for TLS and proxy trouble.
+fn explain(string url, HttpError e) -> string {
+    let msg = format("cannot fetch %s: %s", url, e.show());
+    return match e {
+        HttpError::Tls(_) => msg + " (behind a TLS-inspecting proxy? point SPOOL_CA_FILE at its CA bundle, or set SPOOL_DOWNLOADER=curl)",
+        HttpError::Proxy(code) => msg + format(" (the proxy answered %i to CONNECT; check HTTPS_PROXY)", code),
+        HttpError::Redirect => msg + " (too many redirects, or one to plain http)",
+        default => msg,
+    };
+}
+
+fn drop_file(string p) {
+    let _ = remove_file(p);
+}
+
+fn check_url(Fetch f, string url) -> Result<int, string> {
+    if f.https_only && url.starts_with("https://") == false {
+        raise "refusing to download over plain http: " + url;
+    }
+    return 0;
+}
+
+fn get_request(string url, string range) -> Request {
+    let req = Request::new();
+    req.method("GET");
+    req.url(url);
+    req.header("User-Agent", "spool");
+    if range.len() > 0 {
+        req.header("Range", range);
+    }
+    return req;
+}
+
+// Writes the first `n` bytes of `buf` to `s`.
+fn write_n(Stream s, Vec<byte> buf, int n) -> Result<int, string> {
+    if n == buf.len() {
+        return match write_all(s, buf) {
+            Result::Ok(_) => n,
+            Result::Err(e) => raise "write failed: " + e.show(),
+        };
+    }
+    let piece: Vec<byte> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        piece.push(buf[i]);
+        i = i + 1;
+    }
+    return match write_all(s, piece) {
+        Result::Ok(_) => n,
+        Result::Err(e) => raise "write failed: " + e.show(),
+    };
+}
+
+fn create(string path) -> Result<Stream, string> {
+    return match open(path, "w") {
+        Result::Ok(s) => s,
+        Result::Err(e) => raise format("cannot write %s: %s", path, e.show()),
+    };
+}
+
+/// The progress shared by the parts of one download.
+shared class Meter {
+    pub bar: Bar,
+    pub on: bool,
+}
+
+impl Meter {
+    pub fn add(int n) {
+        if self.on {
+            self.bar.inc(n);
+        }
+    }
+
+    pub fn done(string msg) {
+        if self.on {
+            self.bar.finish(msg);
+        }
+    }
+
+    pub fn clear() {
+        if self.on {
+            self.bar.clear();
+        }
+    }
+}
+
+/// Bytes one attempt has added to the meter, taken back when it fails.
+shared class Count {
+    pub n: int,
+}
+
+fn meter(Fetch f, int total) -> Meter {
+    let b = bytes_bar(total, columns(), f.progress);
+    b.set_label(f.label);
+    return new Meter(b, f.progress);
+}
+
+// Copies the rest of `body` to `out`, feeding the meter, and `h` when
+// `hash` (the parts of a parallel download are hashed as they are joined).
+fn pump(BodyStream body, Stream out, Sha256 h, bool hash, Meter m, Count done, string url) -> Result<int, string> {
+    let buf = zeroed(65536);
+    let got = 0;
+    while true {
+        let n = match body.read(buf) {
+            Result::Ok(n) => n,
+            Result::Err(e) => raise explain(url, e),
+        };
+        if n == 0 {
+            return got;
+        }
+        if hash {
+            h.update(buf, n);
+        }
+        write_n(out, buf, n)?;
+        got = got + n;
+        done.n = done.n + n;
+        m.add(n);
+    }
+}
+
+// One byte range of `url` into `path`; its length. A failed try is made
+// again (ATTEMPTS in all), its bytes taken off the meter.
+fn fetch_range(Client c, string url, int from, int to, string path, Meter m) -> Result<int, string> {
+    let attempt = 1;
+    while true {
+        let done = new Count(0);
+        match fetch_range_once(c, url, from, to, path, m, done) {
+            Result::Ok(n) => {
+                return n;
+            },
+            Result::Err(e) => {
+                m.add(0 - done.n);
+                drop_file(path);
+                if attempt >= ATTEMPTS {
+                    raise e;
+                }
+                sleep(500 * attempt);
+                attempt = attempt + 1;
+            },
+        };
+    }
+}
+
+fn fetch_range_once(Client c, string url, int from, int to, string path, Meter m, Count done) -> Result<int, string> {
+    let body = match c.open(get_request(url, format("bytes=%i-%i", from, to))) {
+        Result::Ok(b) => b,
+        Result::Err(e) => raise explain(url, e),
+    };
+    if body.status != 206 {
+        body.close();
+        raise format("%s: asked for a byte range, got HTTP %i", url, body.status);
+    }
+    let out = create(path)?;
+    let h = Sha256::new();
+    let got = pump(body, out, h, false, m, done, url);
+    let _ = close(out);
+    body.close();
+    let n = got?;
+    if n != to - from + 1 {
+        raise format("%s: range %i-%i came back %i bytes long", url, from, to, n);
+    }
+    return n;
+}
+
+// Appends the file at `src` to `out`, feeding `h`.
+fn append_file(string src, Stream out, Sha256 h) -> Result<int, string> {
+    let s = match open(src, "r") {
+        Result::Ok(s) => s,
+        Result::Err(e) => raise format("cannot read %s: %s", src, e.show()),
+    };
+    let buf = zeroed(65536);
+    let total = 0;
+    while true {
+        let n = match read(s, buf) {
+            Result::Ok(Option::Some(k)) => k,
+            Result::Ok(Option::None) => 0,
+            Result::Err(e) => {
+                let _ = close(s);
+                raise format("cannot read %s: %s", src, e.show());
+            },
+        };
+        if n == 0 {
+            let _ = close(s);
+            return total;
+        }
+        h.update(buf, n);
+        match write_n(out, buf, n) {
+            Result::Ok(_) => 0,
+            Result::Err(e) => {
+                let _ = close(s);
+                raise e;
+            },
+        };
+        total = total + n;
+    }
+}
+
+// `total` bytes of `url` in `jobs` ranges, joined into `part`; the sha256.
+fn fetch_parallel(Fetch f, string url, int total, string part, Meter m) -> Result<string, string> {
+    let jobs = f.jobs;
+    let size = (total + jobs - 1) / jobs;
+    let paths: Vec<string> = Vec::new();
+    let i = 0;
+    while i < jobs {
+        paths.push(format("%s.%i", part, i));
+        i = i + 1;
+    }
+    let outcome = scope(fn (Scope s) use (url, total, size, jobs, paths, m) {
+        let handles = Vec::new();
+        let k = 0;
+        while k < jobs {
+            let from = k * size;
+            let to = from + size - 1;
+            if to > total - 1 {
+                to = total - 1;
+            }
+            let path = paths[k];
+            handles.push(s.spawn(fn () use (url, from, to, path, m) {
+                return fetch_range(client(), url, from, to, path, m);
+            }));
+            k = k + 1;
+        }
+        let err = "";
+        for h in handles {
+            let r = match h.join() {
+                Result::Ok(r) => r,
+                Result::Err(e) => Result::Err(format("download task failed: %v", e)),
+            };
+            match r {
+                Result::Ok(_) => 0,
+                Result::Err(e) => {
+                    if err.len() == 0 {
+                        err = e;
+                    }
+                    0
+                },
+            };
+        }
+        return err;
+    });
+    let err = match outcome {
+        Result::Ok(e) => e,
+        Result::Err(e) => format("download failed: %v", e),
+    };
+    if err.len() > 0 {
+        for p in paths {
+            drop_file(p);
+        }
+        raise err;
+    }
+    let out = create(part)?;
+    let h = Sha256::new();
+    let joined = "";
+    for p in paths {
+        if joined.len() == 0 {
+            match append_file(p, out, h) {
+                Result::Ok(_) => 0,
+                Result::Err(e) => {
+                    joined = e;
+                    0
+                },
+            };
+        }
+        drop_file(p);
+    }
+    let _ = close(out);
+    if joined.len() > 0 {
+        raise joined;
+    }
+    return h.hex();
+}
+
+/// Downloads `url` to `dest` and returns its sha256 (64 lower-case hex
+/// digits). With `sha` (not "") the download must match it: on a mismatch,
+/// or any failure, nothing is left at `dest` and its `.part`.
+fn download(string url, string dest, string sha) -> Result<string, string> {
+    return download_with(fetch_opts(base_name(dest)), url, dest, sha)?;
+}
+
+/// `download` with explicit options.
+fn download_with(Fetch f, string url, string dest, string sha) -> Result<string, string> {
+    check_url(f, url)?;
+    let part = dest + ".part";
+    let got = "";
+    let attempt = 1;
+    while got.len() == 0 {
+        drop_file(part);
+        got = match fetch_to(f, url, part) {
+            Result::Ok(h) => h,
+            Result::Err(e) => {
+                drop_file(part);
+                // An HTTP answer (404, 403, ...) will not change on a retry.
+                if attempt >= ATTEMPTS || e.contains(": HTTP ") {
+                    raise e;
+                }
+                sleep(500 * attempt);
+                attempt = attempt + 1;
+                ""
+            },
+        };
+    }
+    if sha.len() > 0 && got != sha.to_lower() {
+        drop_file(part);
+        raise format("checksum mismatch for %s (want %s, got %s)", url, sha.to_lower(), got);
+    }
+    match rename(part, dest) {
+        Result::Ok(_) => 0,
+        Result::Err(e) => {
+            drop_file(part);
+            raise format("cannot move %s into place: %s", dest, e.show());
+        },
+    };
+    return got;
+}
+
+// `url` into `part`; its sha256.
+fn fetch_to(Fetch f, string url, string part) -> Result<string, string> {
+    if use_curl() {
+        curl_fetch(part, url)?;
+        return sha256_file(part)?;
+    }
+    let c = client();
+    let body = match c.open(get_request(url, "")) {
+        Result::Ok(b) => b,
+        Result::Err(e) => raise explain(url, e),
+    };
+    if body.status != 200 {
+        body.close();
+        raise format("cannot fetch %s: HTTP %i", url, body.status);
+    }
+    let total = body.content_length();
+    let m = meter(f, total);
+    let ranges = body.header("Accept-Ranges").to_lower() == "bytes";
+    if f.jobs > 1 && ranges && total >= f.parallel_min {
+        // The parts go to where the redirects ended (a CDN, usually).
+        let final_url = body.url;
+        body.close();
+        let hex = match fetch_parallel(f, final_url, total, part, m) {
+            Result::Ok(h) => h,
+            Result::Err(e) => {
+                m.clear();
+                raise e;
+            },
+        };
+        m.done("");
+        return hex;
+    }
+    let out = create(part)?;
+    let h = Sha256::new();
+    let got = pump(body, out, h, true, m, new Count(0), url);
+    let _ = close(out);
+    body.close();
+    let n = match got {
+        Result::Ok(n) => n,
+        Result::Err(e) => {
+            m.clear();
+            raise e;
+        },
+    };
+    if total >= 0 && n != total {
+        m.clear();
+        raise format("%s: got %i of %i bytes", url, n, total);
+    }
+    m.done("");
+    return h.hex();
+}
+
+fn curl_fetch(string part, string url) -> Result<int, string> {
+    let code = sh_run(
+        "curl -fsSL --proto '=https' --proto-redir '=https' -o \"$1\" \"$2\"",
+        strs2(part, url),
+    )?;
+    if code != 0 {
+        raise format("failed to fetch %s (curl exited %i)", url, code);
+    }
+    return 0;
+}
+
+/// The body of `url` as text, for small files such as SHA256SUMS.
+fn fetch_text(string url) -> Result<string, string> {
+    return fetch_text_with(fetch_opts(""), url)?;
+}
+
+fn fetch_text_with(Fetch f, string url) -> Result<string, string> {
+    check_url(f, url)?;
+    if use_curl() {
+        let r = sh_capture(
+            "curl -fsSL --proto '=https' --proto-redir '=https' \"$1\"",
+            strs(url),
+        )?;
+        let (code, out) = r;
+        if code != 0 {
+            raise format("failed to fetch %s (curl exited %i)", url, code);
+        }
+        return out;
+    }
+    let c = client();
+    let body = match c.open(get_request(url, "")) {
+        Result::Ok(b) => b,
+        Result::Err(e) => raise explain(url, e),
+    };
+    if body.status != 200 {
+        body.close();
+        raise format("cannot fetch %s: HTTP %i", url, body.status);
+    }
+    let bytes = match body.read_all() {
+        Result::Ok(b) => b,
+        Result::Err(e) => raise explain(url, e),
+    };
+    body.close();
+    return from_bytes(bytes).unwrap_or("");
+}
+
+fn base_name(string path) -> string {
+    let spans = path.find_all("/");
+    if spans.len() == 0 {
+        return path;
+    }
+    return path.slice(spans[spans.len() - 1].end, path.len()).unwrap_or(path);
+}

@@ -1,0 +1,66 @@
+// `spool doctor`'s report (src/doctor.coil): plain lines, JSON, panels.
+use tests::assert;
+use text::{Searchable};
+use cli::color::{ColorLevel};
+use doctor::{Section, section, healthy, render_plain, render_json, render_panels};
+
+fn sample(bool broken) -> Vec<Section> {
+    let a = section("Toolchain");
+    a.ok("coil", "coil 0.1.0  /x/coil");
+    a.warn("cc", "(cc not found)");
+    let b = section("System");
+    b.need("git", "/usr/bin/git", !broken);
+    let out: Vec<Section> = Vec::new();
+    out.push(a);
+    out.push(b);
+    return out;
+}
+
+test("warnings keep the report healthy, a missing need does not") {
+    assert!(healthy(sample(false)));
+    assert!(healthy(sample(true)) == false);
+}
+
+test("plain lines keep the old [ok] / [missing] shape") {
+    let p = render_plain("spool 0.2.0", sample(true));
+    assert!(p.starts_with("spool 0.2.0\nToolchain\n"), p);
+    assert!(p.contains("  [ok     ] coil coil 0.1.0  /x/coil\n"), p);
+    assert!(p.contains("  [warn   ] cc (cc not found)\n"), p);
+    assert!(p.contains("  [missing] git /usr/bin/git\n"), p);
+}
+
+test("json carries every check and the overall result") {
+    let j = render_json(sample(true));
+    assert!(j.starts_with("{\"ok\":false,\"sections\":[{\"title\":\"Toolchain\""), j);
+    assert!(j.contains("{\"label\":\"cc\",\"value\":\"(cc not found)\",\"status\":\"warn\"}"), j);
+    let q = section("Q");
+    q.ok("quote", "a \"b\" \\ c");
+    let qs: Vec<Section> = Vec::new();
+    qs.push(q);
+    assert!(render_json(qs).contains("\"value\":\"a \\\"b\\\" \\\\ c\""), render_json(qs));
+}
+
+test("panels: one bordered block per section, a row per check") {
+    let out = render_panels("spool 0.2.0", sample(false), 40, ColorLevel::None);
+    let lines = out.split("\n");
+    assert!(lines[0] == "spool 0.2.0", lines[0]);
+    assert!(lines[1].starts_with("┌ Toolchain "), lines[1]);
+    // Text wraps by words, so runs of spaces in a value become one.
+    assert!(lines[2] == "│✔ coil  coil 0.1.0 /x/coil            │", lines[2]);
+    assert!(lines[3].starts_with("│! cc    (cc not found)"), lines[3]);
+    assert!(lines[4].starts_with("└"), lines[4]);
+    assert!(lines[5].starts_with("┌ System "), lines[5]);
+    assert!(lines[6].starts_with("│✔ git   /usr/bin/git"), lines[6]);
+}
+
+test("long values are cut in the middle to fit") {
+    let s = section("S");
+    s.ok("p", "/a/very/long/path/that/does/not/fit/in/the/panel/at/all/file.txt");
+    let ss: Vec<Section> = Vec::new();
+    ss.push(s);
+    let out = render_panels("h", ss, 30, ColorLevel::None);
+    let row = out.split("\n")[2];
+    assert!(row.contains("…"), row);
+    assert!(row.contains("file.txt"), row);
+    assert!(row.ends_with("│"), row);
+}

@@ -7,8 +7,12 @@
 #      `--channel edge` skips step 1 (except $COIL) and takes the rolling
 #      edge snapshot of coil-lang main instead.
 #   3. If there is no release, build coil-lang from source (default: main).
-#   4. Fetch coil-stdlib, coil-toml and coil-json into .bootstrap/ (or use siblings).
-#   5. `coil package spool.coil` → target/spool.
+#   4. Fetch the libraries spool is built from (coil-stdlib, coil-toml,
+#      coil-json, coil-cli, coil-tui, coil-http, coil-tls, coil-gzip, coil-deflate) at
+#      the revs coil.toml pins, into .bootstrap/ (or use siblings), and
+#      coil-tls's static libtls.a (its edge release, or built with cargo).
+#   5. `coil package spool.coil` → target/spool, libtls linked in: spool
+#      downloads over https itself, with no curl.
 #   6. --install: spool → DIR (default ~/.local/bin),
 #      and a bootstrap-built coil with its tools (coil-test, coil-fmt, …) and
 #      coil-embed → ~/.coil/bin.
@@ -35,6 +39,11 @@ COIL_TOML_REPO="${COIL_TOML_REPO:-$(pinned toml git)}"
 COIL_TOML_REF="${COIL_TOML_REF:-$(pinned toml rev)}"
 COIL_JSON_REPO="${COIL_JSON_REPO:-$(pinned json git)}"
 COIL_JSON_REF="${COIL_JSON_REF:-$(pinned json rev)}"
+# The rest of spool's dependencies: DEP:checkout-name, fetched at the rev
+# coil.toml pins (COIL_<DEP>_DIR uses a checkout instead, as for the above).
+EXTRA_LIBS="cli:coil-cli tui:coil-tui http:coil-http tls:coil-tls gzip:coil-gzip deflate:coil-deflate"
+# Where libtls.a comes from when no checkout has one: coil-tls's edge release.
+COIL_TLS_RELEASE_URL="${COIL_TLS_RELEASE_URL:-https://github.com/ardax-corp/coil-tls/releases/download/edge}"
 # Binaries next to coil that it re-execs, plus the packaging runner.
 COIL_TOOLS="coil-embed coil-test coil-fmt coil-lsp coil-debug coil-dissect"
 COIL_RELEASES_URL="${COIL_RELEASES_URL:-https://api.github.com/repos/ardax-corp/coil-lang/releases}"
@@ -58,7 +67,9 @@ usage: ./bootstrap.sh [options]
                      (except \$COIL) and always downloads the release again.
   --from-source      skip installed/released coil; build coil-lang from source
   --coil-only        stop after a valid coil is found or built
-  --use-siblings     compile against ../coil-stdlib, ../coil-toml and ../coil-json
+  --use-siblings     compile against sibling checkouts (../coil-stdlib, ../coil-toml,
+                     ../coil-json, ../coil-cli, ../coil-http, ../coil-tls, ../coil-gzip,
+                     ../coil-deflate)
   --install [DIR]    copy target/spool to DIR (default: ~/.local/bin)
   -h, --help         show this help
 
@@ -70,7 +81,11 @@ Environment:
   COIL_LANG_REPO/REF   source for the fallback build (default: main)
   COIL_STDLIB_REPO/REF, COIL_TOML_REPO/REF, COIL_JSON_REPO/REF
                        (empty REF = default branch)
-  COIL_STDLIB_DIR, COIL_TOML_DIR, COIL_JSON_DIR   use these checkouts instead of fetching
+  COIL_STDLIB_DIR, COIL_TOML_DIR, COIL_JSON_DIR, COIL_CLI_DIR, COIL_HTTP_DIR,
+  COIL_TLS_DIR, COIL_GZIP_DIR, COIL_DEFLATE_DIR
+                       use these checkouts instead of fetching
+  COIL_TLS_STATIC      libtls.a to link (default: the coil-tls checkout's
+                       native/libtls.a, else coil-tls's edge release, else cargo)
   SPOOL_BOOTSTRAP_DIR  work dir (default: .bootstrap)
 EOF
 }
@@ -218,6 +233,20 @@ EOF
 
 # --- coil discovery ---------------------------------------------------------
 
+# Whether this host's own programs use musl: /bin/sh's ELF interpreter says
+# so (a glibc system with the musl package installed has an ld-musl in /lib
+# too). Without a dynamic /bin/sh, Alpine's loader is the tell (its ldd
+# prints no "musl" for --version).
+host_is_musl() {
+  local interp
+  interp="$(head -c 4096 /bin/sh 2>/dev/null | tr -c '[:print:]' ' ')"
+  case "$interp" in
+    *ld-musl-*) return 0 ;;
+    *ld-linux*) return 1 ;;
+  esac
+  ls /lib/ld-musl-* >/dev/null 2>&1 || ldd --version 2>&1 | grep -qi musl
+}
+
 host_triple() {
   local os arch
   os="$(uname -s)"
@@ -228,8 +257,7 @@ host_triple() {
   esac
   case "$os" in
     Linux)
-      # Alpine's ldd prints no "musl" for --version; its loader is the tell.
-      if ls /lib/ld-musl-* >/dev/null 2>&1 || ldd --version 2>&1 | grep -qi musl; then
+      if host_is_musl; then
         printf '%s-unknown-linux-musl\n' "$arch"
       else
         printf '%s-unknown-linux-gnu\n' "$arch"
@@ -490,6 +518,84 @@ JSON_DIR="$(resolve_lib "${COIL_JSON_DIR:-}" "$ROOT/../coil-json" \
 say "coil-stdlib: $STDLIB_DIR ($(git -C "$STDLIB_DIR" rev-parse --short HEAD 2>/dev/null || echo local))"
 say "coil-toml:   $TOML_DIR ($(git -C "$TOML_DIR" rev-parse --short HEAD 2>/dev/null || echo local))"
 say "coil-json:   $JSON_DIR ($(git -C "$JSON_DIR" rev-parse --short HEAD 2>/dev/null || echo local))"
+EXTRA_ROOTS=()
+TLS_DIR=""
+for lib in $EXTRA_LIBS; do
+  dep="${lib%%:*}"
+  name="${lib#*:}"
+  upper="$(printf '%s' "$dep" | tr '[:lower:]' '[:upper:]')"
+  override_var="COIL_${upper}_DIR"
+  dir="$(resolve_lib "${!override_var:-}" "$ROOT/../$name" \
+    "$(pinned "$dep" git)" "$(pinned "$dep" rev)" "$name")"
+  say "$(printf '%-12s' "$name:") $dir ($(git -C "$dir" rev-parse --short HEAD 2>/dev/null || echo local))"
+  EXTRA_ROOTS+=(--root "$dir/src")
+  [[ "$dep" == tls ]] && TLS_DIR="$dir"
+done
+
+# libtls.a, coil-tls's Rust TLS library pre-linked for static linking: from
+# $COIL_TLS_STATIC, the checkout, coil-tls's edge release (checked against its
+# SHA256SUMS) or, failing those, built with cargo in the checkout.
+tls_static_lib() {
+  if [[ -n "${COIL_TLS_STATIC:-}" ]]; then
+    [[ -f "$COIL_TLS_STATIC" ]] || die "COIL_TLS_STATIC: $COIL_TLS_STATIC not found"
+    printf '%s\n' "$COIL_TLS_STATIC"
+    return
+  fi
+  if [[ -f "$TLS_DIR/native/libtls.a" ]]; then
+    printf '%s\n' "$TLS_DIR/native/libtls.a"
+    return
+  fi
+  local triple asset dest="$BOOT/tls-native"
+  triple="$(host_triple)"
+  asset="coil-tls-native-$triple.tar.gz"
+  if [[ -f "$dest/native/libtls.a" && -f "$dest/.asset" && "$(cat "$dest/.asset")" == "$asset" ]]; then
+    printf '%s\n' "$dest/native/libtls.a"
+    return
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    local tmp want have
+    tmp="$(mktemp -d)"
+    say "fetching $COIL_TLS_RELEASE_URL/$asset"
+    if curl -fsSL --proto '=https' --proto-redir '=https' -o "$tmp/$asset" "$COIL_TLS_RELEASE_URL/$asset" \
+      && curl -fsSL --proto '=https' --proto-redir '=https' -o "$tmp/SHA256SUMS" "$COIL_TLS_RELEASE_URL/SHA256SUMS"; then
+      want="$(awk -v f="$asset" '$2 == f { print $1 }' "$tmp/SHA256SUMS")"
+      have="$(sha256_of "$tmp/$asset")"
+      if [[ -n "$want" && "$want" == "$have" ]]; then
+        rm -rf "$dest"
+        mkdir -p "$dest"
+        if tar -xzf "$tmp/$asset" -C "$dest" && [[ -f "$dest/native/libtls.a" ]]; then
+          printf '%s\n' "$asset" > "$dest/.asset"
+          rm -rf "$tmp"
+          printf '%s\n' "$dest/native/libtls.a"
+          return
+        fi
+        say "  $asset has no native/libtls.a"
+      else
+        say "  checksum mismatch for $asset (want ${want:-none}, got $have): not using it"
+      fi
+    else
+      say "  no $asset in the coil-tls edge release"
+    fi
+    rm -rf "$tmp"
+  fi
+  command -v cargo >/dev/null 2>&1 \
+    || die "no libtls.a for $triple: install Rust (https://rustup.rs) to build it, or set COIL_TLS_STATIC"
+  say "building libtls.a in $TLS_DIR/native (cargo; takes a minute)"
+  make -C "$TLS_DIR/native" artifact >&2 || die "building libtls.a failed"
+  printf '%s\n' "$TLS_DIR/native/libtls.a"
+}
+TLS_STATIC="$(tls_static_lib)"
+say "libtls.a:    $TLS_STATIC"
+# The shared library beside it, where coil.toml's [ffi] search_paths look,
+# for `spool test` / `spool run` of spool itself (JIT loads it at start).
+TLS_SHARED_DIR="$ROOT/.bootstrap/tls-native/native"
+for lib in libtls.so libtls.dylib tls.dll; do
+  src="$(dirname "$TLS_STATIC")/$lib"
+  if [[ -f "$src" ]] && ! same_file "$src" "$TLS_SHARED_DIR/$lib"; then
+    mkdir -p "$TLS_SHARED_DIR"
+    cp -f "$src" "$TLS_SHARED_DIR/$lib"
+  fi
+done
 
 # The native runtime an AOT `coil package` links for coil $1, as coil finds
 # it: COIL_RT_LIB, libcoil.a beside it, the copy embedded at the end of coil
@@ -520,6 +626,19 @@ aot_flags() {
   fi
 }
 
+# libtls linked into an AOT spool; a JIT-runner spool (--no-aot) carries the
+# shared library in its native lock instead.
+tls_flags() {
+  if [[ -n "$(aot_flags "$1" 2>/dev/null)" ]]; then
+    # The runner looks for it in lib/ beside the executable.
+    mkdir -p "$OUT_DIR/lib"
+    cp -f "$TLS_SHARED_DIR"/*tls* "$OUT_DIR/lib/"
+    printf '%s\n' --ffi-native "name=tls,version=0.1.0,path=$TLS_SHARED_DIR"
+  else
+    printf '%s\n' --link-static "tls=$TLS_STATIC"
+  fi
+}
+
 mkdir -p "$OUT_DIR"
 say "packaging $OUT"
 ( cd "$ROOT" && "$COIL_BIN" package \
@@ -527,6 +646,8 @@ say "packaging $OUT"
     --root "$STDLIB_DIR/src" \
     --root "$TOML_DIR/src" \
     --root "$JSON_DIR/src" \
+    "${EXTRA_ROOTS[@]}" \
+    $(tls_flags "$COIL_BIN") --allow-dload tls --dload-trusted tls --allow-net \
     --allow-exec --allow-exit $(cap_flags "$COIL_BIN") $(aot_flags "$COIL_BIN") \
     -o "$OUT" spool.coil ) \
   || die "coil package failed"

@@ -1,0 +1,223 @@
+// Unpacking `.tar.gz` archives in Coil (coil-gzip for the gzip layer, a
+// tar reader here), so `spool setup` and `self-update` need no `tar`.
+// Regular files, directories and symlinks; GNU long names and pax `path`
+// records. Entries that would land outside the destination are refused.
+use string::{format, from_bytes};
+use text::{Searchable, Text};
+use io::file::{read_bytes, write_bytes};
+use io::fs::{create_dir_all, symlink, remove_file};
+use gzip::{decompress};
+use util::{join2};
+
+fn field(Vec<byte> b, int at, int len) -> string {
+    let out: Vec<byte> = Vec::new();
+    let i = at;
+    while i < at + len && i < b.len() {
+        if b[i] == 0 as byte {
+            break;
+        }
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return from_bytes(out).unwrap_or("");
+}
+
+// An octal number field (spaces and NULs around it ignored).
+fn octal(Vec<byte> b, int at, int len) -> int {
+    let n = 0;
+    let i = at;
+    while i < at + len {
+        let c = b[i] as int;
+        if c >= 48 && c <= 55 {
+            n = n * 8 + (c - 48);
+        } else if c != 32 && c != 0 {
+            return -1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn all_zero(Vec<byte> b, int at) -> bool {
+    let i = at;
+    while i < at + 512 {
+        if b[i] != 0 as byte {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn bytes_of(Vec<byte> b, int at, int len) -> Vec<byte> {
+    let out: Vec<byte> = Vec::with_capacity(len);
+    let i = at;
+    while i < at + len {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// The `path` record of a pax extended header, or "".
+fn pax_path(Vec<byte> data) -> string {
+    let text = from_bytes(data).unwrap_or("");
+    for rec in text.split("\n") {
+        // "<len> path=<value>"
+        match rec.split_once(" ") {
+            Option::Some(pair) => {
+                let (_, kv) = pair;
+                if kv.starts_with("path=") {
+                    return kv.slice(5, kv.len()).unwrap_or("");
+                }
+            },
+            Option::None => {},
+        };
+    }
+    return "";
+}
+
+/// `name` with its first `strip` components removed, or "" when nothing is
+/// left. Fails for an absolute name or one with a `..` component.
+fn strip_path(string name, int strip) -> Result<string, string> {
+    if name.starts_with("/") {
+        raise "absolute path in archive: " + name;
+    }
+    let parts = name.split("/");
+    let kept: Vec<string> = Vec::new();
+    let i = 0;
+    while i < parts.len() {
+        let p = parts[i];
+        if p == ".." {
+            raise "`..` in archive path: " + name;
+        }
+        if i >= strip && p != "" && p != "." {
+            kept.push(p);
+        }
+        i = i + 1;
+    }
+    return kept.join("/");
+}
+
+/// One unpacked entry: its path under the destination and its mode.
+class Entry {
+    pub path: string,
+    pub mode: int,
+}
+
+/// Unpacks the `.tar.gz` at `archive` into `dest` (created), dropping the
+/// first `strip` path components of every entry, and returns the regular
+/// files written with their modes (for `chmod`: coil cannot set modes).
+fn extract_tar_gz(string archive, string dest, int strip) -> Result<Vec<Entry>, string> {
+    let gz = match read_bytes(archive) {
+        Result::Ok(b) => b,
+        Result::Err(e) => raise format("cannot read %s: %s", archive, e.show()),
+    };
+    let tar = match decompress(gz) {
+        Result::Ok(b) => b,
+        Result::Err(_) => raise format("%s is not a valid .tar.gz", archive),
+    };
+    return extract_tar(tar, dest, strip)?;
+}
+
+/// `extract_tar_gz` for an uncompressed tar image.
+fn extract_tar(Vec<byte> tar, string dest, int strip) -> Result<Vec<Entry>, string> {
+    match create_dir_all(dest) {
+        Result::Ok(_) => 0,
+        Result::Err(e) => raise format("cannot create %s: %s", dest, e.show()),
+    };
+    let files: Vec<Entry> = Vec::new();
+    let pos = 0;
+    let long_name = "";
+    while pos + 512 <= tar.len() {
+        if all_zero(tar, pos) {
+            break;
+        }
+        let name = field(tar, pos, 100);
+        let mode = octal(tar, pos + 100, 8);
+        let size = octal(tar, pos + 124, 12);
+        let kind = tar[pos + 156];
+        let link = field(tar, pos + 157, 100);
+        if field(tar, pos + 257, 5) == "ustar" {
+            let prefix = field(tar, pos + 345, 155);
+            if prefix != "" {
+                name = prefix + "/" + name;
+            }
+        }
+        if size < 0 || mode < 0 {
+            raise "corrupt tar header";
+        }
+        let data_at = pos + 512;
+        if data_at + size > tar.len() {
+            raise "truncated tar archive";
+        }
+        pos = data_at + ((size + 511) / 512) * 512;
+        // GNU long name / pax header: they name the next entry.
+        if kind == "L" {
+            long_name = field(tar, data_at, size);
+            continue;
+        }
+        if kind == "x" {
+            let p = pax_path(bytes_of(tar, data_at, size));
+            if p != "" {
+                long_name = p;
+            }
+            continue;
+        }
+        if kind == "g" {
+            continue;
+        }
+        if long_name != "" {
+            name = long_name;
+            long_name = "";
+        }
+        let rel = strip_path(name, strip)?;
+        if rel == "" {
+            continue;
+        }
+        let out = join2(dest, rel);
+        if kind == "5" {
+            match create_dir_all(out) {
+                Result::Ok(_) => 0,
+                Result::Err(e) => raise format("cannot create %s: %s", out, e.show()),
+            };
+            continue;
+        }
+        let parent = parent_of(out);
+        if parent != "" {
+            match create_dir_all(parent) {
+                Result::Ok(_) => 0,
+                Result::Err(e) => raise format("cannot create %s: %s", parent, e.show()),
+            };
+        }
+        if kind == "2" {
+            if link.starts_with("/") || link.contains("..") {
+                raise "symlink out of the archive: " + name + " -> " + link;
+            }
+            let _ = remove_file(out);
+            match symlink(link, out) {
+                Result::Ok(_) => 0,
+                Result::Err(e) => raise format("cannot link %s: %s", out, e.show()),
+            };
+            continue;
+        }
+        if kind != "0" && kind != 0 as byte && kind != "7" {
+            // Hard links, devices and FIFOs are not part of a toolkit.
+            continue;
+        }
+        match write_bytes(out, bytes_of(tar, data_at, size)) {
+            Result::Ok(_) => 0,
+            Result::Err(e) => raise format("cannot write %s: %s", out, e.show()),
+        };
+        files.push(new Entry(out, mode));
+    }
+    return files;
+}
+
+fn parent_of(string path) -> string {
+    let spans = path.find_all("/");
+    if spans.len() == 0 {
+        return "";
+    }
+    return path.slice(0, spans[spans.len() - 1].start).unwrap_or("");
+}
