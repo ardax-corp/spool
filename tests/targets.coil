@@ -1,0 +1,62 @@
+use tests::assert;
+use targets::{valid_triple, release_kits, kit_field, exe_suffix, kit_status, kit_asset};
+use util::{join2, ensure_dir};
+use proc::scratch_file;
+use io::file::write_text;
+
+test("triples are directory- and asset-safe") {
+    assert!(valid_triple("x86_64-pc-windows-gnu"));
+    assert!(valid_triple("aarch64-apple-darwin"));
+    assert!(valid_triple("x86_64-unknown-linux-musl"));
+    assert!(!valid_triple(""));
+    assert!(!valid_triple("lld"));
+    assert!(valid_triple("wasm32-wasip1"));
+    assert!(!valid_triple("linux"));
+    assert!(!valid_triple("../x-y-z"));
+    assert!(!valid_triple("x86_64/pc-windows-gnu"));
+    assert!(!valid_triple("-x-y-z"));
+    assert!(!valid_triple("X86_64-pc-windows-gnu"));
+}
+
+test("kits are the coil-target assets a release lists") {
+    let sums = "aa  coil-x86_64-unknown-linux-gnu.tar.gz\nbb  coil-target-x86_64-pc-windows-gnu.tar.gz\ncc *coil-target-aarch64-apple-darwin.tar.gz\ndd  coil-target-../x.tar.gz\n";
+    let kits = release_kits(sums);
+    assert!(kits.len() == 2);
+    assert!(kits[0] == "aarch64-apple-darwin");
+    assert!(kits[1] == "x86_64-pc-windows-gnu");
+    assert!(kit_asset("aarch64-apple-darwin") == "coil-target-aarch64-apple-darwin.tar.gz");
+}
+
+test("kit.toml fields") {
+    let body = "format = 1\ntriple = \"x86_64-pc-windows-gnu\"\ncoil_build_id = \"abc123\"\nlld_flavor = \"mingw\"\ntriple_extra = \"no\"\n";
+    assert!(kit_field(body, "triple") == "x86_64-pc-windows-gnu");
+    assert!(kit_field(body, "coil_build_id") == "abc123");
+    assert!(kit_field(body, "format") == "1");
+    assert!(kit_field(body, "missing") == "");
+}
+
+test("windows executables end in .exe") {
+    assert!(exe_suffix("x86_64-pc-windows-gnu") == ".exe");
+    assert!(exe_suffix("aarch64-apple-darwin") == "");
+    assert!(exe_suffix("x86_64-unknown-linux-musl") == "");
+    assert!(exe_suffix("wasm32-wasip1") == ".wasm");
+}
+
+test("a kit is usable only with the coil build it was made for") {
+    let dir = scratch_file("kit")?;
+    ensure_dir(dir)?;
+    write_text(
+        join2(dir, "kit.toml"),
+        "triple = \"x86_64-pc-windows-gnu\"\ncoil_build_id = \"b1\"\n",
+    )?;
+    let (ok, _) = kit_status(dir, "x86_64-pc-windows-gnu", "b1");
+    assert!(ok == 0);
+    let (stale, why) = kit_status(dir, "x86_64-pc-windows-gnu", "b2");
+    assert!(stale == 1);
+    let (wrong, _) = kit_status(dir, "aarch64-apple-darwin", "b1");
+    assert!(wrong == 1);
+    let (old, _) = kit_status(dir, "x86_64-pc-windows-gnu", "");
+    assert!(old == 1);
+    let (none, _) = kit_status(join2(dir, "nope"), "x86_64-pc-windows-gnu", "b1");
+    assert!(none == 1);
+}

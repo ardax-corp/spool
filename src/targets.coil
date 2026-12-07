@@ -1,0 +1,578 @@
+// `spool target`: link kits for cross builds. coil packages a program for
+// another target (`coil package --target TRIPLE`) by linking it with lld
+// and that target's link kit: the runtime, startup objects, the C library
+// or stubs and import libraries, unpacked from the coil-lang release asset
+// `coil-target-<triple>.tar.gz` into `targets/<triple>/`. spool downloads
+// the kit from the release of the channel `spool setup` installed coil
+// from, checks it against the release's SHA256SUMS, unpacks it into
+// $COIL_HOME/targets/<triple> (~/.coil/targets) and checks that its
+// `coil_build_id` is the installed coil's (`coil targets --build-id`): a
+// kit only links with the coil it was built with.
+//
+// coil looks for a kit in COIL_TARGETS_DIR/<triple>, targets/<triple>
+// beside coil, $COIL_HOME/targets/<triple>, then ~/.coil/targets/<triple>,
+// and for lld in COIL_LLD, targets/lld beside coil (the toolkit archive
+// ships it there), $COIL_HOME/targets/lld, ~/.coil/targets/lld, then PATH.
+// spool reads the same places for `spool target list` and `spool doctor`.
+use term::{eprintln, println};
+use text::{Searchable, Text, Joined};
+use string::format;
+use io::file::read_text;
+use io::file::write_text;
+use io::fs::list_dir;
+use io::fs::is_dir;
+use util::{join2, ensure_dir, home_dir, lines_of, path_exists, path_dirname, trim_or, vec_has};
+use proc::{sh_capture, first_line, which};
+use argv::{parse_args, opt, has, positionals, strs, strs2, no_strs};
+use toolchain::{env_or, find_coil, require_coil, resolved_path};
+use natives::host_triple;
+use setup::{coil_home, read_record, release_base, release_sums, listed_sum, coil_repo, pick_channel, fetch_unpack, swap_dir, remove_tree};
+use doctor::{Section, section};
+use collections::sort;
+
+fn say(string msg) {
+    eprintln("spool: " + msg);
+}
+
+fn target_usage() -> string {
+    return "usage: spool target add TRIPLE... [--channel stable|edge|TAG] [--force]
+       spool target list [--available] [--channel C]
+       spool target remove TRIPLE...";
+}
+
+/// The kit's release asset name.
+fn kit_asset(string triple) -> string {
+    return "coil-target-" + triple + ".tar.gz";
+}
+
+/// A target triple names a directory and a release asset: lowercase
+/// letters, digits, `_`, `.` and `-`, with at least one `-`
+/// (`wasm32-wasip1` has one).
+fn valid_triple(string t) -> bool {
+    if t.len() == 0 || t.len() > 64 || t.starts_with("-") || t.starts_with(".") {
+        return false;
+    }
+    let dashes = 0;
+    let i = 0;
+    while i < t.len() {
+        let b = t[i];
+        let ok = (b >= 97 as byte && b <= 122 as byte) ||
+                 (b >= 48 as byte && b <= 57 as byte) ||
+                 b == "_" ||
+                 b == "." ||
+                 b == "-";
+        if !ok {
+            return false;
+        }
+        if b == "-" {
+            dashes = dashes + 1;
+        }
+        i = i + 1;
+    }
+    return dashes >= 1 && t != "lld";
+}
+
+fn check_triple(string t) -> Result<int, string> {
+    if !valid_triple(t) {
+        raise format(
+            "`%s` is not a target triple (e.g. x86_64-pc-windows-gnu, aarch64-unknown-linux-musl)",
+            t,
+        );
+    }
+    return 0;
+}
+
+/// `host` (or "") means the machine spool runs on; anything else is checked.
+fn resolve_triple(string t) -> Result<string, string> {
+    if t.len() == 0 || t == "host" {
+        return host_triple();
+    }
+    check_triple(t)?;
+    return t;
+}
+
+/// The file name suffix of executables for `triple`.
+fn exe_suffix(string triple) -> string {
+    if triple.contains("-windows") {
+        return ".exe";
+    }
+    if triple.starts_with("wasm") {
+        return ".wasm";
+    }
+    return "";
+}
+
+/// Where `spool target add` installs kits: $COIL_HOME/targets.
+fn targets_home() -> Result<string, string> {
+    return join2(coil_home()?, "targets");
+}
+
+/// The directories coil looks in for kits, in its order (existing or not).
+fn kit_roots(string coil) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    let env = env_or("COIL_TARGETS_DIR", "");
+    if env.len() > 0 {
+        out.push(env);
+    }
+    if coil.len() > 0 {
+        out.push(join2(path_dirname(resolved_path(coil)), "targets"));
+    }
+    let ch = env_or("COIL_HOME", "");
+    if ch.len() > 0 {
+        out.push(join2(ch, "targets"));
+    }
+    match home_dir() {
+        Result::Ok(h) => {
+            let d = join2(h, ".coil/targets");
+            if !vec_has(out, d) {
+                out.push(d);
+            }
+        },
+        Result::Err(_) => {},
+    }
+    return out;
+}
+
+/// The kit directory coil uses for `triple`, or "" when none is installed.
+fn find_kit(string coil, string triple) -> string {
+    for root in kit_roots(coil) {
+        let d = join2(root, triple);
+        if path_exists(join2(d, "kit.toml")) {
+            return d;
+        }
+    }
+    return "";
+}
+
+/// The lld coil would run, or "" when there is none.
+fn find_lld(string coil) -> string {
+    let env = env_or("COIL_LLD", "");
+    if env.len() > 0 {
+        return env;
+    }
+    let dirs: Vec<string> = Vec::new();
+    if coil.len() > 0 {
+        dirs.push(join2(path_dirname(resolved_path(coil)), "targets/lld"));
+    }
+    let ch = env_or("COIL_HOME", "");
+    if ch.len() > 0 {
+        dirs.push(join2(ch, "targets/lld"));
+    }
+    match home_dir() {
+        Result::Ok(h) => dirs.push(join2(h, ".coil/targets/lld")),
+        Result::Err(_) => {},
+    }
+    for d in dirs {
+        for name in strs2("ld.lld", "lld") {
+            if path_exists(join2(d, name)) {
+                return join2(d, name);
+            }
+        }
+    }
+    return which("ld.lld");
+}
+
+/// The value of `key = "..."` (or a bare value) in kit.toml, or "".
+fn kit_field(string body, string key) -> string {
+    for line in lines_of(body) {
+        let t = trim_or(line);
+        if !t.starts_with(key) {
+            continue;
+        }
+        let rest = trim_or(t.slice(key.len(), t.len()).unwrap_or(""));
+        if !rest.starts_with("=") {
+            continue;
+        }
+        let v = trim_or(rest.slice(1, rest.len()).unwrap_or(""));
+        if v.starts_with("\"") && v.ends_with("\"") && v.len() >= 2 {
+            return v.slice(1, v.len() - 1).unwrap_or("");
+        }
+        return v;
+    }
+    return "";
+}
+
+fn kit_body(string dir) -> string {
+    return match read_text(join2(dir, "kit.toml")) {
+        Result::Ok(t) => t,
+        Result::Err(_) => "",
+    };
+}
+
+/// The build id kits must carry for `coil` (`coil targets --build-id`), or
+/// "" when this coil cannot build for other targets.
+fn coil_build_id(string coil) -> string {
+    if coil.len() == 0 {
+        return "";
+    }
+    return match sh_capture("\"$1\" targets --build-id 2>/dev/null", strs(coil)) {
+        Result::Ok(out) => {
+            let (code, text) = out;
+            if code != 0 {
+                return "";
+            }
+            return trim_or(first_line(text));
+        },
+        Result::Err(_) => "",
+    };
+}
+
+/// (status, text) for the kit in `dir`: 0 usable with build `build_id`,
+/// 1 not (another coil build, or a kit for another triple).
+fn kit_status(string dir, string triple, string build_id) -> (int, string) {
+    let body = kit_body(dir);
+    if body.len() == 0 {
+        return (1, "no kit.toml in " + dir);
+    }
+    let t = kit_field(body, "triple");
+    if t != triple {
+        return (1, format("kit.toml names %s, not %s", t, triple));
+    }
+    let id = kit_field(body, "coil_build_id");
+    if build_id.len() == 0 {
+        return (1, "this coil does not build for other targets; `spool self-update`");
+    }
+    if id != build_id {
+        return (1, "from another coil build; `spool target add " + triple + "` refreshes it");
+    }
+    return (0, dir);
+}
+
+/// Triples installed in any kit directory coil reads, sorted, first wins.
+fn installed_triples(string coil) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    for root in kit_roots(coil) {
+        let names = match list_dir(root) {
+            Result::Ok(v) => v,
+            Result::Err(_) => no_strs(),
+        };
+        for n in names {
+            if valid_triple(n) && !vec_has(out, n) && path_exists(join2(join2(root, n), "kit.toml")) {
+                out.push(n);
+            }
+        }
+    }
+    return sort(out);
+}
+
+/// The triples whose kits `sums` (a release's SHA256SUMS) lists.
+fn release_kits(string sums) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    for line in lines_of(sums) {
+        let parts = trim_or(line).split(" ");
+        if parts.len() < 2 {
+            continue;
+        }
+        let name = parts[parts.len() - 1];
+        if name.starts_with("*") {
+            name = name.slice(1, name.len()).unwrap_or("");
+        }
+        if name.starts_with("coil-target-") && name.ends_with(".tar.gz") {
+            let t = name.slice(12, name.len() - 7).unwrap_or("");
+            if valid_triple(t) && !vec_has(out, t) {
+                out.push(t);
+            }
+        }
+    }
+    return sort(out);
+}
+
+/// The channel kits come from: `asked`, else the one setup installed coil
+/// from (install.toml), else setup's default.
+fn kit_channel(string home, string asked) -> Result<string, string> {
+    let rec = read_record(home);
+    if asked.len() > 0 && rec.channel.len() > 0 && asked != rec.channel {
+        say(
+            format(
+                "note: coil was installed from `%s`; a kit from `%s` links only if it is the same coil build",
+                rec.channel,
+                asked,
+            ),
+        );
+    }
+    let fallback = rec.channel;
+    if fallback.len() == 0 {
+        fallback = "stable";
+    }
+    return pick_channel(asked, fallback)?;
+}
+
+/// The sha256 a kit spool installed was downloaded with ("" when unknown).
+fn kit_sha(string dir) -> string {
+    return match read_text(join2(dir, ".spool-sha256")) {
+        Result::Ok(t) => trim_or(t),
+        Result::Err(_) => "",
+    };
+}
+
+/// Installs the `triple` kit from `channel` (its SHA256SUMS in `sums`) into
+/// `home/targets/<triple>` unless the one there is already that download
+/// (`force` downloads again). Refuses a kit for another coil build unless
+/// `force`. Returns whether anything changed.
+fn install_kit(
+    string coil,
+    string home,
+    string channel,
+    string sums,
+    string triple,
+    bool force,
+) -> Result<bool, string> {
+    let asset = kit_asset(triple);
+    let want = listed_sum(sums, asset);
+    if want.len() == 0 {
+        let have = release_kits(sums);
+        if have.len() == 0 {
+            raise format("the %s coil release has no target kits yet", channel);
+        }
+        raise format(
+            "the %s coil release has no kit for %s (it has: %s)",
+            channel,
+            triple,
+            have.join(", "),
+        );
+    }
+    let dest = join2(join2(home, "targets"), triple);
+    let build_id = coil_build_id(coil);
+    if !force && kit_sha(dest) == want && path_exists(join2(dest, "kit.toml")) {
+        let st = kit_status(dest, triple, build_id);
+        let (code, _) = st;
+        if code == 0 {
+            say(format("%s is up to date (%s)", triple, channel));
+            return false;
+        }
+    }
+    let base = release_base(coil_repo(), channel);
+    let got = fetch_unpack(base, asset, want, format("target kit %s (%s)", triple, channel), 1)?;
+    let (tmp, _) = got;
+    let fresh = join2(tmp, "out");
+    let body = kit_body(fresh);
+    if body.len() == 0 {
+        remove_tree(tmp);
+        raise format("%s has no %s/kit.toml", asset, triple);
+    }
+    if kit_field(body, "triple") != triple {
+        remove_tree(tmp);
+        raise format("%s is a kit for %s, not %s", asset, kit_field(body, "triple"), triple);
+    }
+    let id = kit_field(body, "coil_build_id");
+    if !force && build_id.len() == 0 {
+        remove_tree(tmp);
+        raise "this coil does not build for other targets (no `coil targets`); `spool self-update` installs one that does";
+    }
+    if !force && id != build_id {
+        remove_tree(tmp);
+        raise format(
+            "the %s kit for %s is from coil build %s, but this coil is %s; `spool self-update` brings coil (and installed kits) to the %s build",
+            channel,
+            triple,
+            id,
+            build_id,
+            channel,
+        );
+    }
+    match write_text(join2(fresh, ".spool-sha256"), want + "\n") {
+        Result::Ok(_) => 0,
+        Result::Err(e) => {
+            remove_tree(tmp);
+            raise format("cannot write into %s: %s", fresh, e.show());
+        },
+    }
+    let placed = swap_dir(dest, fresh);
+    remove_tree(tmp);
+    placed?;
+    say(format("installed the %s kit in %s", triple, dest));
+    return true;
+}
+
+fn cmd_target_add(Vec<string> p) -> Result<int, string> {
+    let names = positionals(p);
+    if names.len() < 2 {
+        raise target_usage();
+    }
+    let coil = require_coil()?;
+    let home = coil_home()?;
+    let channel = kit_channel(home, opt(p, "--channel"))?;
+    let base = release_base(coil_repo(), channel);
+    let sums = release_sums(base, channel)?;
+    let linked = false;
+    let i = 1;
+    while i < names.len() {
+        let t = resolve_triple(names[i])?;
+        i = i + 1;
+        if t == host_triple() {
+            say(format("%s is this machine: `spool build` needs no kit for it", t));
+            continue;
+        }
+        install_kit(coil, home, channel, sums, t, has(p, "--force"))?;
+        if !t.starts_with("wasm") {
+            linked = true;
+        }
+    }
+    if linked && find_lld(coil).len() == 0 {
+        say(
+            "warning: no lld found to link with; `spool self-update` installs coil with lld beside it (or set COIL_LLD)",
+        );
+    }
+    return 0;
+}
+
+fn cmd_target_remove(Vec<string> p) -> Result<int, string> {
+    let names = positionals(p);
+    if names.len() < 2 {
+        raise target_usage();
+    }
+    let root = targets_home()?;
+    let i = 1;
+    while i < names.len() {
+        let t = names[i];
+        i = i + 1;
+        check_triple(t)?;
+        let d = join2(root, t);
+        if !path_exists(d) {
+            say(format("%s is not installed in %s", t, root));
+            continue;
+        }
+        remove_tree(d);
+        say(format("removed the %s kit", t));
+    }
+    return 0;
+}
+
+fn cmd_target_list(Vec<string> p) -> Result<int, string> {
+    let coil = find_coil();
+    let build_id = coil_build_id(coil);
+    println("host  " + host_triple());
+    let lld = find_lld(coil);
+    if lld.len() > 0 {
+        println("lld   " + lld);
+    } else {
+        println("lld   not found");
+    }
+    let installed = installed_triples(coil);
+    if installed.len() == 0 {
+        println("no target kits installed (`spool target add TRIPLE`)");
+    }
+    for t in installed {
+        let dir = find_kit(coil, t);
+        let st = kit_status(dir, t, build_id);
+        let (code, text) = st;
+        if code == 0 {
+            println(format("%s  ok  %s", t, text));
+        } else {
+            println(format("%s  unusable: %s", t, text));
+        }
+    }
+    if has(p, "--available") {
+        let channel = kit_channel(coil_home()?, opt(p, "--channel"))?;
+        let sums = release_sums(release_base(coil_repo(), channel), channel)?;
+        let kits = release_kits(sums);
+        if kits.len() == 0 {
+            println(format("the %s release has no target kits", channel));
+        } else {
+            println(format("available (%s): %s", channel, kits.join(", ")));
+        }
+    }
+    return 0;
+}
+
+/// `spool target add|list|remove`.
+fn cmd_target(Vec<string> rest) -> Result<int, string> {
+    let p = parse_args(rest, strs("--channel"), strs2("--force", "--available"))?;
+    let pos = positionals(p);
+    if pos.len() == 0 {
+        raise target_usage();
+    }
+    let sub = pos[0];
+    if sub == "add" {
+        return cmd_target_add(p)?;
+    }
+    if sub == "remove" || sub == "rm" {
+        return cmd_target_remove(p)?;
+    }
+    if sub == "list" || sub == "ls" {
+        return cmd_target_list(p)?;
+    }
+    raise format("unknown target command `%s`\n%s", sub, target_usage());
+}
+
+/// After `spool self-update` changed coil: download again every kit spool
+/// installed, so they match the new coil. A kit the channel no longer has
+/// is left, with a warning.
+fn refresh_kits(string channel) {
+    let coil = find_coil();
+    let home = coil_home().unwrap_or("");
+    if home.len() == 0 {
+        return;
+    }
+    let root = join2(home, "targets");
+    let names = match list_dir(root) {
+        Result::Ok(v) => v,
+        Result::Err(_) => no_strs(),
+    };
+    let mine: Vec<string> = Vec::new();
+    for n in names {
+        if valid_triple(n) && path_exists(join2(join2(root, n), "kit.toml")) {
+            mine.push(n);
+        }
+    }
+    if mine.len() == 0 {
+        return;
+    }
+    let sums = match release_sums(release_base(coil_repo(), channel), channel) {
+        Result::Ok(s) => s,
+        Result::Err(e) => {
+            say("warning: cannot refresh target kits: " + e);
+            return;
+        },
+    };
+    for t in sort(mine) {
+        match install_kit(coil, home, channel, sums, t, false) {
+            Result::Ok(_) => {},
+            Result::Err(e) => say("warning: target " + t + ": " + e),
+        }
+    }
+}
+
+/// Fails unless coil can link for `triple`: the host needs nothing; any
+/// other target needs its kit, made for this coil.
+fn require_kit(string coil, string triple) -> Result<int, string> {
+    if triple == host_triple() {
+        return 0;
+    }
+    let dir = find_kit(coil, triple);
+    if dir.len() == 0 {
+        raise format("no link kit for %s: `spool target add %s` installs it", triple, triple);
+    }
+    let st = kit_status(dir, triple, coil_build_id(coil));
+    let (code, text) = st;
+    if code != 0 {
+        raise format("the %s kit cannot be used: %s", triple, text);
+    }
+    return 0;
+}
+
+/// The Targets panel of `spool doctor`: lld and each installed kit.
+fn targets_section(string coil) -> Section {
+    let s = section("Targets");
+    s.ok("host", host_triple());
+    let installed = installed_triples(coil);
+    let lld = find_lld(coil);
+    if lld.len() > 0 {
+        s.ok("lld", lld);
+    } else if installed.len() > 0 {
+        s.warn("lld", "not found; cross builds link with it (`spool self-update`, or COIL_LLD)");
+    } else {
+        s.ok("lld", "not found (needed only for cross builds)");
+    }
+    if installed.len() == 0 {
+        s.ok("kits", "none; `spool target add TRIPLE` for cross builds");
+        return s;
+    }
+    let build_id = coil_build_id(coil);
+    for t in installed {
+        let st = kit_status(find_kit(coil, t), t, build_id);
+        let (code, text) = st;
+        s.want(t, text, code == 0);
+    }
+    return s;
+}

@@ -8,8 +8,8 @@ use util::{join2, path_exists, path_dirname, path_is_absolute, ensure_dir, home_
 use argv::{parse_args, opt, has, positionals, raw_args, at_most, strs, strs2, strs3, strs4, no_strs};
 use version::spool_version;
 use proc::{run_in, spawn, sh_run, sh_capture, which};
-use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, env_or, package_native_flags, packaged_shared_rows, package_mode, build_kind, coil_runtime_lib};
-use manifest::{deps_read, dep_kind, dep_name, make_git_rev_dep, make_path_dep, deps_append, deps_remove, manifest_body, section_string, package_name_read};
+use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, env_or, package_native_flags, packaged_shared_rows, package_native_rows, package_mode, build_kind, coil_runtime_lib};
+use manifest::{deps_read, dep_kind, dep_name, make_git_rev_dep, make_path_dep, deps_append, deps_remove, manifest_body, section_string, package_name_read, native_name};
 use lock::{lock_read_or_empty, lock_pkg_name, lock_add_allow_include, lock_add_allow_comptime};
 use hooks::hooks_are_off;
 use sync::{sync, snapshot, restore};
@@ -21,12 +21,14 @@ use config::cache_root;
 use git::ls_remote_tags;
 use tags::{parse_ls_remote, ls_remote_tag_names};
 use semver::has_version_tag;
-use setup::{cmd_setup, cmd_self_update, install_section, shell_section, self_path};
+use setup::{cmd_setup, cmd_self_update, install_section, shell_section, self_path, read_record, coil_home};
 use completions::{spool_spec, render_with_coil, completion_shell_name, completion_shells};
 use doctor::{Section, section, healthy, render_plain, render_json, render_panels};
 use cli::term::{stdout_is_tty, columns};
 use cli::color::{color_level_from_env};
 use cachegc::{cache_gc, register_project};
+use targets::{cmd_target, refresh_kits, require_kit, targets_section, resolve_triple, exe_suffix};
+use natives::{host_triple};
 
 fn usage() -> string {
     return "spool " + spool_version() + " — Coil project and dependency manager
@@ -37,9 +39,11 @@ Project:
   new <name> [--lib] [--no-git]     create a project in ./<name>
   init [--name N] [--lib] [--no-git]
                                     create a project in the current directory
-  build [-o PATH] [-O LEVEL] [--jit | --native]
+  build [-o PATH] [-O LEVEL] [--jit | --native] [--target TRIPLE]
                                     package [entry].file into target/<name>
-                                    (a native executable; --jit: the JIT runner)
+                                    (a native executable; --jit: the JIT runner;
+                                    --target: for another OS/CPU, into
+                                    target/<triple>/<name>, see `spool target`)
   run [-O LEVEL] [--jit | --native] [-- ARGS...]
                                     build, then run target/<name> ARGS
   check                             compile without packaging
@@ -70,7 +74,8 @@ Dependencies:
   update [name]                     re-resolve to the newest allowed versions
   tree                              print the dependency graph
   outdated                          compare locked tags with the remote
-  download [EXE]                    fetch FFI natives (project or packaged EXE)
+  download [EXE] [--target TRIPLE]  fetch FFI natives (project or packaged EXE;
+                                    --target: static archives for that target)
   allow-include <name>              allow a dependency's include-hook
   allow-comptime <name>             give a dependency the compile-time grants it asks for
 
@@ -83,6 +88,14 @@ Tooling:
                                     completion there; --shell: not $SHELL's)
   self-update [--channel C] [--coil-only | --spool-only] [--force]
                                     update coil and spool to their newest build
+  target add TRIPLE... [--channel C] [--force]
+                                    install link kits for cross builds into
+                                    ~/.coil/targets (from coil's release, sha256
+                                    checked); e.g. x86_64-pc-windows-gnu,
+                                    aarch64-apple-darwin, x86_64-unknown-linux-musl
+  target list [--available]         installed kits and lld (--available: the
+                                    kits the release has)
+  target remove TRIPLE...           delete installed kits
   doctor [--plain | --json] [--online]
                                     check the toolchain, system, install and project
                                     (--online: also ask whether updates are out)
@@ -238,14 +251,17 @@ fn push_all(Vec<string> dst, Vec<string> src) -> Vec<string> {
 
 /// `coil package` the project into `output`; `mode` is "native" (an AOT
 /// executable) or "jit" (the JIT runner, `--no-aot`), see package_mode.
-fn build_to(string root, string output, string opt_level, string mode) -> Result<int, string> {
+/// `triple` is the target ("" for the host, as before `--target`).
+fn build_to(string root, string output, string opt_level, string mode, string triple) -> Result<int, string> {
     ensure_installed(root)?;
     let entry = entry_of(root)?;
     ensure_dir(path_dirname(output))?;
+    let cross = cross_target(root, mode, triple)?;
     let argv = strs("package");
+    argv = push_all(argv, target_flags(triple));
     argv = push_all(argv, compile_flags(root)?);
     argv = push_all(argv, package_native_flags(root, mode)?);
-    argv = push_all(argv, package_link_flags(root, mode)?);
+    argv = push_all(argv, package_link_flags(root, mode, link_triple(triple))?);
     if opt_level.len() > 0 {
         argv.push("-O");
         argv.push(opt_level);
@@ -256,6 +272,10 @@ fn build_to(string root, string output, string opt_level, string mode) -> Result
     let code = coil_in(root, argv)?;
     if code != 0 {
         raise format("build failed (coil exit %i)", code);
+    }
+    if cross {
+        // Natives in a cross build are all linked in (cross_target).
+        return 0;
     }
     // The exe finds its natives in the natives cache (or beside it); put the
     // ones it was packaged with there (spool#38).
@@ -270,32 +290,95 @@ fn build_to(string root, string output, string opt_level, string mode) -> Result
 
 /// Where `spool build` writes for a `[package] kind`: target/<name> for an
 /// app, target/lib<name>.a (and <name>.h beside it) for a lib,
-/// target/<name>.ccoil for a module.
-fn default_output(string root, string kind) -> string {
+/// target/<name>.ccoil for a module. With `--target` (`triple` not ""),
+/// apps and libs go in target/<triple>/, with the target's `.exe` suffix.
+fn default_output(string root, string kind, string triple) -> string {
     let name = project_name(root);
+    let dir = "target/";
+    if triple.len() > 0 && kind != "module" {
+        dir = "target/" + triple + "/";
+    }
     if kind == "lib" {
-        return join2(root, "target/lib" + name + ".a");
+        return join2(root, dir + "lib" + name + ".a");
     }
     if kind == "module" {
-        return join2(root, "target/" + name + ".ccoil");
+        return join2(root, dir + name + ".ccoil");
     }
-    return join2(root, "target/" + name);
+    return join2(root, dir + name + exe_suffix(triple));
+}
+
+/// `--target TRIPLE` for coil package when building for a chosen target.
+fn target_flags(string triple) -> Vec<string> {
+    if triple.len() == 0 {
+        return no_strs();
+    }
+    return strs2("--target", triple);
+}
+
+/// The triple static natives are fetched for: `triple`, or the host's.
+fn link_triple(string triple) -> string {
+    if triple.len() == 0 {
+        return host_triple();
+    }
+    return triple;
+}
+
+/// Whether a `mode` build for `triple` is a cross build, after checking it
+/// can run: the target's link kit is installed for this coil, and every
+/// native is linked statically, since a shared library spool has is the
+/// host's (the static_url archives are fetched per target).
+fn cross_target(string root, string mode, string triple) -> Result<bool, string> {
+    if triple.len() == 0 || triple == host_triple() {
+        return false;
+    }
+    require_kit(require_coil()?, triple)?;
+    if triple.starts_with("wasm") {
+        // The .wasm is the MIR interpreter with the program inside: it
+        // links nothing and loads no native library.
+        let rows = package_native_rows(root)?;
+        if rows.len() > 0 {
+            raise format("a %s build cannot use native libraries, and this project declares %s", triple, native_name(rows[0]));
+        }
+        return true;
+    }
+    let shared = packaged_shared_rows(root, mode)?;
+    if shared.len() > 0 {
+        let names: Vec<string> = Vec::new();
+        for r in shared {
+            names.push(native_name(r));
+        }
+        if mode == "jit" {
+            raise format(
+                "a --jit build for %s loads natives (%s) as shared libraries, and spool has only this machine's; build natively, with a static_url with {target} on each [[ffi.native]] row",
+                triple,
+                names.join(", "),
+            );
+        }
+        raise format(
+            "a build for %s links natives statically, but %s has only this machine's shared library; give its [[ffi.native]] row a static_url with {target}",
+            triple,
+            names.join(", "),
+        );
+    }
+    return true;
 }
 
 /// `[package] kind = "lib"`: the program as a static library with the
 /// runtime inside and its C header beside it (`coil package --emit lib`),
 /// for a host to link. Static natives go in with `--link-static`; their
 /// `link_args` belong to the host's own link, so they are printed.
-fn build_lib(string root, string output, string opt_level) -> Result<int, string> {
+fn build_lib(string root, string output, string opt_level, string triple) -> Result<int, string> {
     ensure_installed(root)?;
     let entry = entry_of(root)?;
     ensure_dir(path_dirname(output))?;
+    let cross = cross_target(root, "native", triple)?;
     let argv = strs("package");
     argv.push("--emit");
     argv.push("lib");
+    argv = push_all(argv, target_flags(triple));
     argv = push_all(argv, compile_flags(root)?);
     argv = push_all(argv, package_native_flags(root, "native")?);
-    let link = package_link_flags(root, "native")?;
+    let link = package_link_flags(root, "native", link_triple(triple))?;
     let host_args: Vec<string> = Vec::new();
     let i = 0;
     while i + 1 < link.len() {
@@ -318,7 +401,9 @@ fn build_lib(string root, string output, string opt_level) -> Result<int, string
     if code != 0 {
         raise format("build failed (coil exit %i)", code);
     }
-    place_linked_natives(root, output, packaged_shared_rows(root, "native")?)?;
+    if !cross {
+        place_linked_natives(root, output, packaged_shared_rows(root, "native")?)?;
+    }
     if host_args.len() > 0 {
         say("link the host with these too: " + host_args.join(" "));
     }
@@ -359,16 +444,25 @@ fn mode_flag(Vec<string> p) -> Result<string, string> {
 }
 
 fn cmd_build(Vec<string> rest) -> Result<int, string> {
-    let p = parse_args(rest, strs4("-o", "--output", "-O", "--opt-level"), strs2("--jit", "--native"))?;
-    at_most(positionals(p), 0, "spool build [-o PATH] [-O LEVEL] [--jit | --native]")?;
+    let valued = strs4("-o", "--output", "-O", "--opt-level");
+    valued.push("--target");
+    let p = parse_args(rest, valued, strs2("--jit", "--native"))?;
+    at_most(positionals(p), 0, "spool build [-o PATH] [-O LEVEL] [--jit | --native] [--target TRIPLE]")?;
     let root = find_project()?;
     let kind = build_kind(root)?;
+    let triple = "";
+    if opt(p, "--target").len() > 0 {
+        triple = resolve_triple(opt(p, "--target"))?;
+        if kind == "module" {
+            raise "a [package] kind = \"module\" archive runs on any target; build it without --target";
+        }
+    }
     let o = opt(p, "-o");
     if o.len() == 0 {
         o = opt(p, "--output");
     }
     if o.len() == 0 {
-        o = default_output(root, kind);
+        o = default_output(root, kind, triple);
     }
     let lvl = opt(p, "-O");
     if lvl.len() == 0 {
@@ -379,11 +473,11 @@ fn cmd_build(Vec<string> rest) -> Result<int, string> {
         raise format("--jit and --native choose how an app is packaged; a %s is built one way", kind);
     }
     if kind == "lib" {
-        build_lib(root, o, lvl)?;
+        build_lib(root, o, lvl, triple)?;
     } else if kind == "module" {
         build_module(root, o)?;
     } else {
-        build_to(root, o, lvl, package_mode(root, mode)?)?;
+        build_to(root, o, lvl, package_mode(root, mode)?, triple)?;
     }
     say("built " + o);
     return 0;
@@ -394,14 +488,14 @@ fn cmd_run(Vec<string> rest) -> Result<int, string> {
     let root = find_project()?;
     let kind = build_kind(root)?;
     if kind != "app" {
-        raise format("a [package] kind = \"%s\" project has no program to run; `spool build` writes %s for a host", kind, default_output(root, kind));
+        raise format("a [package] kind = \"%s\" project has no program to run; `spool build` writes %s for a host", kind, default_output(root, kind, ""));
     }
-    let o = default_output(root, kind);
+    let o = default_output(root, kind, "");
     let lvl = opt(p, "-O");
     if lvl.len() == 0 {
         lvl = opt(p, "--opt-level");
     }
-    build_to(root, o, lvl, package_mode(root, mode_flag(p)?)?)?;
+    build_to(root, o, lvl, package_mode(root, mode_flag(p)?)?, "")?;
     let argv = push_all(positionals(p), raw_args(p));
     return spawn(o, argv)?;
 }
@@ -835,7 +929,7 @@ fn cmd_install(Vec<string> rest) -> Result<int, string> {
     let root = find_project()?;
     sync(root, has(p, "--locked"), no_strs(), hooks_off_from(p), "pre_install", "post_install")?;
     if has(p, "--with-natives") {
-        download_natives(require_coil()?, root, "")?;
+        download_natives(require_coil()?, root, "", host_triple())?;
     }
     say("install: ok");
     return 0;
@@ -991,11 +1085,15 @@ fn cmd_outdated(Vec<string> rest) -> Result<int, string> {
 }
 
 fn cmd_download(Vec<string> rest) -> Result<int, string> {
-    let p = parse_args(rest, no_strs(), no_strs())?;
+    let p = parse_args(rest, strs("--target"), no_strs())?;
     let pos = positionals(p);
-    at_most(pos, 1, "spool download [EXE]")?;
+    at_most(pos, 1, "spool download [EXE] [--target TRIPLE]")?;
     let coil = require_coil()?;
+    let triple = resolve_triple(opt(p, "--target"))?;
     if pos.len() == 1 {
+        if opt(p, "--target").len() > 0 {
+            raise "--target picks the static archives a project build links; a packaged EXE has them inside";
+        }
         // URLs still come from the enclosing project's [[ffi.native]], if any.
         let dir = match find_project() {
             Result::Ok(r) => r,
@@ -1005,9 +1103,9 @@ fn cmd_download(Vec<string> rest) -> Result<int, string> {
         if path_is_absolute(exe) == false {
             exe = join2(current_dir()?, exe);
         }
-        return download_natives(coil, dir, exe)?;
+        return download_natives(coil, dir, exe, triple)?;
     }
-    return download_natives(coil, find_project()?, "")?;
+    return download_natives(coil, find_project()?, "", triple)?;
 }
 
 fn cmd_allow_include(Vec<string> rest) -> Result<int, string> {
@@ -1110,6 +1208,7 @@ fn cmd_doctor(Vec<string> rest) -> Result<int, string> {
     sections.push(sys);
 
     sections.push(install_section(has(p, "--online"))?);
+    sections.push(targets_section(coil));
     let me = match self_path() {
         Result::Ok(m) => m,
         Result::Err(_) => "",
@@ -1309,7 +1408,15 @@ fn dispatch(string cmd, Vec<string> rest) -> Result<int, string> {
         return cmd_setup(rest)?;
     }
     if cmd == "self-update" {
-        return cmd_self_update(rest)?;
+        let code = cmd_self_update(rest)?;
+        if !vec_has(rest, "--spool-only") {
+            // Kits link only with the coil they were built with.
+            refresh_kits(read_record(coil_home()?).channel);
+        }
+        return code;
+    }
+    if cmd == "target" || cmd == "targets" {
+        return cmd_target(rest)?;
     }
     if cmd == "completions" {
         return cmd_completions(rest)?;

@@ -24,7 +24,7 @@ use lock::{lock_read_or_empty, lock_pkg_git, lock_pkg_hash};
 use git::bare_dir;
 use toolchain::{env_or, package_native_rows};
 use manifest::{native_static_url};
-use natives::{natives_root, static_entry};
+use natives::{natives_root, static_entries};
 
 fn projects_dir() -> Result<string, string> {
     return join3(cache_root()?, "git", "projects");
@@ -104,7 +104,9 @@ fn project_static_entries(string root) -> Result<Vec<string>, string> {
     let i = 0;
     while i < rows.len() {
         if native_static_url(rows[i]).len() > 0 {
-            out.push(static_entry(rows[i])?);
+            for e in static_entries(rows[i])? {
+                out.push(e);
+            }
         }
         i = i + 1;
     }

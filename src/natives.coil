@@ -16,7 +16,7 @@ use util::{join2, ensure_dir, path_exists, path_dirname, home_dir, lines_of, tri
 use proc::{sh_capture, sh_run, first_line, sha256_of};
 use fetch::{download};
 use toolchain::{ffi_native_flags, abs_under, package_native_rows, own_native_file};
-use manifest::{manifest_body, ffi_natives_parse, native_name, native_package, native_version, native_url, native_path, native_sha256, native_static, native_static_url, native_static_sha256_for, native_link_args};
+use manifest::{manifest_body, ffi_natives_parse, native_name, native_package, native_version, native_url, native_path, native_sha256, native_static, native_static_url, native_static_sha256, native_static_sha256_for, native_link_args};
 
 fn natives_root() -> Result<string, string> {
     let h = home_dir()?;
@@ -282,7 +282,8 @@ fn url_for(Vec<string> rows, string package, string version, string filename) ->
 /// Download natives for a packaged exe (`exe` non-empty) or the project.
 /// URLs come from `project_root`'s `[[ffi.native]]`; a row with none is
 /// skipped (the app also finds a library beside the exe or in its `lib/`).
-fn download_natives(string coil, string project_root, string exe) -> Result<int, string> {
+/// `triple` is the target static archives are fetched for (project mode).
+fn download_natives(string coil, string project_root, string exe, string triple) -> Result<int, string> {
     let rows = manifest_natives(project_root)?;
     let a: Vec<string> = Vec::new();
     a.push(project_root);
@@ -392,7 +393,7 @@ fn download_natives(string coil, string project_root, string exe) -> Result<int,
     if exe.len() == 0 {
         // Static archives are linked at build time; a packaged exe has them
         // inside already.
-        let (got, had) = prefetch_static(project_root)?;
+        let (got, had) = prefetch_static(project_root, triple)?;
         installed = installed + got;
         skipped = skipped + had;
     }
@@ -574,14 +575,13 @@ fn static_cache_dir(string root, string package, string version, string hash16) 
     return join2(join2(join2(join2(root, "static"), package), version), hash16);
 }
 
-/// The cache entry for a `static_url` row: `<package>/<version>/<sha256_16>`
-/// under ~/.coil/natives/static (what `spool cache gc` keeps for it).
-fn static_entry(string r) -> Result<string, string> {
+/// The cache entry for a `static_url` row's archive pinned by `sha`:
+/// `<package>/<version>/<sha256_16>` under ~/.coil/natives/static.
+fn static_entry_for_sha(string r, string sha) -> Result<string, string> {
     let package = native_package(r);
     let version = native_version(r);
     safe_segment("package", package)?;
     safe_segment("version", version)?;
-    let sha = native_static_sha256_for(r, host_triple())?;
     let hash16 = match sha.slice(0, 16) {
         Result::Ok(x) => x,
         Result::Err(_) => sha,
@@ -589,15 +589,40 @@ fn static_entry(string r) -> Result<string, string> {
     return join2(join2(package, version), hash16);
 }
 
+/// The cache entry for a `static_url` row's archive for target `triple`.
+fn static_entry(string r, string triple) -> Result<string, string> {
+    return static_entry_for_sha(r, native_static_sha256_for(r, triple)?)?;
+}
+
+/// Every cache entry a `static_url` row can pin (one per triple of a
+/// `static_sha256` table): what `spool cache gc` keeps, so archives fetched
+/// for cross builds stay too.
+fn static_entries(string r) -> Result<Vec<string>, string> {
+    let out: Vec<string> = Vec::new();
+    let field = native_static_sha256(r);
+    if field.contains("=") == false {
+        out.push(static_entry_for_sha(r, field)?);
+        return out;
+    }
+    for pair in field.split(";") {
+        let kv = pair.split("=");
+        if kv.len() == 2 {
+            out.push(static_entry_for_sha(r, kv[1])?);
+        }
+    }
+    return out;
+}
+
 /// The cached archive for `static_url` row `r`, fetched (https) and checked
 /// against `static_sha256` unless the cache already holds it with that hash.
+/// `triple` is the target the archive is for (`{target}` in the URL).
 /// Returns the path and whether it was fetched now.
-fn fetch_static(string r) -> Result<(string, bool), string> {
+fn fetch_static(string r, string triple) -> Result<(string, bool), string> {
     let name = native_name(r);
     safe_segment("name", name)?;
-    let url = native_static_url(r).replace_all("{target}", host_triple());
-    let sha = native_static_sha256_for(r, host_triple())?;
-    let dir = join2(join2(natives_root()?, "static"), static_entry(r)?);
+    let url = native_static_url(r).replace_all("{target}", triple);
+    let sha = native_static_sha256_for(r, triple)?;
+    let dir = join2(join2(natives_root()?, "static"), static_entry(r, triple)?);
     let dest = join2(dir, "lib" + name + ".a");
     if path_exists(dest) && sha256_of(dest)? == sha {
         return (dest, false);
@@ -613,15 +638,25 @@ fn fetch_static(string r) -> Result<(string, bool), string> {
         Result::Ok(_) => 0,
         Result::Err(_) => raise format("cannot move %s into place", dest),
     }
-    println(format("spool: fetched static %s %s -> %s (sha256 %s verified)", native_package(r), native_version(r), dest, sha));
+    println(format("spool: fetched static %s %s (%s) -> %s (sha256 %s verified)", native_package(r), native_version(r), triple, dest, sha));
     return (dest, true);
 }
 
 /// The archive to link for package row `r` (package_native_rows: paths
-/// absolute): its `static_url` download (see fetch_static), else its
-/// `static` file, which must exist.
-fn static_archive(string r) -> Result<string, string> {
+/// absolute) into a `triple` build: its `static_url` download (see
+/// fetch_static), else its `static` file, which must exist. A `static`
+/// file is what the package's build script made on this machine, so a
+/// cross build (`triple` not the host) needs the row's `static_url`.
+fn static_archive(string r, string triple) -> Result<string, string> {
     if native_static_url(r).len() == 0 {
+        if triple != host_triple() {
+            raise format(
+                "native %s: its static library is built on this machine, so it cannot go into a %s build; the row needs a static_url with {target} (and a static_sha256 entry for %s)",
+                native_name(r),
+                triple,
+                triple,
+            );
+        }
         let a = native_static(r);
         if path_exists(a) == false {
             raise format(
@@ -632,14 +667,15 @@ fn static_archive(string r) -> Result<string, string> {
         }
         return a;
     }
-    let (path, _) = fetch_static(r)?;
+    let (path, _) = fetch_static(r, triple)?;
     return path;
 }
 
 /// `spool download` / `install --with-natives` in project mode: fetch every
 /// `static_url` archive the project and its dependencies declare, so a
-/// later native build needs no network. Returns (fetched, already cached).
-fn prefetch_static(string project_root) -> Result<(int, int), string> {
+/// later native build needs no network; `triple` is the target they are for.
+/// Returns (fetched, already cached).
+fn prefetch_static(string project_root, string triple) -> Result<(int, int), string> {
     let rows = package_native_rows(project_root)?;
     let fetched = 0;
     let cached = 0;
@@ -650,7 +686,7 @@ fn prefetch_static(string project_root) -> Result<(int, int), string> {
         if native_static_url(r).len() == 0 {
             continue;
         }
-        let (_, now) = fetch_static(r)?;
+        let (_, now) = fetch_static(r, triple)?;
         if now {
             fetched = fetched + 1;
         } else {
@@ -661,8 +697,9 @@ fn prefetch_static(string project_root) -> Result<(int, int), string> {
 }
 
 /// `--link-static STEM=PATH` and `--link-arg ARG` for each static row of a
-/// native package (none in jit mode), preparing each archive first.
-fn package_link_flags(string root, string mode) -> Result<Vec<string>, string> {
+/// native package for target `triple` (none in jit mode), preparing each
+/// archive first.
+fn package_link_flags(string root, string mode, string triple) -> Result<Vec<string>, string> {
     let out: Vec<string> = Vec::new();
     if mode != "native" {
         return out;
@@ -676,7 +713,7 @@ fn package_link_flags(string root, string mode) -> Result<Vec<string>, string> {
             continue;
         }
         out.push("--link-static");
-        out.push(native_name(r) + "=" + static_archive(r)?);
+        out.push(native_name(r) + "=" + static_archive(r, triple)?);
         let args = native_link_args(r);
         let j = 0;
         while j < args.len() {
