@@ -1,0 +1,231 @@
+// `spool completions SHELL`: a tab-completion script for spool. spool
+// describes its command line as a spec (the format `coil completions
+// --spec` reads, documented in coil-lang's coil-args/src/completion.rs) and
+// coil renders it for the shell, the same way it renders its own. Commands
+// spool forwards to coil (`spool test` is `coil test`) take coil's flags
+// through `like` lines, so they stay in step with the installed coil.
+use string::{format};
+use text::{Searchable, Text};
+use io::file::{write_text};
+use io::fs::{remove_file};
+use argv::{strs, strs2, strs3, strs4};
+use proc::{scratch_file, sh_capture};
+
+/// The shells `spool completions` (and `coil completions`) write for.
+fn completion_shells() -> Vec<string> {
+    let v = strs4("bash", "zsh", "fish", "powershell");
+    v.push("elvish");
+    v.push("nushell");
+    v.push("clink");
+    return v;
+}
+
+/// A shell name as `coil completions` takes it (aliases included), or "".
+fn completion_shell_name(string s) -> string {
+    let n = s.to_lower();
+    if n == "pwsh" {
+        return "powershell";
+    }
+    if n == "nu" {
+        return "nushell";
+    }
+    if n == "cmd" {
+        return "clink";
+    }
+    for k in completion_shells() {
+        if k == n {
+            return k;
+        }
+    }
+    return "";
+}
+
+class Spec {
+    pub lines: Vec<string>,
+}
+
+impl Spec {
+    pub fn cmd(string path, string about) {
+        self.lines.push("cmd\t" + path + "\t" + about);
+    }
+
+    pub fn alias(string path, string name) {
+        self.lines.push("alias\t" + path + "\t" + name);
+    }
+
+    /// A switch (no value).
+    pub fn switch(string path, string long, string short, string help) {
+        self.lines.push("flag\t" + path + "\t" + long + "\t" + short + "\t\t\t" + help);
+    }
+
+    /// A flag with a value; `hint` is "", file, dir, exe or values:a,b.
+    pub fn valued(string path, string long, string short, string value, string hint, string help) {
+        self.lines.push("flag\t" + path + "\t" + long + "\t" + short + "\t" + value + "\t" + hint + "\t" + help);
+    }
+
+    pub fn arg(string path, string name, string hint, bool many, string help) {
+        let m = "0";
+        if many {
+            m = "1";
+        }
+        self.lines.push("arg\t" + path + "\t" + name + "\t" + hint + "\t" + m + "\t" + help);
+    }
+
+    /// `path` takes the flags and positionals of coil's own `other`.
+    pub fn like(string path, string other) {
+        self.lines.push("like\t" + path + "\t" + other);
+    }
+
+    pub fn text() -> string {
+        return self.lines.join("\n") + "\n";
+    }
+}
+
+fn hook_switches(Spec s, string path) {
+    s.switch(path, "enable-scripts", "", "Run [scripts] and allowlisted include-hooks");
+    s.switch(path, "ignore-scripts", "", "Never run hooks (wins over --enable-scripts)");
+}
+
+fn opt_level(Spec s, string path) {
+    s.valued(path, "opt-level", "O", "LEVEL", "values:0,1,2,3,s,g", "Optimization level");
+}
+
+fn report_flags(Spec s, string path) {
+    s.valued(path, "color", "", "WHEN", "values:auto,always,never", "Color the report");
+    s.switch(path, "plain", "", "coil's own text report");
+}
+
+/// spool's command line as a completion spec.
+fn spool_spec() -> string {
+    let s = new Spec(Vec::new());
+    s.cmd("spool", "Coil project and dependency manager");
+    s.switch("", "help", "h", "Show the help");
+    s.switch("", "version", "V", "Print the spool version");
+    hook_switches(s, "");
+
+    s.cmd("new", "Create a project in ./NAME");
+    s.switch("new", "lib", "", "A library instead of an application");
+    s.switch("new", "no-git", "", "Do not run git init");
+    s.arg("new", "NAME", "dir", false, "Project name and directory");
+    s.cmd("init", "Create a project in the current directory");
+    s.valued("init", "name", "", "NAME", "", "Package name (default: the directory's)");
+    s.switch("init", "lib", "", "A library instead of an application");
+    s.switch("init", "no-git", "", "Do not run git init");
+
+    s.cmd("build", "Package [entry].file into target/NAME");
+    s.valued("build", "output", "o", "PATH", "file", "Where to write the executable");
+    opt_level(s, "build");
+    s.switch("build", "jit", "", "Package the JIT runner");
+    s.switch("build", "native", "", "Link a native executable (the default)");
+    s.cmd("run", "Build, then run target/NAME ARGS");
+    opt_level(s, "run");
+    s.switch("run", "jit", "", "Package the JIT runner");
+    s.switch("run", "native", "", "Link a native executable (the default)");
+    s.cmd("check", "Compile without packaging");
+    s.cmd("clean", "Remove target/");
+    s.switch("clean", "all", "", "Also remove .spool/");
+
+    s.cmd("test", "Run the tests (default: ./tests)");
+    s.like("test", "test");
+    report_flags(s, "test");
+    s.cmd("coverage", "Tests with line coverage");
+    s.like("coverage", "test");
+    report_flags(s, "coverage");
+    s.cmd("infect", "Mutation testing");
+    s.like("infect", "mutate");
+    report_flags(s, "infect");
+    s.cmd("fmt", "Format sources (default: src tests)");
+    s.switch("fmt", "check", "", "Exit 1 if files would change (no writes)");
+    s.arg("fmt", "PATH", "file", true, "Files or directories");
+    s.cmd("debug", "Debugger REPL on [entry].file (--dap: IDE)");
+    s.like("debug", "debug");
+    s.cmd("dissect", "Dump MIR / HIR / AST of [entry].file");
+    s.like("dissect", "dissect");
+    s.cmd("lsp", "Start the language server on stdio");
+    s.cmd("coil", "Run coil as-is from the project root");
+    s.arg("coil", "ARGS", "", true, "Arguments for coil");
+
+    s.cmd("install", "Fetch, resolve and link dependencies");
+    s.switch("install", "locked", "", "Fail if coil.lock would change");
+    s.switch("install", "with-natives", "", "Also fetch FFI natives");
+    hook_switches(s, "install");
+    s.cmd("add", "Declare a dependency, then install");
+    s.valued("add", "git", "", "URL", "", "Git repository");
+    s.valued("add", "path", "", "DIR", "dir", "Local directory");
+    s.valued("add", "version", "", "REQ", "", "Version requirement");
+    s.valued("add", "rev", "", "REV", "", "Git revision");
+    hook_switches(s, "add");
+    s.arg("add", "NAME", "", false, "Package name");
+    s.cmd("remove", "Drop a dependency and prune coil.lock");
+    s.alias("remove", "rm");
+    hook_switches(s, "remove");
+    s.arg("remove", "NAME", "", false, "Package name");
+    s.cmd("update", "Re-resolve to the newest allowed versions");
+    hook_switches(s, "update");
+    s.arg("update", "NAME", "", false, "Only this package");
+    s.cmd("tree", "Print the dependency graph");
+    s.cmd("outdated", "Compare locked tags with the remote");
+    s.cmd("download", "Fetch FFI natives (project or packaged EXE)");
+    s.arg("download", "EXE", "file", false, "A packaged executable");
+    s.cmd("allow-include", "Allow a dependency's include-hook");
+    s.arg("allow-include", "NAME", "", false, "Package name");
+    s.cmd("allow-comptime", "Give a dependency the compile-time grants it asks for");
+    s.arg("allow-comptime", "NAME", "", false, "Package name");
+
+    s.cmd("setup", "Install coil, and this spool, into ~/.coil/bin");
+    s.valued("setup", "channel", "", "CHANNEL", "values:stable,edge", "Release channel or tag");
+    s.valued("setup", "bin-dir", "", "DIR", "dir", "Where to put spool");
+    s.valued("setup", "shell", "", "SHELL", "values:bash,zsh,fish,nushell,elvish,powershell,tcsh,sh", "Set up this shell instead of $SHELL's");
+    s.switch("setup", "path", "", "Add the bin directory to PATH in your shell's start-up file");
+    s.switch("setup", "completions", "", "Load coil and spool completions in your shell's start-up file");
+    s.switch("setup", "coil-only", "", "Install coil only");
+    s.switch("setup", "force", "", "Reinstall even when up to date");
+    s.cmd("self-update", "Update coil and spool to their newest build");
+    s.valued("self-update", "channel", "", "CHANNEL", "values:stable,edge", "Release channel or tag");
+    s.switch("self-update", "coil-only", "", "Update coil only");
+    s.switch("self-update", "spool-only", "", "Update spool only");
+    s.switch("self-update", "force", "", "Reinstall even when up to date");
+    s.cmd("doctor", "Check the toolchain, system, install and project");
+    s.switch("doctor", "plain", "", "Plain lines instead of panels");
+    s.switch("doctor", "json", "", "One JSON object");
+    s.switch("doctor", "online", "", "Also ask whether updates are out");
+    s.cmd("completions", "Print a shell completion script for spool");
+    s.arg("completions", "SHELL", "values:" + completion_shells().join(","), false, "The shell");
+    s.cmd("cache", "The shared git cache");
+    s.cmd("cache dir", "Show where it is");
+    s.cmd("cache clean", "Clear it");
+    s.cmd("cache gc", "Remove cached checkouts and natives no project uses");
+    s.switch("cache gc", "dry-run", "", "Only list what would go");
+    s.cmd("version", "Print the spool version");
+    s.cmd("help", "Show the help");
+    return s.text();
+}
+
+/// The completion script `coil` renders for `spec` in `shell`.
+fn render_with_coil(string coil, string shell, string spec) -> Result<string, string> {
+    let file = scratch_file("completions")?;
+    match write_text(file, spec) {
+        Result::Ok(_) => 0,
+        Result::Err(e) => raise format("cannot write %s: %s", file, e.show()),
+    };
+    let res = sh_capture("\"$1\" completions \"$2\" --spec \"$3\" 2>&1", strs3(coil, shell, file));
+    let _ = remove_file(file);
+    let (code, text) = res?;
+    if code != 0 {
+        if text.contains("unrecognized subcommand") || text.contains("completions") == false {
+            raise coil + " has no `coil completions`; update it (`spool self-update`)";
+        }
+        raise "coil completions: " + text.trim();
+    }
+    return text;
+}
+
+/// coil's own completion script for `shell`.
+fn coil_script(string coil, string shell) -> Result<string, string> {
+    let res = sh_capture("\"$1\" completions \"$2\" 2>&1", strs2(coil, shell))?;
+    let (code, text) = res;
+    if code != 0 {
+        raise coil + " has no `coil completions`; update it (`spool self-update`)";
+    }
+    return text;
+}

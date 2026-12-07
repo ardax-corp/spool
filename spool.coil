@@ -21,7 +21,8 @@ use config::cache_root;
 use git::ls_remote_tags;
 use tags::{parse_ls_remote, ls_remote_tag_names};
 use semver::has_version_tag;
-use setup::{cmd_setup, cmd_self_update, install_section, self_path};
+use setup::{cmd_setup, cmd_self_update, install_section, shell_section, self_path};
+use completions::{spool_spec, render_with_coil, completion_shell_name, completion_shells};
 use doctor::{Section, section, healthy, render_plain, render_json, render_panels};
 use cli::term::{stdout_is_tty, columns};
 use cli::color::{color_level_from_env};
@@ -74,14 +75,20 @@ Dependencies:
   allow-comptime <name>             give a dependency the compile-time grants it asks for
 
 Tooling:
-  setup [--channel stable|edge|TAG] [--path] [--bin-dir DIR] [--coil-only]
+  setup [--channel stable|edge|TAG] [--path] [--completions] [--shell SHELL]
+        [--bin-dir DIR] [--coil-only]
                                     install coil, and this spool, into ~/.coil/bin
-                                    (--path: add it to PATH in your shell profile)
+                                    (--path: add it to PATH in your shell's start-up
+                                    file; --completions: load coil and spool tab
+                                    completion there; --shell: not $SHELL's)
   self-update [--channel C] [--coil-only | --spool-only] [--force]
                                     update coil and spool to their newest build
   doctor [--plain | --json] [--online]
                                     check the toolchain, system, install and project
                                     (--online: also ask whether updates are out)
+  completions <SHELL>               print spool's tab-completion script: bash, zsh,
+                                    fish, powershell, elvish, nushell or clink (cmd);
+                                    `coil completions <SHELL>` prints coil's
   cache dir | cache clean           show or clear the shared git cache
   cache gc [--dry-run]              remove cached checkouts and static natives no project uses
   version, --version                print the spool version
@@ -1103,6 +1110,13 @@ fn cmd_doctor(Vec<string> rest) -> Result<int, string> {
     sections.push(sys);
 
     sections.push(install_section(has(p, "--online"))?);
+    let me = match self_path() {
+        Result::Ok(m) => m,
+        Result::Err(_) => "",
+    };
+    let shell = shell_section(coil, me)?;
+    let (shell_s, hints) = shell;
+    sections.push(shell_s);
 
     let proj = section("Project");
     match find_project() {
@@ -1140,10 +1154,37 @@ fn cmd_doctor(Vec<string> rest) -> Result<int, string> {
         }
         print(render_panels(head, sections, cols, color_level_from_env(true)));
     }
+    if !has(p, "--json") && hints.len() > 0 {
+        print("\n");
+        for h in hints {
+            out(h);
+        }
+    }
     if healthy(sections) {
         return 0;
     }
     return 1;
+}
+
+/// `spool completions SHELL`: spool's tab-completion script, rendered by coil.
+fn cmd_completions(Vec<string> rest) -> Result<int, string> {
+    let usage = "usage: spool completions <" + completion_shells().join("|") + ">";
+    let p = parse_args(rest, no_strs(), strs("--spec"))?;
+    let pos = positionals(p);
+    // --spec: the spec coil renders (for checking it, or another renderer).
+    if has(p, "--spec") && pos.len() == 0 {
+        print(spool_spec());
+        return 0;
+    }
+    if pos.len() != 1 {
+        raise usage;
+    }
+    let shell = completion_shell_name(pos[0]);
+    if shell.len() == 0 {
+        raise format("no completions for `%s`; %s", pos[0], usage);
+    }
+    print(render_with_coil(require_coil()?, shell, spool_spec())?);
+    return 0;
 }
 
 fn cmd_cache(Vec<string> rest) -> Result<int, string> {
@@ -1269,6 +1310,9 @@ fn dispatch(string cmd, Vec<string> rest) -> Result<int, string> {
     }
     if cmd == "self-update" {
         return cmd_self_update(rest)?;
+    }
+    if cmd == "completions" {
+        return cmd_completions(rest)?;
     }
     raise format("unknown command `%s` (see spool help)", cmd);
 }
