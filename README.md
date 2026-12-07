@@ -539,7 +539,11 @@ link_args = ["-lSDL2", "-lm"]    # the archive's own libraries, after it
     `{target}` is the host triple (`x86_64-unknown-linux-gnu`,
     `x86_64-unknown-linux-musl`, `aarch64-apple-darwin`, …). spool fetches it
     once into `~/.coil/natives/static/<package>/<version>/<sha256_16>/lib<name>.a`
-    and links it from there. `spool download` (and `spool install
+    and links it from there. One `{target}` URL serves several targets
+    with a different archive each, so `static_sha256` may also be a table
+    of one hash per triple, `static_sha256 = { x86_64-unknown-linux-gnu =
+    "…", aarch64-apple-darwin = "…" }`; a build for a triple the table does
+    not list fails and names it. `spool download` (and `spool install
     --with-natives`) fetches every one the project and its dependencies
     declare ahead of time, so the build needs no network; otherwise the
     build fetches it. An entry whose sha256 no longer matches is fetched

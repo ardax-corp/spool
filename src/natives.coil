@@ -16,7 +16,7 @@ use util::{join2, ensure_dir, path_exists, path_dirname, home_dir, lines_of, tri
 use proc::{sh_capture, sh_run, first_line, sha256_of};
 use fetch::{download};
 use toolchain::{ffi_native_flags, abs_under, package_native_rows, own_native_file};
-use manifest::{manifest_body, ffi_natives_parse, native_name, native_package, native_version, native_url, native_path, native_sha256, native_static, native_static_url, native_static_sha256, native_link_args};
+use manifest::{manifest_body, ffi_natives_parse, native_name, native_package, native_version, native_url, native_path, native_sha256, native_static, native_static_url, native_static_sha256_for, native_link_args};
 
 fn natives_root() -> Result<string, string> {
     let h = home_dir()?;
@@ -547,7 +547,8 @@ fn place_linked_natives(
 // ---- static natives (native packaging) -------------------------------------
 // A row with `static_url` links a prebuilt archive: fetched (https) into
 // ~/.coil/natives/static/<package>/<version>/<sha256_16>/lib<name>.a and
-// checked against `static_sha256` (required: coil pins no linked archive).
+// checked against `static_sha256` (required: coil pins no linked archive;
+// a table of them pins one archive per target triple).
 // It takes precedence over `static`, the archive a build script makes in
 // the checkout. Cached entries are keyed by hash, so two projects pinning
 // different builds of one version keep both.
@@ -580,7 +581,7 @@ fn static_entry(string r) -> Result<string, string> {
     let version = native_version(r);
     safe_segment("package", package)?;
     safe_segment("version", version)?;
-    let sha = native_static_sha256(r);
+    let sha = native_static_sha256_for(r, host_triple())?;
     let hash16 = match sha.slice(0, 16) {
         Result::Ok(x) => x,
         Result::Err(_) => sha,
@@ -595,7 +596,7 @@ fn fetch_static(string r) -> Result<(string, bool), string> {
     let name = native_name(r);
     safe_segment("name", name)?;
     let url = native_static_url(r).replace_all("{target}", host_triple());
-    let sha = native_static_sha256(r);
+    let sha = native_static_sha256_for(r, host_triple())?;
     let dir = join2(join2(natives_root()?, "static"), static_entry(r)?);
     let dest = join2(dir, "lib" + name + ".a");
     if path_exists(dest) && sha256_of(dest)? == sha {

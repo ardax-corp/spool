@@ -5,7 +5,7 @@
 // libraries and links nothing.
 use tests::assert;
 use roots::link_all;
-use manifest::{ffi_natives_parse, native_static, native_link_args, native_path, native_static_url, native_static_sha256, manifest_validate};
+use manifest::{ffi_natives_parse, native_static, native_link_args, native_path, native_static_url, native_static_sha256, native_static_sha256_for, manifest_validate};
 use toolchain::{package_native_flags, packaged_shared_rows, package_mode, ffi_native_flags};
 use natives::{package_link_flags, host_triple};
 use util::{join2, ensure_dir, vec_has};
@@ -194,6 +194,29 @@ test("static_url needs https and a static_sha256") {
         Result::Err(e) => e,
     };
     assert!(e2.contains("must be https://"));
+}
+
+test("static_sha256 can pin one archive per target triple") {
+    let a = "ab".repeat(32);
+    let b = "cd".repeat(32);
+    let body = head() + "\n[[ffi.native]]\nname = \"z\"\nversion = \"1\"\nstatic_url = \"https://x/libz-{target}.a\"\nstatic_sha256 = { x86_64-unknown-linux-gnu = \"" + a.to_upper() + "\", aarch64-apple-darwin = \"" + b + "\" }\n";
+    let rows = ffi_natives_parse(body)?;
+    assert!(native_static_sha256_for(rows[0], "x86_64-unknown-linux-gnu")? == a);
+    assert!(native_static_sha256_for(rows[0], "aarch64-apple-darwin")? == b);
+    let e1 = match native_static_sha256_for(rows[0], "x86_64-pc-windows-gnu") {
+        Result::Ok(_) => "",
+        Result::Err(e) => e,
+    };
+    assert!(e1.contains("no entry for target x86_64-pc-windows-gnu"));
+    let one = head() + "\n[[ffi.native]]\nname = \"z\"\nversion = \"1\"\nstatic_url = \"https://x/libz.a\"\nstatic_sha256 = \"" + a + "\"\n";
+    let rows1 = ffi_natives_parse(one)?;
+    assert!(native_static_sha256_for(rows1[0], "aarch64-apple-darwin")? == a);
+    let bad = head() + "\n[[ffi.native]]\nname = \"z\"\nversion = \"1\"\nstatic_url = \"https://x/libz.a\"\nstatic_sha256 = { x86_64-unknown-linux-gnu = \"nothex\" }\n";
+    let e2 = match ffi_natives_parse(bad) {
+        Result::Ok(_) => "",
+        Result::Err(e) => e,
+    };
+    assert!(e2.contains("64 hex digits"));
 }
 
 test("the host triple names os and arch") {
