@@ -894,24 +894,29 @@ fn compile_flags(string root) -> Result<Vec<string>, string> {
 /// binary (symlinks resolved, as coil does), else the copy embedded at the end
 /// of `coil` (a release; "embedded in <coil>"), else `libcoil_rt.a` beside it
 /// (the name before coil-lang renamed it). "" when there is none.
+/// `p` with its symlinks resolved, or `p` when that fails.
+fn resolved_path(string p) -> string {
+    let a: Vec<string> = Vec::new();
+    a.push(p);
+    return match sh_capture("readlink -f \"$1\" 2>/dev/null || printf '%s' \"$1\"", a) {
+        Result::Ok(r) => {
+            let (code, text) = r;
+            let t = trim_or(text);
+            if code == 0 && t.len() > 0 {
+                return t;
+            }
+            return p;
+        },
+        Result::Err(_) => p,
+    };
+}
+
 fn coil_runtime_lib(string coil) -> string {
     let env = env_or("COIL_RT_LIB", "");
     if env.len() > 0 {
         return env;
     }
-    let a: Vec<string> = Vec::new();
-    a.push(coil);
-    let real = coil;
-    match sh_capture("readlink -f \"$1\" 2>/dev/null || printf '%s' \"$1\"", a) {
-        Result::Ok(r) => {
-            let (code, text) = r;
-            let t = trim_or(text);
-            if code == 0 && t.len() > 0 {
-                real = t;
-            }
-        },
-        Result::Err(_) => {},
-    }
+    let real = resolved_path(coil);
     let lib = join2(path_dirname(real), "libcoil.a");
     if path_exists(lib) {
         return lib;
