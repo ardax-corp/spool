@@ -1043,7 +1043,7 @@ fn cmd_doctor(Vec<string> rest) -> Result<int, string> {
         if rt.len() > 0 {
             doctor_line("coil runtime", rt, true);
         } else {
-            doctor_line("coil runtime", "(libcoil_rt.a beside coil, or COIL_RT_LIB; native builds need it)", false);
+            doctor_line("coil runtime", "(libcoil.a beside coil, or COIL_RT_LIB; native builds need it)", false);
         }
         let cc = env_or("CC", "cc");
         let cc_path = which(cc);

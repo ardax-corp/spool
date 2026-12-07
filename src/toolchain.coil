@@ -884,9 +884,11 @@ fn compile_flags(string root) -> Result<Vec<string>, string> {
     return out;
 }
 
-/// The native runtime `coil package` links into a native executable:
-/// `COIL_RT_LIB`, else `libcoil_rt.a` beside the real `coil` binary
-/// (symlinks resolved, as coil does). "" when none is found.
+/// The native runtime `coil package` links into a native executable, found
+/// as coil finds it: `COIL_RT_LIB`, else `libcoil.a` beside the real `coil`
+/// binary (symlinks resolved, as coil does), else the copy embedded at the end
+/// of `coil` (a release; "embedded in <coil>"), else `libcoil_rt.a` beside it
+/// (the name before coil-lang renamed it). "" when there is none.
 fn coil_runtime_lib(string coil) -> string {
     let env = env_or("COIL_RT_LIB", "");
     if env.len() > 0 {
@@ -905,9 +907,24 @@ fn coil_runtime_lib(string coil) -> string {
         },
         Result::Err(_) => {},
     }
-    let lib = join2(path_dirname(real), "libcoil_rt.a");
+    let lib = join2(path_dirname(real), "libcoil.a");
     if path_exists(lib) {
         return lib;
+    }
+    let b: Vec<string> = Vec::new();
+    b.push(real);
+    match sh_capture("[ \"$(tail -c 8 \"$1\" 2>/dev/null | head -c 6)\" = COILRT ]", b) {
+        Result::Ok(r) => {
+            let (code, _) = r;
+            if code == 0 {
+                return "embedded in " + real;
+            }
+        },
+        Result::Err(_) => {},
+    }
+    let legacy = join2(path_dirname(real), "libcoil_rt.a");
+    if path_exists(legacy) {
+        return legacy;
     }
     return "";
 }
