@@ -1,0 +1,206 @@
+// What spool knows about shells: which one the user runs, where its
+// start-up file is, and the lines that put a directory on PATH or load a
+// completion script there. `spool setup` and `spool doctor` use it to say
+// (or, with --path / --completions, do) the right thing for bash, zsh,
+// fish, nushell, elvish, PowerShell, tcsh and plain sh.
+use text::{Searchable, Text};
+use util::{join2};
+
+/// The shell a program name or path names: bash, zsh, fish, nushell,
+/// elvish, powershell, tcsh or sh (any other POSIX shell, and the fallback).
+fn shell_kind(string name) -> string {
+    let parts = name.replace_all("\\", "/").split("/");
+    let base = parts[parts.len() - 1];
+    base = base.to_lower();
+    if base.ends_with(".exe") {
+        base = base.slice(0, base.len() - 4).unwrap_or(base);
+    }
+    // A login shell shows up as `-bash`.
+    if base.starts_with("-") {
+        base = base.slice(1, base.len()).unwrap_or(base);
+    }
+    if base == "bash" || base == "zsh" || base == "fish" || base == "elvish" {
+        return base;
+    }
+    if base == "nu" || base == "nushell" {
+        return "nushell";
+    }
+    if base == "pwsh" || base == "powershell" {
+        return "powershell";
+    }
+    if base == "tcsh" || base == "csh" {
+        return "tcsh";
+    }
+    return "sh";
+}
+
+/// The shell to set up: `asked` (a --shell value) when given, else the
+/// one $SHELL names, else PowerShell on Windows and sh elsewhere.
+fn pick_shell(string asked, string shell_env, string os) -> string {
+    if asked.len() > 0 {
+        return shell_kind(asked);
+    }
+    if shell_env.len() > 0 {
+        return shell_kind(shell_env);
+    }
+    if os == "windows" {
+        return "powershell";
+    }
+    return "sh";
+}
+
+/// The name `coil completions` takes for this shell, or "" when there is
+/// no completion script for it (tcsh, plain sh).
+fn completion_shell(string kind) -> string {
+    if kind == "bash" || kind == "zsh" || kind == "fish" || kind == "nushell" || kind == "elvish" || kind == "powershell" {
+        return kind;
+    }
+    return "";
+}
+
+/// File extension of a completion script for this shell.
+fn completion_ext(string kind) -> string {
+    if kind == "nushell" {
+        return "nu";
+    }
+    if kind == "elvish" {
+        return "elv";
+    }
+    if kind == "powershell" {
+        return "ps1";
+    }
+    return kind;
+}
+
+/// Where a shell keeps its configuration: $XDG_CONFIG_HOME or ~/.config.
+fn config_home(string home, string xdg) -> string {
+    if xdg.len() > 0 {
+        return xdg;
+    }
+    return join2(home, ".config");
+}
+
+/// The start-up file spool edits for `kind`. fish gets a file of its own
+/// in conf.d, so nothing of the user's is rewritten there.
+fn rc_file(string kind, string home, string os, string xdg, string zdotdir) -> string {
+    let conf = config_home(home, xdg);
+    if kind == "bash" {
+        // macOS terminals start login shells, which read .bash_profile.
+        if os == "macos" {
+            return join2(home, ".bash_profile");
+        }
+        return join2(home, ".bashrc");
+    }
+    if kind == "zsh" {
+        if zdotdir.len() > 0 {
+            return join2(zdotdir, ".zshrc");
+        }
+        return join2(home, ".zshrc");
+    }
+    if kind == "fish" {
+        return join2(conf, "fish/conf.d/coil.fish");
+    }
+    if kind == "nushell" {
+        if os == "macos" && xdg.len() == 0 {
+            return join2(home, "Library/Application Support/nushell/config.nu");
+        }
+        return join2(conf, "nushell/config.nu");
+    }
+    if kind == "elvish" {
+        return join2(conf, "elvish/rc.elv");
+    }
+    if kind == "powershell" {
+        if os == "windows" {
+            return join2(home, "Documents/PowerShell/Microsoft.PowerShell_profile.ps1");
+        }
+        return join2(conf, "powershell/Microsoft.PowerShell_profile.ps1");
+    }
+    if kind == "tcsh" {
+        return join2(home, ".tcshrc");
+    }
+    return join2(home, ".profile");
+}
+
+/// `s` in single quotes for a POSIX shell.
+fn sh_quote(string s) -> string {
+    return "'" + s.replace_all("'", "'\\''") + "'";
+}
+
+/// `s` in single quotes for PowerShell, nushell and elvish (a quote is
+/// doubled in PowerShell and elvish; nushell has no escape in '…', so a
+/// path with one gets a raw string).
+fn single_quote(string kind, string s) -> string {
+    if kind == "nushell" && s.contains("'") {
+        return "r#'" + s + "'#";
+    }
+    return "'" + s.replace_all("'", "''") + "'";
+}
+
+/// The line that puts `dir` first on PATH in `kind`'s start-up file.
+fn path_line(string kind, string dir) -> string {
+    if kind == "fish" {
+        return "fish_add_path -g " + sh_quote(dir);
+    }
+    if kind == "nushell" {
+        return "$env.PATH = ($env.PATH | prepend " + single_quote(kind, dir) + ")";
+    }
+    if kind == "elvish" {
+        return "set paths = [" + single_quote(kind, dir) + " $@paths]";
+    }
+    if kind == "powershell" {
+        return "$env:PATH = " + single_quote(kind, dir) + " + [IO.Path]::PathSeparator + $env:PATH";
+    }
+    if kind == "tcsh" {
+        return "set path = (" + sh_quote(dir) + " $path)";
+    }
+    // "$PATH" stays for the shell to expand.
+    return "export PATH=" + sh_quote(dir) + ":\"$PATH\"";
+}
+
+/// What to tell a user whose `dir` is not on PATH: lines to print, the
+/// first naming the shell and its start-up file.
+fn path_advice(string kind, string dir, string rc, string os) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    if os == "windows" {
+        out.push("add it to your user PATH (PowerShell; open a new terminal after):");
+        out.push(
+            "[Environment]::SetEnvironmentVariable('Path', " + single_quote("powershell", dir) +
+                " + ';' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')",
+        );
+        return out;
+    }
+    if kind == "fish" {
+        out.push("for fish, run once (it persists):");
+        out.push("fish_add_path " + sh_quote(dir));
+        return out;
+    }
+    out.push("for " + kind + ", add this line to " + rc + " and open a new shell:");
+    out.push(path_line(kind, dir));
+    return out;
+}
+
+/// The line that loads the completion script `file` in `kind` ("" for a
+/// shell without one).
+fn completion_line(string kind, string file) -> string {
+    if kind == "bash" {
+        return "[ -f " + sh_quote(file) + " ] && . " + sh_quote(file);
+    }
+    if kind == "zsh" {
+        // The script registers itself with compdef: start the completion
+        // system first unless the user's config already did.
+        return "(( ${+functions[compdef]} )) || { autoload -Uz compinit && compinit; }; [ -f " + sh_quote(file) + " ] && . " + sh_quote(file);
+    }
+    if kind == "fish" {
+        return "test -f " + sh_quote(file) + "; and source " + sh_quote(file);
+    }
+    if kind == "nushell" {
+        return "source " + single_quote(kind, file);
+    }
+    if kind == "elvish" {
+        return "eval (slurp < " + single_quote(kind, file) + ")";
+    }
+    if kind == "powershell" {
+        return "if (Test-Path " + single_quote(kind, file) + ") { . " + single_quote(kind, file) + " }";
+    }
+    return "";
+}
