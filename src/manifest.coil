@@ -796,7 +796,8 @@ fn trusted_deps_parse(string body) -> Result<Vec<string>, string> {
 // `lib<name>.a` (`<name>.lib`) that native packages link instead of loading
 // the shared library at `path`; `link_args` go to the linker after it.
 // `static_url` (https, `{target}` = the host triple) is a prebuilt archive
-// with its required `static_sha256`; it takes precedence over `static`, which
+// with its required `static_sha256` (one hash, or a table of one per target
+// triple, stored as `TRIPLE=SHA` pairs joined with `;`); it takes precedence over `static`, which
 // a build script makes. A row needs `path`, a static archive or both.
 
 fn native_name(string r) -> string {
@@ -839,8 +840,30 @@ fn native_static_url(string r) -> string {
     return dep_field(r, 10);
 }
 
+/// The row's `static_sha256` field: one hash, or `TRIPLE=SHA` pairs joined
+/// with `;` when the manifest gave a table (see native_static_sha256_for).
 fn native_static_sha256(string r) -> string {
     return dep_field(r, 11);
+}
+
+/// The `static_sha256` that pins row `r`'s archive for target `triple`: the
+/// one hash, or that triple's entry of a `{ TRIPLE = "SHA", … }` table, so
+/// one `static_url` with `{target}` can pin a different archive per target.
+fn native_static_sha256_for(string r, string triple) -> Result<string, string> {
+    let field = native_static_sha256(r);
+    if field.contains("=") == false {
+        return field;
+    }
+    let pairs = field.split(";");
+    let i = 0;
+    while i < pairs.len() {
+        let kv = pairs[i].split("=");
+        i = i + 1;
+        if kv.len() == 2 && kv[0] == triple {
+            return kv[1];
+        }
+    }
+    raise format("[[ffi.native]] %s static_sha256 has no entry for target %s", native_name(r), triple);
 }
 
 /// Whether the row sets `trusted = true`: coil may load its library without a
@@ -879,6 +902,56 @@ fn native_sha256_value(string name, string s) -> Result<string, string> {
         raise format("[[ffi.native]] %s sha256 must be 64 hex digits, got %s", name, s);
     }
     return low;
+}
+
+/// A `static_sha256 = { TRIPLE = "SHA", … }` table as `TRIPLE=SHA` pairs
+/// joined with `;` (hashes checked by native_static_sha256_field).
+fn native_sha256_table(TomlValue v) -> Result<string, string> {
+    let out = "";
+    let i = 0;
+    let n = v.table_len();
+    if n == 0 {
+        raise "[[ffi.native]] static_sha256 table is empty";
+    }
+    while i < n {
+        let triple = v.key_at(i);
+        let sha = v.child(i);
+        i = i + 1;
+        if sha.is_string() == false {
+            raise format("[[ffi.native]] static_sha256.%s must be a string", triple);
+        }
+        if triple.len() == 0 || triple.contains(";") || triple.contains("=") || triple.contains("\t") {
+            raise format("[[ffi.native]] static_sha256 key %s is not a target triple", triple);
+        }
+        if out.len() > 0 {
+            out = out + ";";
+        }
+        out = out + triple + "=" + sha.s;
+    }
+    return out;
+}
+
+/// Check and lowercase a `static_sha256` field: one hash, or the
+/// `TRIPLE=SHA` pairs of native_sha256_table.
+fn native_static_sha256_field(string name, string field) -> Result<string, string> {
+    if field.contains("=") == false {
+        return native_sha256_value(name, field);
+    }
+    let pairs = field.split(";");
+    let out = "";
+    let i = 0;
+    while i < pairs.len() {
+        let kv = pairs[i].split("=");
+        i = i + 1;
+        if kv.len() != 2 {
+            raise format("[[ffi.native]] %s static_sha256 entry %s is not TRIPLE = SHA", name, pairs[i - 1]);
+        }
+        if out.len() > 0 {
+            out = out + ";";
+        }
+        out = out + kv[0] + "=" + native_sha256_value(name, kv[1])?;
+    }
+    return out;
 }
 
 /// An `[[ffi.native]]` string array `k`, `;`-joined (no item may hold `;`).
@@ -941,6 +1014,10 @@ fn ffi_native_row(TomlValue row, int idx) -> Result<string, string> {
                 raise "[[ffi.native]] trusted must be a bool";
             }
             trusted = v.flag;
+            continue;
+        }
+        if k == "static_sha256" && v.is_table() {
+            static_sha = native_sha256_table(v)?;
             continue;
         }
         if v.is_string() == false {
@@ -1017,7 +1094,7 @@ fn ffi_native_row(TomlValue row, int idx) -> Result<string, string> {
         if static_url.len() == 0 {
             raise format("[[ffi.native]] %s static_sha256 needs static_url", name);
         }
-        static_sha = native_sha256_value(name, static_sha)?;
+        static_sha = native_static_sha256_field(name, static_sha)?;
     }
     if package.len() == 0 {
         package = name;
