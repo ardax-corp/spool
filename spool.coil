@@ -8,7 +8,7 @@ use util::{join2, path_exists, path_dirname, path_is_absolute, ensure_dir, home_
 use argv::{parse_args, opt, has, positionals, raw_args, at_most, strs, strs2, strs3, strs4, no_strs};
 use version::spool_version;
 use proc::{run_in, spawn, sh_run, sh_capture, which};
-use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, env_or, package_native_flags, packaged_shared_rows, package_mode, build_kind, coil_runtime_lib};
+use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, env_or, package_native_flags, packaged_shared_rows, package_native_rows, package_mode, build_kind, coil_runtime_lib};
 use manifest::{deps_read, dep_kind, dep_name, make_git_rev_dep, make_path_dep, deps_append, deps_remove, manifest_body, section_string, package_name_read, native_name};
 use lock::{lock_read_or_empty, lock_pkg_name, lock_add_allow_include, lock_add_allow_comptime};
 use hooks::hooks_are_off;
@@ -332,6 +332,15 @@ fn cross_target(string root, string mode, string triple) -> Result<bool, string>
         return false;
     }
     require_kit(require_coil()?, triple)?;
+    if triple.starts_with("wasm") {
+        // The .wasm is the MIR interpreter with the program inside: it
+        // links nothing and loads no native library.
+        let rows = package_native_rows(root)?;
+        if rows.len() > 0 {
+            raise format("a %s build cannot use native libraries, and this project declares %s", triple, native_name(rows[0]));
+        }
+        return true;
+    }
     let shared = packaged_shared_rows(root, mode)?;
     if shared.len() > 0 {
         let names: Vec<string> = Vec::new();

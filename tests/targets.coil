@@ -10,6 +10,7 @@ test("triples are directory- and asset-safe") {
     assert!(valid_triple("x86_64-unknown-linux-musl"));
     assert!(!valid_triple(""));
     assert!(!valid_triple("lld"));
+    assert!(valid_triple("wasm32-wasip1"));
     assert!(!valid_triple("linux"));
     assert!(!valid_triple("../x-y-z"));
     assert!(!valid_triple("x86_64/pc-windows-gnu"));
@@ -38,6 +39,7 @@ test("windows executables end in .exe") {
     assert!(exe_suffix("x86_64-pc-windows-gnu") == ".exe");
     assert!(exe_suffix("aarch64-apple-darwin") == "");
     assert!(exe_suffix("x86_64-unknown-linux-musl") == "");
+    assert!(exe_suffix("wasm32-wasip1") == ".wasm");
 }
 
 test("a kit is usable only with the coil build it was made for") {

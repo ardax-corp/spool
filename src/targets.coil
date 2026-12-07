@@ -46,7 +46,8 @@ fn kit_asset(string triple) -> string {
 }
 
 /// A target triple names a directory and a release asset: lowercase
-/// letters, digits, `_`, `.` and `-`, with at least two `-`.
+/// letters, digits, `_`, `.` and `-`, with at least one `-`
+/// (`wasm32-wasip1` has one).
 fn valid_triple(string t) -> bool {
     if t.len() == 0 || t.len() > 64 || t.starts_with("-") || t.starts_with(".") {
         return false;
@@ -68,7 +69,7 @@ fn valid_triple(string t) -> bool {
         }
         i = i + 1;
     }
-    return dashes >= 2 && t != "lld";
+    return dashes >= 1 && t != "lld";
 }
 
 fn check_triple(string t) -> Result<int, string> {
@@ -94,6 +95,9 @@ fn resolve_triple(string t) -> Result<string, string> {
 fn exe_suffix(string triple) -> string {
     if triple.contains("-windows") {
         return ".exe";
+    }
+    if triple.starts_with("wasm") {
+        return ".wasm";
     }
     return "";
 }
@@ -390,6 +394,7 @@ fn cmd_target_add(Vec<string> p) -> Result<int, string> {
     let channel = kit_channel(home, opt(p, "--channel"))?;
     let base = release_base(coil_repo(), channel);
     let sums = release_sums(base, channel)?;
+    let linked = false;
     let i = 1;
     while i < names.len() {
         let t = resolve_triple(names[i])?;
@@ -399,8 +404,11 @@ fn cmd_target_add(Vec<string> p) -> Result<int, string> {
             continue;
         }
         install_kit(coil, home, channel, sums, t, has(p, "--force"))?;
+        if !t.starts_with("wasm") {
+            linked = true;
+        }
     }
-    if find_lld(coil).len() == 0 {
+    if linked && find_lld(coil).len() == 0 {
         say(
             "warning: no lld found to link with; `spool self-update` installs coil with lld beside it (or set COIL_LLD)",
         );

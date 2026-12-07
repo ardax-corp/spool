@@ -97,7 +97,7 @@ fn report_flags(Spec s, string path) {
 
 /// Completion values for `--target`: the triples coil cross-builds for.
 fn cross_targets() -> string {
-    return "values:x86_64-pc-windows-gnu,aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl";
+    return "values:x86_64-pc-windows-gnu,aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,wasm32-wasip1";
 }
 
 /// spool's command line as a completion spec.
