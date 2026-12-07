@@ -2,7 +2,8 @@
 // stream, parallel byte ranges, checksum mismatch and HTTP errors.
 use tests::assert;
 use io::Stream;
-use io::net::tcp::{listen, local_addr};
+use io::net::tcp::{listen, local_addr, connect_timeout};
+use io::{close};
 use io::sync::{write_all, accept_wait};
 use io::fs::{remove_file};
 use io::file::{read_bytes};
@@ -53,8 +54,10 @@ fn slice_of(Vec<byte> data, int from, int to) -> Vec<byte> {
 }
 
 // Answers `conns` connections, one request each: `status` for a plain GET
-// (with Accept-Ranges when `ranges`), 206 with the slice for a Range.
-fn serve(Stream listener, Vec<byte> data, int conns, int status, bool ranges) -> int {
+// (with Accept-Ranges when `ranges`), 206 with the slice for a Range. The
+// connection numbered `drop` (from 0; -1 for none) is closed after half its
+// body, as a network that drops a transfer does.
+fn serve(Stream listener, Vec<byte> data, int conns, int status, bool ranges, int drop) -> int {
     let i = 0;
     while i < conns {
         let sock = match accept_wait(listener) {
@@ -78,6 +81,9 @@ fn serve(Stream listener, Vec<byte> data, int conns, int status, bool ranges) ->
         }
         let resp = first + format("Content-Length: %i\r\nConnection: close\r\n\r\n", body.len());
         let _ = write_all(sock, to_bytes(resp));
+        if i == drop {
+            body = slice_of(body, 0, body.len() / 2 - 1);
+        }
         let _ = write_all(sock, body);
         close_conn(c);
         i = i + 1;
@@ -91,6 +97,11 @@ fn opts(int jobs) -> Fetch {
 
 // Downloads from a server answering `conns` connections; the result.
 fn run(Vec<byte> data, int conns, int status, bool ranges, Fetch f, string dest, string sha) -> Result<string, string> {
+    return run_drop(data, conns, status, ranges, -1, f, dest, sha);
+}
+
+// `run`, with connection `drop` cut short.
+fn run_drop(Vec<byte> data, int conns, int status, bool ranges, int drop, Fetch f, string dest, string sha) -> Result<string, string> {
     let listener = match listen("127.0.0.1", 0) {
         Result::Ok(l) => l,
         Result::Err(_) => panic "listen",
@@ -103,11 +114,26 @@ fn run(Vec<byte> data, int conns, int status, bool ranges, Fetch f, string dest,
         Result::Err(_) => panic "local_addr",
     };
     let url = format("http://127.0.0.1:%i/file.bin", port);
-    let out = scope(fn (Scope s) use (listener, data, conns, status, ranges, f, url, dest, sha) {
-        let srv = s.spawn(fn () use (listener, data, conns, status, ranges) {
-            return serve(listener, data, conns, status, ranges);
+    let out = scope(fn (Scope s) use (listener, data, conns, status, ranges, drop, f, url, dest, sha, port) {
+        let srv = s.spawn(fn () use (listener, data, conns, status, ranges, drop) {
+            return serve(listener, data, conns, status, ranges, drop);
         });
         let r = download_with(f, url, dest, sha);
+        if drop >= 0 {
+            // A download that gave up leaves the server waiting: hand it
+            // its remaining connections so the test ends either way.
+            let k = 0;
+            while k < conns {
+                match connect_timeout("127.0.0.1", port, 1000) {
+                    Result::Ok(c) => {
+                        let _ = write_all(c, to_bytes("GET /x HTTP/1.1\r\nHost: x\r\n\r\n"));
+                        let _ = close(c);
+                    },
+                    Result::Err(_) => {},
+                };
+                k = k + 1;
+            }
+        }
         let _ = srv.join();
         return r;
     });
@@ -140,6 +166,27 @@ test("parallel byte ranges join in order") {
     assert!(r.unwrap_or("") == sha256_hex(data), "sha of the joined file");
     assert!(read_bytes(dest).unwrap_or(Vec::new()) == data, "content");
     assert!(path_exists(dest + ".part.0") == false, "parts removed");
+    let _ = remove_file(dest);
+}
+
+test("a dropped transfer is retried") {
+    let data = payload(5000);
+    let dest = tmp("retry_one");
+    // The first connection is cut short; the second serves it whole.
+    let r = run_drop(data, 2, 200, false, 0, opts(1), dest, sha256_hex(data));
+    assert!(r.is_ok(), format("%v", r));
+    assert!(read_bytes(dest).unwrap_or(Vec::new()) == data, "content");
+    let _ = remove_file(dest);
+}
+
+test("a dropped byte range is fetched again") {
+    let data = payload(10007);
+    let dest = tmp("retry_range");
+    // The first GET, four ranges (one cut short), and that range again.
+    let r = run_drop(data, 6, 200, true, 2, opts(4), dest, "");
+    assert!(r.is_ok(), format("%v", r));
+    assert!(r.unwrap_or("") == sha256_hex(data), "sha of the joined file");
+    assert!(read_bytes(dest).unwrap_or(Vec::new()) == data, "content");
     let _ = remove_file(dest);
 }
 
