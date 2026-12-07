@@ -14,13 +14,15 @@ use util::{join2, ensure_dir, home_dir, lines_of, path_exists, path_dirname, tri
 use proc::{spawn, scratch_file, sh_capture, first_line};
 use toolchain::env_or;
 use natives::{host_os, host_arch};
-use argv::{parse_args, opt, has, strs, strs2, strs3, no_strs, positionals};
+use argv::{parse_args, opt, has, strs, strs2, strs3, strs4, no_strs, positionals};
 use io::file::{read_text, write_text, read_bytes};
 use string::{format, from_bytes};
 use io::fs::{list_dir, realpath, rename, remove_dir_all, remove_file, copy, is_file};
 use fetch::{download, fetch_text};
 use untar::{extract_tar_gz, Entry};
 use doctor::{Section, section};
+use shells::{pick_shell, rc_file, path_line, path_advice, completion_shell, completion_ext, completion_line};
+use completions::{spool_spec, render_with_coil, coil_script};
 
 fn say(string msg) {
     eprintln("spool: " + msg);
@@ -521,54 +523,216 @@ fn update_spool(string target, string channel, string have_sha, bool force) -> R
     return (want, true);
 }
 
-// --- PATH ----------------------------------------------------------------------
+// --- PATH and completions ----------------------------------------------------
 
 fn on_path(string dir) -> bool {
-    return (":" + env_or("PATH", "") + ":").contains(":" + dir + ":");
-}
-
-/// The shell start-up file to add PATH to: zsh and bash ones by $SHELL,
-/// else ~/.profile.
-fn shell_rc(string home) -> string {
-    let sh = env_or("SHELL", "");
-    if sh.ends_with("/zsh") {
-        return join2(home, ".zshrc");
+    let want = dir;
+    while want.len() > 1 && want.ends_with("/") {
+        want = want.slice(0, want.len() - 1).unwrap_or(want);
     }
-    if sh.ends_with("/bash") {
-        return join2(home, ".bashrc");
+    for p in env_or("PATH", "").split(":") {
+        let q = p;
+        while q.len() > 1 && q.ends_with("/") {
+            q = q.slice(0, q.len() - 1).unwrap_or(q);
+        }
+        if q == want {
+            return true;
+        }
     }
-    return join2(home, ".profile");
+    return false;
 }
 
-fn path_line(string dir) -> string {
-    return format("export PATH=\"%s:$PATH\"", dir);
+/// The user's shell (`asked`, else $SHELL's) and its start-up file.
+fn user_shell(string asked) -> Result<(string, string), string> {
+    let os = host_os();
+    let kind = pick_shell(asked, env_or("SHELL", ""), os);
+    let rc = rc_file(kind, home_dir()?, os, env_or("XDG_CONFIG_HOME", ""), env_or("ZDOTDIR", ""));
+    return (kind, rc);
 }
 
-/// Adds `dir` to PATH in the shell start-up file (once).
-fn add_to_path(string dir) -> Result<string, string> {
-    let rc = shell_rc(home_dir()?);
-    let line = path_line(dir);
+/// Appends the lines of `lines` that `rc` lacks, under one comment, making
+/// the file (and its directory) when needed. Returns how many it added.
+fn add_lines(string rc, Vec<string> lines) -> Result<int, string> {
     let body = match read_text(rc) {
         Result::Ok(s) => s,
         Result::Err(_) => "",
     };
-    if body.contains(line) {
-        return rc;
+    let missing: Vec<string> = Vec::new();
+    for l in lines {
+        if l.len() > 0 && !body.contains(l) {
+            missing.push(l);
+        }
     }
+    if missing.len() == 0 {
+        return 0;
+    }
+    ensure_dir(path_dirname(rc))?;
     if body.len() > 0 && !body.ends_with("\n") {
         body = body + "\n";
     }
-    body = body + "# Added by `spool setup`.\n" + line + "\n";
+    body = body + "# Added by `spool setup`.\n";
+    for l in missing {
+        body = body + l + "\n";
+    }
     return match write_text(rc, body) {
-        Result::Ok(_) => rc,
+        Result::Ok(_) => missing.len(),
         Result::Err(e) => raise format("cannot write %s: %s", rc, e.show()),
     };
+}
+
+fn completions_dir(string home) -> string {
+    return join2(home, "completions");
+}
+
+/// Where the completion script of `program` for shell `kind` is kept.
+fn completion_file(string home, string kind, string program) -> string {
+    return join2(completions_dir(home), program + "." + completion_ext(kind));
+}
+
+/// Writes coil's and spool's completion scripts for `kind` into
+/// $COIL_HOME/completions, rendered by `coil`; spool's comes from `spool`
+/// (this one when ""; self-update passes the new one). Returns the files.
+fn write_completions(string home, string kind, string coil, string spool) -> Result<Vec<string>, string> {
+    let shell = completion_shell(kind);
+    if shell.len() == 0 {
+        raise format("there are no completion scripts for %s", kind);
+    }
+    let coil_text = coil_script(coil, shell)?;
+    let spool_text = "";
+    if spool.len() == 0 {
+        spool_text = render_with_coil(coil, shell, spool_spec())?;
+    } else {
+        let res = sh_capture("COIL=\"$3\" \"$1\" completions \"$2\" 2>/dev/null", strs3(spool, shell, coil))?;
+        let (code, text) = res;
+        if code != 0 {
+            raise "the new spool could not write its completions";
+        }
+        spool_text = text;
+    }
+    ensure_dir(completions_dir(home))?;
+    let files: Vec<string> = Vec::new();
+    for pair in strs2("coil", "spool") {
+        let file = completion_file(home, kind, pair);
+        let text = coil_text;
+        if pair == "spool" {
+            text = spool_text;
+        }
+        match write_text(file, text) {
+            Result::Ok(_) => 0,
+            Result::Err(e) => raise format("cannot write %s: %s", file, e.show()),
+        };
+        files.push(file);
+    }
+    return files;
+}
+
+/// The start-up file lines that load `files` in `kind`.
+fn completion_lines(string kind, Vec<string> files) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    for f in files {
+        out.push(completion_line(kind, f));
+    }
+    return out;
+}
+
+/// Rewrites the completion scripts already in $COIL_HOME/completions (after
+/// self-update: new flags, new commands). Failures only warn.
+fn refresh_completions(string home, string spool) {
+    let coil = join2(join2(home, "bin"), "coil");
+    let kinds = strs4("bash", "zsh", "fish", "powershell");
+    kinds.push("elvish");
+    kinds.push("nushell");
+    for kind in kinds {
+        if !path_exists(completion_file(home, kind, "coil")) {
+            continue;
+        }
+        match write_completions(home, kind, coil, spool) {
+            Result::Ok(_) => {
+                say(format("updated the %s completions", kind));
+            },
+            Result::Err(e) => {
+                say(format("warning: %s completions not updated: %s", kind, e));
+            },
+        }
+    }
+}
+
+/// setup's PATH step: `dirs` not on PATH are added to `rc` (`add`) or
+/// explained.
+fn setup_path(Vec<string> dirs, string kind, string rc, bool add) -> Result<int, string> {
+    let os = host_os();
+    for dir in dirs {
+        if on_path(dir) {
+            continue;
+        }
+        let rc_body = match read_text(rc) {
+            Result::Ok(t) => t,
+            Result::Err(_) => "",
+        };
+        if rc_body.contains(path_line(kind, dir)) {
+            say(format("%s puts %s on PATH; open a new shell", rc, dir));
+            continue;
+        }
+        if add {
+            if add_lines(rc, strs(path_line(kind, dir)))? > 0 {
+                say(format("added %s to PATH in %s (open a new shell)", dir, rc));
+            } else {
+                say(format("%s already puts %s on PATH (open a new shell)", rc, dir));
+            }
+            continue;
+        }
+        say(format("%s is not on PATH; `spool setup --path` adds it, or %s", dir, path_advice(kind, dir, rc, os)[0]));
+        let advice = path_advice(kind, dir, rc, os);
+        let i = 1;
+        while i < advice.len() {
+            eprintln("    " + advice[i]);
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+/// setup's completion step: writes the scripts for `kind` and loads them
+/// from `rc` (`add`) or says how to.
+fn setup_completions(string home, string kind, string rc, bool add) -> Result<int, string> {
+    if completion_shell(kind).len() == 0 {
+        if add {
+            say(format("warning: there are no completion scripts for %s (bash, zsh, fish, nushell, elvish and PowerShell have them; pick one with --shell)", kind));
+        }
+        return 0;
+    }
+    let files = match write_completions(home, kind, join2(join2(home, "bin"), "coil"), "") {
+        Result::Ok(f) => f,
+        Result::Err(e) => {
+            say("warning: no completions: " + e);
+            return 0;
+        },
+    };
+    let lines = completion_lines(kind, files);
+    if add {
+        if add_lines(rc, lines)? > 0 {
+            say(format("coil and spool completions load from %s (open a new shell)", rc));
+        }
+        return 0;
+    }
+    let body = match read_text(rc) {
+        Result::Ok(t) => t,
+        Result::Err(_) => "",
+    };
+    if body.contains(lines[0]) {
+        return 0;
+    }
+    say(format("tab completion for coil and spool: `spool setup --completions`, or add to %s:", rc));
+    for l in lines {
+        eprintln("    " + l);
+    }
+    return 0;
 }
 
 // --- commands ------------------------------------------------------------------
 
 fn bool_flags() -> Vec<string> {
-    let v = strs3("--coil-only", "--stdlib-only", "--path");
+    let v = strs4("--coil-only", "--stdlib-only", "--path", "--completions");
     v.push("--force");
     return v;
 }
@@ -576,11 +740,11 @@ fn bool_flags() -> Vec<string> {
 fn cmd_setup(Vec<string> rest) -> Result<int, string> {
     let p = parse_args(
         rest,
-        strs2("--channel", "--bin-dir"),
+        strs3("--channel", "--bin-dir", "--shell"),
         bool_flags(),
     )?;
     if positionals(p).len() > 0 {
-        raise "usage: spool setup [--channel stable|edge|TAG] [--bin-dir DIR] [--path] [--coil-only] [--force]";
+        raise "usage: spool setup [--channel stable|edge|TAG] [--bin-dir DIR] [--path] [--completions] [--shell SHELL] [--coil-only] [--force]";
     }
     if has(p, "--stdlib-only") {
         raise "there is no global stdlib any more: each project declares `stdlib` under [dependencies] (spool new adds it)";
@@ -595,6 +759,7 @@ fn cmd_setup(Vec<string> rest) -> Result<int, string> {
     rec.coil_sha256 = coil_sha;
     let bin = join2(home, "bin");
     // spool next to coil (or in --bin-dir), unless --coil-only.
+    let dirs = strs(bin);
     if !has(p, "--coil-only") {
         let dir = opt(p, "--bin-dir");
         if dir.len() == 0 {
@@ -603,15 +768,15 @@ fn cmd_setup(Vec<string> rest) -> Result<int, string> {
         let placed = place_self(join2(dir, "spool"))?;
         rec.spool_path = placed;
         say("spool is at " + placed);
-        if !on_path(dir) {
-            if has(p, "--path") {
-                let rc = add_to_path(dir)?;
-                say(format("added %s to PATH in %s (open a new shell)", dir, rc));
-            } else {
-                say(format("%s is not on PATH; add it with `spool setup --path`, or:", dir));
-                eprintln("    " + path_line(dir));
-            }
+        if dir != bin {
+            dirs.push(dir);
         }
+    }
+    let sh = user_shell(opt(p, "--shell"))?;
+    let (kind, rc) = sh;
+    setup_path(dirs, kind, rc, has(p, "--path"))?;
+    if !has(p, "--coil-only") {
+        setup_completions(home, kind, rc, has(p, "--completions"))?;
     }
     write_record(home, rec)?;
     let default_home = match home_dir() {
@@ -653,6 +818,9 @@ fn cmd_self_update(Vec<string> rest) -> Result<int, string> {
         let spool = update_spool(target, channel, rec.spool_sha256, force)?;
         let (sha, _) = spool;
         rec.spool_sha256 = sha;
+        refresh_completions(home, target);
+    } else {
+        refresh_completions(home, "");
     }
     write_record(home, rec)?;
     return 0;
@@ -671,8 +839,6 @@ fn install_section(bool online) -> Result<Section, string> {
         return s;
     }
     s.ok("channel", rec.channel);
-    let bin = join2(home, "bin");
-    s.want("PATH", bin, on_path(bin));
     if !online {
         return s;
     }
@@ -688,6 +854,82 @@ fn install_section(bool online) -> Result<Section, string> {
     let (ss, st) = update_status(spool_repo(), rec.channel, "spool-" + triple + ".tar.gz", rec.spool_sha256);
     s.want("spool update", st, ss == 0);
     return s;
+}
+
+/// The Shell panel of `spool doctor`: the user's shell, whether coil's and
+/// spool's directories are on PATH and whether completions load, plus the
+/// lines that fix what is missing (printed under the report).
+fn shell_section(string coil, string spool) -> Result<(Section, Vec<string>), string> {
+    let s = section("Shell");
+    let hints: Vec<string> = Vec::new();
+    let sh = user_shell("")?;
+    let (kind, rc) = sh;
+    let os = host_os();
+    let shown = kind;
+    let shell_env = env_or("SHELL", "");
+    if shell_env.len() > 0 {
+        shown = kind + "  " + shell_env;
+    }
+    s.ok("shell", shown);
+    let dirs: Vec<string> = Vec::new();
+    let labels: Vec<string> = Vec::new();
+    let coil_dir = "";
+    if coil.len() > 0 {
+        coil_dir = path_dirname(coil);
+    }
+    let spool_dir = "";
+    if spool.len() > 0 {
+        spool_dir = path_dirname(spool);
+    }
+    if coil_dir.len() > 0 && coil_dir == spool_dir {
+        dirs.push(coil_dir);
+        labels.push("PATH");
+    } else {
+        if coil_dir.len() > 0 {
+            dirs.push(coil_dir);
+            labels.push("coil on PATH");
+        }
+        if spool_dir.len() > 0 {
+            dirs.push(spool_dir);
+            labels.push("spool on PATH");
+        }
+    }
+    let rc_body = match read_text(rc) {
+        Result::Ok(t) => t,
+        Result::Err(_) => "",
+    };
+    let i = 0;
+    while i < dirs.len() {
+        let dir = dirs[i];
+        if on_path(dir) {
+            s.ok(labels[i], dir);
+        } else if rc_body.contains(path_line(kind, dir)) {
+            s.warn(labels[i], dir + " is added in " + rc + "; open a new shell");
+        } else {
+            s.warn(labels[i], dir + " is not on PATH");
+            hints.push(dir + " is not on PATH; `spool setup --path` adds it, or " + path_advice(kind, dir, rc, os)[0]);
+            let advice = path_advice(kind, dir, rc, os);
+            let j = 1;
+            while j < advice.len() {
+                hints.push("    " + advice[j]);
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if completion_shell(kind).len() == 0 {
+        s.ok("completions", "none for " + kind);
+        return (s, hints);
+    }
+    let home = coil_home()?;
+    let file = completion_file(home, kind, "spool");
+    if rc_body.contains(file) {
+        s.ok("completions", "loaded from " + rc);
+    } else {
+        s.warn("completions", "not set up for " + kind);
+        hints.push("tab completion for coil and spool: `spool setup --completions`");
+    }
+    return (s, hints);
 }
 
 /// (status, text) for whether the `channel` release of `repo` has a build of
