@@ -39,7 +39,7 @@ and let it install the rest:
 
 ```bash
 chmod +x spool-x86_64-unknown-linux-gnu
-./spool-x86_64-unknown-linux-gnu setup --channel edge --path
+./spool-x86_64-unknown-linux-gnu setup --channel edge --path --completions
 ```
 
 That is the whole install. `spool setup`:
@@ -53,8 +53,33 @@ That is the whole install. `spool setup`:
 - copies itself to `~/.coil/bin/spool` (`--bin-dir DIR` puts it elsewhere,
   `--coil-only` skips it);
 - with `--path`, adds `~/.coil/bin` to `PATH` in your shell's start-up
-  file (`~/.zshrc`, `~/.bashrc` or `~/.profile`); without it, prints the
-  line to add.
+  file; without it, prints the line to add, in your shell's syntax;
+- writes tab-completion scripts for `coil` and `spool` into
+  `~/.coil/completions`, and with `--completions` loads them from the same
+  start-up file; without it, prints the lines to add.
+
+The shell is the one `$SHELL` names (`--shell NAME` picks another):
+
+| Shell | Start-up file | PATH line | Completions |
+|---|---|---|---|
+| bash | `~/.bashrc` (`~/.bash_profile` on macOS) | `export PATH=…` | yes |
+| zsh | `$ZDOTDIR/.zshrc` or `~/.zshrc` | `export PATH=…` | yes |
+| fish | `~/.config/fish/conf.d/coil.fish` | `fish_add_path -g …` | yes |
+| nushell | `~/.config/nushell/config.nu` | `$env.PATH = ($env.PATH \| prepend …)` | yes |
+| elvish | `~/.config/elvish/rc.elv` | `set paths = [… $@paths]` | yes |
+| PowerShell (`pwsh`) | `~/.config/powershell/Microsoft.PowerShell_profile.ps1` | `$env:PATH = … + [IO.Path]::PathSeparator + $env:PATH` | yes |
+| tcsh, csh | `~/.tcshrc` | `set path = (… $path)` | no |
+| sh and others | `~/.profile` | `export PATH=…` | no |
+
+`~/.config` is `$XDG_CONFIG_HOME` when that is set. `spool self-update`
+rewrites the completion scripts in `~/.coil/completions` after an update, so
+new commands and flags complete.
+
+**Tab completion by hand.** `spool completions SHELL` and `coil completions
+SHELL` print the scripts for bash, zsh, fish, `powershell`, elvish,
+`nushell` and `clink` (Windows `cmd` with [Clink](https://chrisant996.github.io/clink/)).
+coil renders spool's too (spool hands it a description of its command line),
+so `spool test`, `infect`, `debug` and `dissect` complete coil's own flags.
 
 spool does all of this itself (its own https client, sha256 and tar.gz
 reader): no `curl`, `tar` or `sha256sum` needed. Without `--channel` (or
@@ -71,9 +96,12 @@ switches it). It checks the release's `SHA256SUMS` first and downloads only
 what changed; `--coil-only` / `--spool-only` limit it, `--force` reinstalls.
 spool replaces its own executable in place.
 
-**Checking.** `spool doctor` shows the toolchain, system, install and
-project as panels (`--plain` for plain lines, `--json` for scripts,
-`--online` to also ask the releases whether an update is out).
+**Checking.** `spool doctor` shows the toolchain, system, install, shell
+and project as panels (`--plain` for plain lines, `--json` for scripts,
+`--online` to also ask the releases whether an update is out). The Shell
+panel names your shell and says whether coil's and spool's directories are
+on `PATH` and whether completions load; under the report, spool prints the
+exact line that fixes what is missing, for that shell.
 
 The release also has `spool-<triple>.tar.gz` (the same executable in an
 archive, which `self-update` takes) and `SHA256SUMS`; a pushed `v*` tag
@@ -221,8 +249,9 @@ way the library resolves them itself.
 | `download [EXE]` | fetch FFI natives for the project (shared libraries and prebuilt static archives) or a packaged EXE |
 | `allow-include <name>` | allow a dependency's include-hook |
 | `allow-comptime <name>` | let a dependency's compile-time code use its own `[comptime]` grants |
-| `doctor [--plain\|--json] [--online]` | check coil, its native runtime (`libcoil.a`), `cc`, git, sh, downloads, the install, stdlib and project roots |
-| `setup [--channel C] [--path]` | install coil (and spool itself) into `~/.coil/bin` |
+| `doctor [--plain\|--json] [--online]` | check coil, its native runtime (`libcoil.a`), `cc`, git, sh, downloads, the install, your shell (`PATH`, completions), stdlib and project roots |
+| `setup [--channel C] [--path] [--completions] [--shell S]` | install coil (and spool itself) into `~/.coil/bin`; put it on `PATH` and load tab completion in your shell |
+| `completions SHELL` | print spool's tab-completion script (bash, zsh, fish, powershell, elvish, nushell, clink) |
 | `self-update [--coil-only\|--spool-only]` | update coil and spool to the newest build of their channel |
 | `cache dir` / `cache clean` | show or clear the shared git cache |
 | `cache gc [--dry-run]` | remove cached checkouts and clones no known project's `coil.lock` uses, and prebuilt static natives none declares (see [Cache](#cache)) |
