@@ -141,7 +141,10 @@ fn lock_timeout(string bare) -> string {
 }
 
 fn bare_sync_script() -> string {
-    return bare_lock_script() + git_env_prefix() + "if [ -d \"$1\" ]; then git -C \"$1\" fetch -q --tags --force origin \"+refs/heads/*:refs/heads/*\" || exit 3; " +
+    // A fetch that fails once (a ref lock another git still held) is tried
+    // again before it fails the install (spool#87).
+    return bare_lock_script() + git_env_prefix() + "fetch_bare() { git -C \"$1\" fetch -q --tags --force origin \"+refs/heads/*:refs/heads/*\"; }; " +
+           "if [ -d \"$1\" ]; then fetch_bare \"$1\" || { sleep 1; fetch_bare \"$1\"; } || exit 3; " +
            "else git clone -q --bare -- \"$2\" \"$1\" || exit 3; fi; ";
 }
 
@@ -161,8 +164,9 @@ fn fetch_rev(string url, string rev) -> Result<string, string> {
     a.push(checkouts);
     let script = bare_sync_script() + "git -C \"$1\" worktree prune; " +
                  "git -C \"$1\" worktree add -q --detach \"$4\" \"$3\" >&2 || exit 4; " +
-                 "tree=$(git -C \"$4\" rev-parse 'HEAD^{tree}') || exit 4; " + "dest=\"$5/$tree\"; " + "if [ -d \"$dest\" ]; then git -C \"$1\" worktree remove --force \"$4\" || rm -rf \"$4\"; " +
-                 "else git -C \"$1\" worktree move \"$4\" \"$dest\" || exit 4; fi; " +
+                 "tree=$(git -C \"$4\" rev-parse 'HEAD^{tree}') || exit 4; " + "dest=\"$5/$tree\"; " + "if [ -d \"$dest\" ] || ! git -C \"$1\" worktree move \"$4\" \"$dest\" 2>/dev/null; then " +
+                 "git -C \"$1\" worktree remove --force \"$4\" 2>/dev/null || rm -rf \"$4\"; " +
+                 "[ -d \"$dest\" ] || exit 4; fi; " +
                  "echo \"$tree\"";
     let short = rev;
     if is_hex_sha(rev) {
