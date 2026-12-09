@@ -112,6 +112,7 @@ jobs:
             base-devel
             git
             mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-lld
 
       - name: Build spool (Windows, MSYS2)
         if: matrix.windows
