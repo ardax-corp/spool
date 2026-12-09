@@ -31,9 +31,9 @@ json = { git = "https://github.com/ardax-corp/coil-json.git", rev = "08aaef4ced0
 # Progress bars and terminal handling (bytes bars, multi-bar, inline render).
 cli = { git = "https://github.com/ardax-corp/coil-cli.git", rev = "b1f3e28841c0638cbce72f1c7a1d7f71630bbb20" }
 # Panels for `spool doctor` (render_inline: ardax-corp/coil-tui#21).
-tui = { git = "https://github.com/ardax-corp/coil-tui.git", rev = "d9c6bb0baa8359ad89ddc012fd9dd6d8a9be2cd9" }
+tui = { git = "https://github.com/ardax-corp/coil-tui.git", rev = "f56a1ab057717d0abac9c125e296911dc2ac61f2" }
 # Downloads without curl: proxies, redirects, streamed bodies (coil-http#53).
-http = { git = "https://github.com/ardax-corp/coil-http.git", rev = "e0c0407b890e6679812d5dec3bcda937252fcd72" }
+http = { git = "https://github.com/ardax-corp/coil-http.git", rev = "aa2ead6d2fd3e827f5346ed3a4f2d6b95f78db2a" }
 # https for coil-http; libtls.a is linked into spool (coil-tls#33, #34).
 tls = { git = "https://github.com/ardax-corp/coil-tls.git", rev = "ed7b96c76730b504c04588e77ab0d32670345359", trusted = true }
 # Unpacking coil and spool release archives without tar (coil-deflate#9, coil-gzip#10).
