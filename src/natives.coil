@@ -40,7 +40,19 @@ fn host_os() -> string {
     if os == "darwin" {
         return "macos";
     }
+    // Git Bash, MSYS2 and Cygwin name themselves (MINGW64_NT-10.0-19045...).
+    if os.starts_with("mingw") || os.starts_with("msys") || os.starts_with("cygwin") {
+        return "windows";
+    }
     return os;
+}
+
+/// `name` as an executable file name on this host (`name.exe` on Windows).
+fn exe_name(string name) -> string {
+    if host_os() == "windows" {
+        return name + ".exe";
+    }
+    return name;
 }
 
 fn host_arch() -> string {
@@ -567,6 +579,9 @@ fn host_triple() -> string {
             return arch + "-unknown-linux-musl";
         }
         return arch + "-unknown-linux-gnu";
+    }
+    if os == "windows" {
+        return arch + "-pc-windows-gnu";
     }
     return arch + "-" + os;
 }
