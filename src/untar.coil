@@ -3,7 +3,7 @@
 // Regular files, directories and symlinks; GNU long names and pax `path`
 // records. Entries that would land outside the destination are refused.
 use string::{format, from_bytes};
-use text::{Searchable, Text};
+use text::{Joined, Searchable, Text};
 use io::file::{read_bytes, write_bytes};
 use io::fs::{create_dir_all, symlink, remove_file};
 use gzip::{decompress};

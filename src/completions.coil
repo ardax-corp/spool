@@ -5,7 +5,7 @@
 // spool forwards to coil (`spool test` is `coil test`) take coil's flags
 // through `like` lines, so they stay in step with the installed coil.
 use string::{format};
-use text::{Searchable, Text};
+use text::{Joined, Searchable, Text};
 use io::file::{write_text};
 use io::fs::{remove_file};
 use argv::{strs, strs2, strs3, strs4};
