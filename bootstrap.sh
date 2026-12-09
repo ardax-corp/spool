@@ -643,6 +643,16 @@ tls_flags() {
   fi
 }
 
+# On Windows, name the runtime for coil as a plain Windows path: the
+# path coil works out for itself does not reach GNU ld or lld through gcc
+# (ardax-corp/coil-lang#3250).
+if [[ -n "$EXE" && -z "${COIL_RT_LIB:-}" ]] && rt="$(coil_runtime "$COIL_BIN")" \
+    && [[ "$rt" != embedded ]] && command -v cygpath >/dev/null 2>&1; then
+  COIL_RT_LIB="$(cygpath -m "$rt")"
+  export COIL_RT_LIB
+  say "runtime: $COIL_RT_LIB"
+fi
+
 mkdir -p "$OUT_DIR"
 say "packaging $OUT"
 ( cd "$ROOT" && "$COIL_BIN" package \
