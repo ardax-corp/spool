@@ -45,3 +45,13 @@ deflate = { git = "https://github.com/ardax-corp/coil-deflate.git", rev = "af984
 # loaded from where bootstrap.sh puts it for `spool test` / `spool run`.
 allow = ["tls"]
 search_paths = ["./.bootstrap/tls-native/native"]
+
+# libtls linked into spool. The files come from coil-tls's edge release for
+# this host (scripts/fetch_tls.sh, checked against its SHA256SUMS; bootstrap.sh
+# fetches them too). This row replaces coil-tls's own, which points at a
+# library built in its checkout.
+[[ffi.native]]
+name = "tls"
+version = "0.1.0"
+path = "./.bootstrap/tls-native/native"
+static = "./.bootstrap/tls-native/native/libtls.a"
