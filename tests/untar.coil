@@ -3,7 +3,7 @@
 // land outside the destination.
 use tests::assert;
 use string::{to_bytes, from_bytes, format};
-use text::{Searchable};
+use text::{Searchable, Text};
 use io::file::{read_bytes};
 use io::fs::{remove_dir_all, read_link};
 use untar::{extract_tar, strip_path, Entry};

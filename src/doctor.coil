@@ -2,7 +2,7 @@
 // panels on a terminal (coil-tui, printed once), as plain lines when piped
 // or with --plain, and as JSON with --json.
 use string::{format, to_bytes};
-use text::{Searchable, Text};
+use text::{Joined, Searchable, Text};
 use cli::style::{Style, fg, plain, green, yellow, red, bright_black};
 use cli::color::{ColorLevel};
 use cli::width::{width};
