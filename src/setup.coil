@@ -10,14 +10,14 @@
 use term::{eprintln, println};
 use text::{Searchable, Text};
 use env::{args};
-use util::{join2, ensure_dir, home_dir, lines_of, path_exists, path_dirname, trim_or};
+use util::{join2, ensure_dir, home_dir, lines_of, path_exists, path_dirname, trim_or, real_path};
 use proc::{spawn, scratch_file, sh_capture, first_line};
 use toolchain::env_or;
 use natives::{host_os, host_arch, exe_name};
 use argv::{parse_args, opt, has, strs, strs2, strs3, strs4, no_strs, positionals};
 use io::file::{read_text, write_text, read_bytes};
 use string::{format, from_bytes};
-use io::fs::{list_dir, realpath, rename, remove_dir_all, remove_file, copy, is_file};
+use io::fs::{list_dir, rename, remove_dir_all, remove_file, copy, is_file};
 use fetch::{download, fetch_text};
 use untar::{extract_tar_gz, Entry};
 use doctor::{Section, section};
@@ -307,7 +307,7 @@ fn self_path() -> Result<string, string> {
             }
         }
     }
-    return match realpath(me) {
+    return match real_path(me) {
         Result::Ok(p) => p,
         Result::Err(_) => raise "cannot tell where this spool is (" + me + ")",
     };
@@ -460,7 +460,7 @@ fn swap_dir(string dir, string fresh) -> Result<int, string> {
 /// Copies this spool to `dest` (made executable), unless it already is there.
 fn place_self(string dest) -> Result<string, string> {
     let me = self_path()?;
-    let there = match realpath(dest) {
+    let there = match real_path(dest) {
         Result::Ok(p) => p,
         Result::Err(_) => "",
     };
