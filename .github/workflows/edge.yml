@@ -105,14 +105,13 @@ jobs:
         run: |
           set -x
           ./bootstrap.sh --channel "$COIL_CHANNEL" || exit 1
-          ./target/spool.exe setup --channel edge --coil-only
+          timeout 300 ./target/spool.exe setup --channel edge --coil-only
           sh scripts/fetch_tls.sh x86_64-pc-windows-gnu "$COIL_CHANNEL"
-          ./target/spool.exe install || echo "install exit $?"
+          timeout 300 ./target/spool.exe install || echo "install exit $?"
           ls -la .spool/deps || true
-          cmd //c "dir .spool\\deps" || true
           printf '#!/bin/sh\nprintf "%%s\\n" "$@" > /tmp/coil-args.txt\nexec "$HOME/.coil/bin/coil.exe" "$@"\n' > /tmp/coilwrap.sh
           chmod +x /tmp/coilwrap.sh
-          COIL=/tmp/coilwrap.sh ./target/spool.exe build -o target/t.exe 2>&1 | grep -v Warning | head -20 || true
+          COIL=/tmp/coilwrap.sh timeout 600 ./target/spool.exe build -o target/t.exe 2>&1 | grep -v Warning | head -20 || true
           cat /tmp/coil-args.txt || true
           exit 1
 
