@@ -105,16 +105,15 @@ jobs:
         run: |
           set -x
           ./bootstrap.sh --channel "$COIL_CHANNEL" || exit 1
-          ls -la target
-          export COIL_HOME="$PWD/.dbg-home"
-          ./target/spool.exe --version
-          ./target/spool.exe help || echo "help exit $?"
-          ./target/spool.exe doctor --plain || echo "doctor exit $?"
-          SPOOL_DOWNLOADER=curl ./target/spool.exe setup --channel edge --coil-only || echo "curl setup exit $?"
-          rm -rf "$COIL_HOME"
-          ./target/spool.exe setup --channel edge --coil-only || echo "native setup exit $?"
-          rm -rf "$COIL_HOME"
-          gdb -batch -ex run -ex bt -ex "info registers rip" -ex "x/8i \$pc-16" --args ./target/spool.exe setup --channel edge --coil-only 2>&1 | tail -60
+          ./target/spool.exe setup --channel edge --coil-only
+          sh scripts/fetch_tls.sh x86_64-pc-windows-gnu "$COIL_CHANNEL"
+          ./target/spool.exe install || echo "install exit $?"
+          ls -la .spool/deps || true
+          cmd //c "dir .spool\\deps" || true
+          printf '#!/bin/sh\nprintf "%%s\\n" "$@" > /tmp/coil-args.txt\nexec "$HOME/.coil/bin/coil.exe" "$@"\n' > /tmp/coilwrap.sh
+          chmod +x /tmp/coilwrap.sh
+          COIL=/tmp/coilwrap.sh ./target/spool.exe build -o target/t.exe 2>&1 | grep -v Warning | head -20 || true
+          cat /tmp/coil-args.txt || true
           exit 1
 
       - name: Package
