@@ -16,7 +16,7 @@ on:
 
 # A newer main build supersedes one still running; each tag builds once.
 concurrency:
-  group: ${{ github.ref_type == 'tag' && github.ref || 'edge' }}
+  group: ${{ github.ref_type == 'tag' && github.ref || 'edge-debug' }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
@@ -44,24 +44,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            triple: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            triple: aarch64-unknown-linux-gnu
-          - os: macos-latest
-            triple: aarch64-apple-darwin
-          # Intel Macs: on the arm64 runner under Rosetta 2 (GitHub's Intel
-          # runners queue for hours, coil-lang COI-100). The x86_64 spool and
-          # coil it downloads run there as they would on an Intel Mac.
-          - os: macos-latest
-            triple: x86_64-apple-darwin
-            rosetta: true
-          # Inside Alpine, with coil's musl toolkit.
-          - os: ubuntu-latest
-            triple: x86_64-unknown-linux-musl
-            musl: true
-          # In MSYS2 (spool runs git and its scripts through `sh`), with
-          # coil's windows-gnu toolkit.
           - os: windows-latest
             triple: x86_64-pc-windows-gnu
             windows: true
@@ -113,13 +95,27 @@ jobs:
             git
             mingw-w64-ucrt-x86_64-toolchain
             mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-gdb
 
       - name: Build spool (Windows, MSYS2)
         if: matrix.windows
         shell: msys2 {0}
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: scripts/self_build.sh "${{ matrix.triple }}" "target/spool.exe" "$COIL_CHANNEL"
+        run: |
+          set -x
+          ./bootstrap.sh --channel "$COIL_CHANNEL" || exit 1
+          ls -la target
+          export COIL_HOME="$PWD/.dbg-home"
+          ./target/spool.exe --version
+          ./target/spool.exe help || echo "help exit $?"
+          ./target/spool.exe doctor --plain || echo "doctor exit $?"
+          SPOOL_DOWNLOADER=curl ./target/spool.exe setup --channel edge --coil-only || echo "curl setup exit $?"
+          rm -rf "$COIL_HOME"
+          ./target/spool.exe setup --channel edge --coil-only || echo "native setup exit $?"
+          rm -rf "$COIL_HOME"
+          gdb -batch -ex run -ex bt -ex "info registers rip" -ex "x/8i \$pc-16" --args ./target/spool.exe setup --channel edge --coil-only 2>&1 | tail -60
+          exit 1
 
       - name: Package
         shell: bash
