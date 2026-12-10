@@ -1,0 +1,13 @@
+// On Windows a resolved path comes back as `\\?\D:\...`. coil cannot use one
+// as a module root (it joins `/`-separated module paths onto it), so spool
+// drops the prefix from drive paths.
+use tests::assert;
+use util::plain_path;
+
+test("a verbatim drive path loses its prefix; other paths stay") {
+    assert!(plain_path("\\\\?\\D:\\a\\_temp\\checkouts\\src") == "D:\\a\\_temp\\checkouts\\src");
+    assert!(plain_path("\\\\?\\c:\\x") == "c:\\x");
+    assert!(plain_path("\\\\?\\UNC\\host\\share\\x") == "\\\\?\\UNC\\host\\share\\x");
+    assert!(plain_path("/home/me/.cache/coil/src") == "/home/me/.cache/coil/src");
+    assert!(plain_path("") == "");
+}

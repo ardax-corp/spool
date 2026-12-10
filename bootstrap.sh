@@ -23,7 +23,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 BOOT="${SPOOL_BOOTSTRAP_DIR:-$ROOT/.bootstrap}"
 OUT_DIR="$ROOT/target"
-OUT="$OUT_DIR/spool"
+# Executables end in .exe on Windows (Git Bash, MSYS2): coil writes -o as
+# given, and coil's release archive holds coil.exe and its tools.
+EXE=""
+case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) EXE=".exe" ;; esac
+OUT="$OUT_DIR/spool$EXE"
 
 COIL_MIN_VERSION="${COIL_MIN_VERSION:-0.1.0}"
 COIL_LANG_REPO="${COIL_LANG_REPO:-https://github.com/ardax-corp/coil-lang.git}"
@@ -276,7 +280,7 @@ boot_coil_is_current() {
   local src="$BOOT/coil-lang" have want tool
   # Older bootstraps built only coil + coil-embed.
   for tool in $COIL_TOOLS; do
-    if [[ ! -x "$src/target/release/$tool" ]]; then
+    if [[ ! -x "$src/target/release/$tool$EXE" ]]; then
       say "  bootstrap coil has no $tool: rebuilding"
       return 1
     fi
@@ -325,9 +329,9 @@ find_installed_coil() {
   if [[ "$COIL_CHANNEL" == stable ]]; then
     c="$(command -v coil 2>/dev/null || true)"
     [[ -n "$c" ]] && candidates+=("$c")
-    candidates+=("$HOME/.coil/bin/coil")
-    boot_release_is_channel && candidates+=("$BOOT/release/bin/coil")
-    candidates+=("$BOOT/coil-lang/target/release/coil")
+    candidates+=("$HOME/.coil/bin/coil$EXE")
+    boot_release_is_channel && candidates+=("$BOOT/release/bin/coil$EXE")
+    candidates+=("$BOOT/coil-lang/target/release/coil$EXE")
   fi
   # Nothing to try (snapshot channel, no $COIL): `"${candidates[@]}"` of an
   # empty array is an unbound variable on bash < 4.4.
@@ -335,7 +339,7 @@ find_installed_coil() {
   for c in "${candidates[@]}"; do
     [[ -x "$c" ]] || continue
     say "checking $c"
-    if same_file "$c" "$BOOT/coil-lang/target/release/coil" && ! boot_coil_is_current; then
+    if same_file "$c" "$BOOT/coil-lang/target/release/coil$EXE" && ! boot_coil_is_current; then
       continue
     fi
     if coil_is_valid "$c"; then
@@ -416,8 +420,8 @@ fetch_release_coil() {
   fi
   rm -rf "$tmp"
   printf '%s\n' "$COIL_CHANNEL" > "$dest/.channel"
-  if coil_is_valid "$dest/bin/coil"; then
-    printf '%s\n' "$dest/bin/coil"
+  if coil_is_valid "$dest/bin/coil$EXE"; then
+    printf '%s\n' "$dest/bin/coil$EXE"
     return 0
   fi
   return 1
@@ -462,7 +466,7 @@ build_coil_from_source() {
     ( cd "$src" && sh scripts/build_runtime.sh || COIL_RT_PLAIN=1 sh scripts/build_runtime.sh ) >&2 \
       || say "warning: could not build libcoil.a; spool packages the JIT runner (--no-aot)"
   fi
-  local bin="$src/target/release/coil"
+  local bin="$src/target/release/coil$EXE"
   coil_is_valid "$bin" || die "freshly built coil at $bin is not usable"
   printf '%s\n' "$bin"
 }
@@ -639,6 +643,16 @@ tls_flags() {
   fi
 }
 
+# On Windows, name the runtime for coil as a plain Windows path: the
+# path coil works out for itself does not reach GNU ld or lld through gcc
+# (ardax-corp/coil-lang#3250).
+if [[ -n "$EXE" && -z "${COIL_RT_LIB:-}" ]] && rt="$(coil_runtime "$COIL_BIN")" \
+    && [[ "$rt" != embedded ]] && command -v cygpath >/dev/null 2>&1; then
+  COIL_RT_LIB="$(cygpath -m "$rt")"
+  export COIL_RT_LIB
+  say "runtime: $COIL_RT_LIB"
+fi
+
 mkdir -p "$OUT_DIR"
 say "packaging $OUT"
 ( cd "$ROOT" && "$COIL_BIN" package \
@@ -657,19 +671,19 @@ say "built $("$OUT" --version)"
 
 if [[ -n "$INSTALL_DIR" ]]; then
   mkdir -p "$INSTALL_DIR"
-  install -m 0755 "$OUT" "$INSTALL_DIR/spool"
-  say "installed $INSTALL_DIR/spool"
+  install -m 0755 "$OUT" "$INSTALL_DIR/spool$EXE"
+  say "installed $INSTALL_DIR/spool$EXE"
 
   # Toolchain pieces spool looks for by default.
   COIL_HOME="${COIL_HOME:-$HOME/.coil}"
   case "$COIL_BIN" in
     "$BOOT"/*)
       mkdir -p "$COIL_HOME/bin"
-      install -m 0755 "$COIL_BIN" "$COIL_HOME/bin/coil"
+      install -m 0755 "$COIL_BIN" "$COIL_HOME/bin/coil$EXE"
       # `coil test/fmt/lsp/debug/dissect` re-exec these from coil's directory.
       for tool in $COIL_TOOLS; do
-        bin="$(dirname "$COIL_BIN")/$tool"
-        [[ -x "$bin" ]] && install -m 0755 "$bin" "$COIL_HOME/bin/$tool"
+        bin="$(dirname "$COIL_BIN")/$tool$EXE"
+        [[ -x "$bin" ]] && install -m 0755 "$bin" "$COIL_HOME/bin/$tool$EXE"
       done
       # The native runtime an AOT `coil package` links, beside coil. A
       # libcoil_rt.a (the old name) left there by an earlier install would
@@ -681,7 +695,7 @@ if [[ -n "$INSTALL_DIR" ]]; then
           break
         fi
       done
-      say "installed $COIL_HOME/bin/coil"
+      say "installed $COIL_HOME/bin/coil$EXE"
       ;;
   esac
 

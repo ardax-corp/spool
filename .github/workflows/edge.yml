@@ -50,86 +50,89 @@ jobs:
             triple: aarch64-unknown-linux-gnu
           - os: macos-latest
             triple: aarch64-apple-darwin
-          # Built inside Alpine with coil's own musl archive.
+          # Intel Macs: on the arm64 runner under Rosetta 2 (GitHub's Intel
+          # runners queue for hours, coil-lang COI-100). The x86_64 spool and
+          # coil it downloads run there as they would on an Intel Mac.
+          - os: macos-latest
+            triple: x86_64-apple-darwin
+            rosetta: true
+          # Inside Alpine, with coil's musl toolkit.
           - os: ubuntu-latest
             triple: x86_64-unknown-linux-musl
             musl: true
-          # x86_64-apple-darwin: GitHub's Intel macOS runners queue for hours
-          # (coil-lang COI-100); coil-lang publishes no such build either.
-          # Windows: spool needs a POSIX `sh`.
+          # In MSYS2 (spool runs git and its scripts through `sh`), with
+          # coil's windows-gnu toolkit.
+          - os: windows-latest
+            triple: x86_64-pc-windows-gnu
+            windows: true
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.EDGE_SHA }}
 
-      - name: Install system deps (Linux)
-        if: runner.os == 'Linux' && !matrix.musl
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libffi-dev libpcre2-dev build-essential
-
-      - name: Install system deps (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install libffi pcre2 pkg-config
-          pkg-config --exists libffi
-
-      - uses: dtolnay/rust-toolchain@stable
-        if: ${{ !matrix.musl }}
-
-      - name: Check host triple
-        if: ${{ !matrix.musl }}
-        run: |
-          host="$(rustc -vV | sed -n 's/^host: //p')"
-          if [[ "$host" != "${{ matrix.triple }}" ]]; then
-            echo "::error::runner host '$host' is not ${{ matrix.triple }}"
-            exit 1
-          fi
-
-      - name: Cache coil build
-        if: ${{ !matrix.musl }}
-        uses: actions/cache@v4
-        with:
-          path: .bootstrap/coil-lang/target
-          key: edge-coil-${{ matrix.triple }}-${{ hashFiles('bootstrap.sh') }}
-          restore-keys: edge-coil-${{ matrix.triple }}-
-
-      # coil comes from the coil-lang `edge` release; the source build (and the
-      # Rust toolchain and cache above) is only the fallback.
-      - name: Bootstrap spool
-        if: ${{ !matrix.musl }}
+      # Every row builds spool with the newest spool and coil of the channel
+      # (scripts/self_build.sh): no Rust toolchain and no coil source build.
+      - name: Build spool with spool and coil ${{ env.COIL_CHANNEL }}
+        if: ${{ !matrix.musl && !matrix.windows && !matrix.rosetta }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: ./bootstrap.sh --channel "$COIL_CHANNEL"
+        run: scripts/self_build.sh "${{ matrix.triple }}" "target/spool" "$COIL_CHANNEL"
+
+      - name: Build spool (x86_64 under Rosetta 2)
+        if: matrix.rosetta
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
+          arch -x86_64 /bin/bash scripts/self_build.sh "${{ matrix.triple }}" "target/spool" "$COIL_CHANNEL"
+          file target/spool
 
       # JavaScript actions cannot run in an Alpine job container, so the
-      # musl build runs in one by hand. coil comes from its musl archive.
-      - name: Bootstrap spool (musl / Alpine)
-        if: ${{ matrix.musl }}
+      # musl build runs in one by hand.
+      - name: Build spool (musl / Alpine)
+        if: matrix.musl
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          docker run --rm -e GITHUB_TOKEN -e COIL_CHANNEL -v "$PWD":/src -w /src alpine:3.20 sh -c '
+          docker run --rm -e GITHUB_TOKEN -e COIL_CHANNEL -e TRIPLE=${{ matrix.triple }} \
+            -v "$PWD":/src -w /src alpine:3.22 sh -c '
             set -eu
             apk add --no-cache bash build-base curl git libffi pcre2-dev tar
             git config --global --add safe.directory "*"
-            ./bootstrap.sh --channel "$COIL_CHANNEL"
-            ./target/spool --version
+            scripts/self_build.sh "$TRIPLE" target/spool "$COIL_CHANNEL"
           '
           sudo chown -R "$(id -u):$(id -g)" .
 
-      - name: Smoke check
-        if: ${{ !matrix.musl }}
-        run: ./target/spool --version
+      - uses: msys2/setup-msys2@v2
+        if: matrix.windows
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            base-devel
+            git
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-lld
+
+      - name: Build spool (Windows, MSYS2)
+        if: matrix.windows
+        shell: msys2 {0}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: scripts/self_build.sh "${{ matrix.triple }}" "target/spool.exe" "$COIL_CHANNEL"
 
       - name: Package
+        shell: bash
         run: |
           mkdir -p dist
+          exe=""; [[ "${{ matrix.triple }}" == *windows* ]] && exe=".exe"
           archive="spool-${{ matrix.triple }}.tar.gz"
-          tar -C target -czf "dist/$archive" spool
+          tar -C target -czf "dist/$archive" "spool$exe"
           # The bare executable too: download one file, run `spool setup`.
-          cp target/spool "dist/spool-${{ matrix.triple }}"
-          (cd dist && shasum -a 256 "$archive" "spool-${{ matrix.triple }}" > "$archive.sha256")
+          cp "target/spool$exe" "dist/spool-${{ matrix.triple }}$exe"
+          sum() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+          (cd dist && sum "$archive" "spool-${{ matrix.triple }}$exe" > "$archive.sha256")
+          cat "dist/$archive.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -139,6 +142,8 @@ jobs:
 
   publish:
     needs: build
+    # A dispatch on another branch only builds (to try a change to this file).
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -174,7 +179,7 @@ jobs:
           Built: $(date -u '+%Y-%m-%d %H:%M UTC')
 
           Not a stable release: the binaries and this tag are replaced on every build.
-          \`spool-<triple>\` is the spool executable itself; each archive holds the same
+          \`spool-<triple>\` (\`.exe\` on Windows) is the spool executable itself; each archive holds the same
           executable (what \`spool self-update\` takes); \`SHA256SUMS\` lists their checksums.
 
           Install: download \`spool-<triple>\` for your machine, then

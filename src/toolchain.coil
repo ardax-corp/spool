@@ -26,7 +26,8 @@ fn env_or(string key, string fallback) -> string {
 }
 
 /// `$COIL`, then `coil` on PATH, then $COIL_HOME/bin/coil (where `spool
-/// setup` puts it), then ~/.coil/bin/coil. "" when none.
+/// setup` puts it), then ~/.coil/bin/coil. `coil.exe` in those directories
+/// on Windows. "" when none.
 fn find_coil() -> string {
     let c = env_or("COIL", "");
     if c.len() > 0 {
@@ -37,17 +38,27 @@ fn find_coil() -> string {
         return on_path;
     }
     let home = env_or("COIL_HOME", "");
-    if home.len() > 0 && path_exists(join2(home, "bin/coil")) {
-        return join2(home, "bin/coil");
+    if home.len() > 0 {
+        let p = coil_in(join2(home, "bin"));
+        if p.len() > 0 {
+            return p;
+        }
     }
-    match home_dir() {
-        Result::Ok(h) => {
-            let p = join2(h, ".coil/bin/coil");
-            if path_exists(p) {
-                return p;
-            }
-        },
-        Result::Err(_) => {},
+    return match home_dir() {
+        Result::Ok(h) => coil_in(join2(h, ".coil/bin")),
+        Result::Err(_) => "",
+    };
+}
+
+/// `dir/coil`, or `dir/coil.exe` (Windows), when it exists; else "".
+fn coil_in(string dir) -> string {
+    let p = join2(dir, "coil");
+    if path_exists(p) {
+        return p;
+    }
+    let exe = p + ".exe";
+    if path_exists(exe) {
+        return exe;
     }
     return "";
 }

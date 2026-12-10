@@ -1,6 +1,6 @@
 // Path, text and validation helpers shared across modules (no env::exec).
 // String joins live here: stdlib `path` is a Path class and shadows join/dirname.
-use io::fs::exists;
+use io::fs::{exists, realpath};
 use io::fs::create_dir_all;
 use io::file::write_text;
 use io::file::read_text;
@@ -270,4 +270,37 @@ fn check_git_url(string url) -> Result<int, string> {
         );
     }
     return 0;
+}
+
+/// `p` without the `\\?\` prefix Windows gives a resolved drive path
+/// (`realpath`): coil joins `/`-separated module paths onto a root, which a
+/// verbatim path does not take. Other paths (`\\?\UNC\...` among them) are
+/// returned as they are.
+fn plain_path(string p) -> string {
+    if p.starts_with("\\\\?\\") == false || p.len() < 7 {
+        return p;
+    }
+    let rest = match p.slice(4, p.len()) {
+        Result::Ok(r) => r,
+        Result::Err(_) => p,
+    };
+    if rest.starts_with("UNC\\") {
+        return p;
+    }
+    let colon = match rest.slice(1, 3) {
+        Result::Ok(c) => c,
+        Result::Err(_) => "",
+    };
+    if colon != ":\\" {
+        return p;
+    }
+    return rest;
+}
+
+/// `io::fs::realpath`, as a plain path on Windows ([`plain_path`]).
+fn real_path(string p) -> Result<string, string> {
+    return match realpath(p) {
+        Result::Ok(r) => plain_path(r),
+        Result::Err(_) => raise "cannot resolve " + p,
+    };
 }

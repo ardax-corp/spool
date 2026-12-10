@@ -10,14 +10,14 @@
 use term::{eprintln, println};
 use text::{Searchable, Text};
 use env::{args};
-use util::{join2, ensure_dir, home_dir, lines_of, path_exists, path_dirname, trim_or};
+use util::{join2, ensure_dir, home_dir, lines_of, path_exists, path_dirname, trim_or, real_path};
 use proc::{spawn, scratch_file, sh_capture, first_line};
 use toolchain::env_or;
-use natives::{host_os, host_arch};
+use natives::{host_os, host_arch, exe_name};
 use argv::{parse_args, opt, has, strs, strs2, strs3, strs4, no_strs, positionals};
 use io::file::{read_text, write_text, read_bytes};
 use string::{format, from_bytes};
-use io::fs::{list_dir, realpath, rename, remove_dir_all, remove_file, copy, is_file};
+use io::fs::{list_dir, rename, remove_dir_all, remove_file, copy, is_file};
 use fetch::{download, fetch_text};
 use untar::{extract_tar_gz, Entry};
 use doctor::{Section, section};
@@ -28,21 +28,21 @@ fn say(string msg) {
     eprintln("spool: " + msg);
 }
 
-/// Target triple of the coil-lang release archives, or "" when there is no
-/// build for this host (macOS on Intel, musl on ARM64, Windows, anything
-/// else).
+/// Target triple of the coil-lang and spool release archives, or "" when
+/// there is no build for this host (Windows on ARM64, anything else).
 fn release_triple(string os, string arch, bool musl) -> string {
-    if os == "linux" && musl {
-        if arch == "x86_64" {
-            return "x86_64-unknown-linux-musl";
-        }
-        return "";
-    }
     if os == "linux" && (arch == "x86_64" || arch == "aarch64") {
+        if musl {
+            return arch + "-unknown-linux-musl";
+        }
         return arch + "-unknown-linux-gnu";
     }
-    if os == "macos" && arch == "aarch64" {
-        return "aarch64-apple-darwin";
+    if os == "macos" && (arch == "x86_64" || arch == "aarch64") {
+        return arch + "-apple-darwin";
+    }
+    // Git Bash or MSYS2: coil's windows-gnu toolkit.
+    if os == "windows" && arch == "x86_64" {
+        return "x86_64-pc-windows-gnu";
     }
     return "";
 }
@@ -307,7 +307,7 @@ fn self_path() -> Result<string, string> {
             }
         }
     }
-    return match realpath(me) {
+    return match real_path(me) {
         Result::Ok(p) => p,
         Result::Err(_) => raise "cannot tell where this spool is (" + me + ")",
     };
@@ -403,14 +403,14 @@ fn install_coil(string home, string channel, string have_sha, bool force) -> Res
         raise format("the %s coil release has no %s", channel, asset);
     }
     let bin = join2(home, "bin");
-    if !force && want == have_sha && path_exists(join2(bin, "coil")) {
-        say(format("coil is up to date (%s, %s)", channel, version_of(join2(bin, "coil"))));
+    if !force && want == have_sha && path_exists(join2(bin, exe_name("coil"))) {
+        say(format("coil is up to date (%s, %s)", channel, version_of(join2(bin, exe_name("coil")))));
         return (want, false);
     }
     let got = fetch_unpack(base, asset, want, format("coil (%s, %s)", channel, triple), 1)?;
     let (tmp, files) = got;
     let fresh = join2(tmp, "out");
-    let v = version_of(join2(fresh, "coil"));
+    let v = version_of(join2(fresh, exe_name("coil")));
     if v.len() == 0 {
         remove_tree(tmp);
         raise "the downloaded coil does not run on this machine";
@@ -460,7 +460,7 @@ fn swap_dir(string dir, string fresh) -> Result<int, string> {
 /// Copies this spool to `dest` (made executable), unless it already is there.
 fn place_self(string dest) -> Result<string, string> {
     let me = self_path()?;
-    let there = match realpath(dest) {
+    let there = match real_path(dest) {
         Result::Ok(p) => p,
         Result::Err(_) => "",
     };
@@ -506,7 +506,7 @@ fn update_spool(string target, string channel, string have_sha, bool force) -> R
     }
     let got = fetch_unpack(base, asset, want, format("spool (%s, %s)", channel, triple), 0)?;
     let (tmp, _) = got;
-    let fresh = join2(join2(tmp, "out"), "spool");
+    let fresh = join2(join2(tmp, "out"), exe_name("spool"));
     if !path_exists(fresh) {
         remove_tree(tmp);
         raise format("%s has no spool in it", asset);
@@ -638,7 +638,7 @@ fn completion_lines(string kind, Vec<string> files) -> Vec<string> {
 /// Rewrites the completion scripts already in $COIL_HOME/completions (after
 /// self-update: new flags, new commands). Failures only warn.
 fn refresh_completions(string home, string spool) {
-    let coil = join2(join2(home, "bin"), "coil");
+    let coil = join2(join2(home, "bin"), exe_name("coil"));
     let kinds = strs4("bash", "zsh", "fish", "powershell");
     kinds.push("elvish");
     kinds.push("nushell");
@@ -701,7 +701,7 @@ fn setup_completions(string home, string kind, string rc, bool add) -> Result<in
         }
         return 0;
     }
-    let files = match write_completions(home, kind, join2(join2(home, "bin"), "coil"), "") {
+    let files = match write_completions(home, kind, join2(join2(home, "bin"), exe_name("coil")), "") {
         Result::Ok(f) => f,
         Result::Err(e) => {
             say("warning: no completions: " + e);
@@ -765,7 +765,7 @@ fn cmd_setup(Vec<string> rest) -> Result<int, string> {
         if dir.len() == 0 {
             dir = bin;
         }
-        let placed = place_self(join2(dir, "spool"))?;
+        let placed = place_self(join2(dir, exe_name("spool")))?;
         rec.spool_path = placed;
         say("spool is at " + placed);
         if dir != bin {

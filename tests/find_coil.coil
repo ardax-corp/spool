@@ -1,0 +1,33 @@
+// spool on Windows: `spool setup` installs coil as `coil.exe`, and
+// `spool build` must find it there (COIL_HOME/bin, ~/.coil/bin).
+use tests::assert;
+use toolchain::coil_in;
+use util::{join2, ensure_dir};
+use env::cwd;
+use io::file::write_text;
+
+fn here() -> Result<string, string> {
+    return match cwd() {
+        Result::Ok(d) => d,
+        Result::Err(_) => raise "no cwd",
+    };
+}
+
+fn bin_with(string tag, string file) -> Result<string, string> {
+    let dir = join2(here()?, "scratch/find_coil/" + tag);
+    ensure_dir(dir)?;
+    match write_text(join2(dir, file), "") {
+        Result::Ok(_) => {},
+        Result::Err(_) => raise "cannot write " + file,
+    }
+    return dir;
+}
+
+test("coil in a bin directory, as coil or as coil.exe") {
+    let unix = bin_with("unix", "coil")?;
+    assert!(coil_in(unix) == join2(unix, "coil"));
+    let win = bin_with("windows", "coil.exe")?;
+    assert!(coil_in(win) == join2(win, "coil.exe"));
+    let none = bin_with("none", "other")?;
+    assert!(coil_in(none) == "");
+}

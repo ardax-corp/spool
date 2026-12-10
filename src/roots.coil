@@ -12,11 +12,11 @@
 //
 // dep_checkouts maps the links back to each checkout, whose own coil.toml
 // `[ffi]` paths resolve against it (spool#38).
-use io::fs::{is_dir, is_symlink, remove_file, symlink, list_dir, realpath};
+use io::fs::{is_dir, is_symlink, remove_file, symlink, list_dir};
 use collections::sort;
 use text::{Searchable, Text};
 use string::format;
-use util::{join2, ensure_dir, path_exists, path_dirname, tsv_field, vec_has, check_pkg_name, source_stem, source_file};
+use util::{join2, ensure_dir, path_exists, path_dirname, tsv_field, vec_has, check_pkg_name, source_stem, source_file, real_path};
 
 fn spool_deps_dir(string project_root) -> string {
     return join2(project_root, ".spool/deps");
@@ -132,7 +132,7 @@ fn dep_module_roots(string project_root) -> Vec<string> {
         if dir == false {
             continue;
         }
-        match realpath(p) {
+        match real_path(p) {
             Result::Ok(r) => {
                 out.push(r);
             },
@@ -183,7 +183,7 @@ fn dep_checkouts(string project_root) -> Vec<string> {
         if dir == false {
             continue;
         }
-        match realpath(p) {
+        match real_path(p) {
             Result::Ok(r) => {
                 out.push(name + "\t" + checkout_of_target(r));
             },
