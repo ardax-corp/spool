@@ -52,9 +52,16 @@ That is the whole install. `spool setup`:
   `coil-fmt`, `coil-test`, `coil-lsp`, …), swapped in only once complete;
 - copies itself to `~/.coil/bin/spool` (`--bin-dir DIR` puts it elsewhere,
   `--coil-only` skips it);
+- installs [wire](https://github.com/ardax-corp/wire), the build tool, as
+  `~/.coil/bin/wire` from wire's release on the same channel (stable, then
+  edge, when wire has no release there; a coil tag wire does not have falls
+  back the same way), checked against wire's `SHA256SUMS`. A failure only
+  warns. `--no-wire` (or `--coil-only`) skips it, `--wire-only` installs
+  just wire;
 - with `--path`, adds `~/.coil/bin` to `PATH` in your shell's start-up
   file; without it, prints the line to add, in your shell's syntax;
-- writes tab-completion scripts for `coil` and `spool` into
+- writes tab-completion scripts for `coil`, `spool` and (bash, zsh, fish)
+  `wire` into
   `~/.coil/completions`, and with `--completions` loads them from the same
   start-up file; without it, prints the lines to add.
 
@@ -86,14 +93,16 @@ reader): no `curl`, `tar` or `sha256sum` needed. Without `--channel` (or
 `COIL_CHANNEL`), `stable` falls back to `edge` with a note while coil-lang
 has no tagged release; an explicit `--channel stable` does not.
 `COIL_HOME=DIR` installs into `DIR` instead (spool finds coil there while
-`COIL_HOME` is set); `COIL_LANG_URL` and `SPOOL_URL` point at other
+`COIL_HOME` is set); `COIL_LANG_URL`, `SPOOL_URL` and `WIRE_URL` point at other
 repositories. It does not install a stdlib: projects declare their own (an
 old `~/.coil/stdlib` is unused and can be deleted).
 
 **Updating.** `spool self-update` brings coil and spool to the newest build
 of the channel setup used (kept in `~/.coil/install.toml`; `--channel`
 switches it). It checks the release's `SHA256SUMS` first and downloads only
-what changed; `--coil-only` / `--spool-only` limit it, `--force` reinstalls.
+what changed; `--coil-only` / `--spool-only` / `--wire-only` limit it,
+`--no-wire` leaves wire alone, `--force` reinstalls. wire is updated with
+the rest once setup installed it.
 spool replaces its own executable in place.
 
 **Checking.** `spool doctor` shows the toolchain, system, install, shell

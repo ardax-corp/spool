@@ -187,18 +187,22 @@ fn spool_spec() -> string {
     s.cmd("allow-comptime", "Give a dependency the compile-time grants it asks for");
     s.arg("allow-comptime", "NAME", "", false, "Package name");
 
-    s.cmd("setup", "Install coil, and this spool, into ~/.coil/bin");
+    s.cmd("setup", "Install coil, this spool and wire into ~/.coil/bin");
     s.valued("setup", "channel", "", "CHANNEL", "values:stable,edge", "Release channel or tag");
     s.valued("setup", "bin-dir", "", "DIR", "dir", "Where to put spool");
     s.valued("setup", "shell", "", "SHELL", "values:bash,zsh,fish,nushell,elvish,powershell,tcsh,sh", "Set up this shell instead of $SHELL's");
     s.switch("setup", "path", "", "Add the bin directory to PATH in your shell's start-up file");
     s.switch("setup", "completions", "", "Load coil and spool completions in your shell's start-up file");
     s.switch("setup", "coil-only", "", "Install coil only");
+    s.switch("setup", "wire-only", "", "Install or update wire, the build tool, only");
+    s.switch("setup", "no-wire", "", "Do not install wire");
     s.switch("setup", "force", "", "Reinstall even when up to date");
-    s.cmd("self-update", "Update coil and spool to their newest build");
+    s.cmd("self-update", "Update coil, spool and wire to their newest build");
     s.valued("self-update", "channel", "", "CHANNEL", "values:stable,edge", "Release channel or tag");
     s.switch("self-update", "coil-only", "", "Update coil only");
     s.switch("self-update", "spool-only", "", "Update spool only");
+    s.switch("self-update", "wire-only", "", "Install or update wire only");
+    s.switch("self-update", "no-wire", "", "Leave wire as it is");
     s.switch("self-update", "force", "", "Reinstall even when up to date");
     s.cmd("target", "Link kits for cross builds");
     s.cmd("target add", "Install link kits from coil's release");
