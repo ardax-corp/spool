@@ -4,8 +4,9 @@ use manifest::{
     make_git_dep, format_dep_line, deps_has_name, package_name_parse, package_coil_parse,
     package_include_parse, scripts_parse, scripts_path_of, script_rel_ok, dep_rev, dep_req,
     deps_remove_line, manifest_validate, ffi_natives_parse, native_sha256, native_url,
+    doc_flags, doc_switch,
 };
-use text::{Searchable};
+use text::{Joined, Searchable};
 
 test("parse git dependency inline table") {
     let body = "[dependencies]
@@ -345,4 +346,50 @@ foo = { git = \"https://example/foo.git\", version = \"^1.0\", rev = \"main\" }
 test("format_dep_line writes version = latest (#32)") {
     let line = format_dep_line(make_git_dep("msgpack", "https://x/msgpack.git", "latest"))?;
     assert!(line == "msgpack = { git = \"https://x/msgpack.git\", version = \"latest\" }");
+}
+
+test("[doc] table becomes coil doc flags") {
+    let body = "[package]
+name = \"geo\"
+
+[doc]
+dir = \"out/doc\"
+format = \"markdown\"
+css = [\"a.css\", \"b.css\"]
+clean = true
+deps = false
+
+[doc.vars]
+accent = \"#7c3aed\"
+width = 72
+";
+    manifest_validate(body)?;
+    let none: Vec<string> = Vec::new();
+    let flags = doc_flags(body, none)?;
+    assert!(
+        flags.join(" ") == "--out out/doc --format markdown --css a.css --css b.css --clean --var accent=#7c3aed --var width=72",
+    );
+    assert!(doc_switch(body, "deps", true)? == false);
+    assert!(doc_switch(body, "builtins", true)?);
+}
+
+test("[doc] options given on the command line win") {
+    let body = "[doc]
+dir = \"out/doc\"
+format = \"markdown\"
+title = \"Geo\"
+";
+    let args: Vec<string> = Vec::new();
+    args.push("-o");
+    args.push("elsewhere");
+    args.push("--format=html");
+    let flags = doc_flags(body, args)?;
+    assert!(flags.join(" ") == "--title Geo");
+}
+
+test("no [doc] table means no flags") {
+    let none: Vec<string> = Vec::new();
+    let flags = doc_flags("[package]\nname = \"geo\"\n", none)?;
+    assert!(flags.len() == 0);
+    assert!(doc_switch("", "deps", true)?);
 }
