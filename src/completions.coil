@@ -128,6 +128,14 @@ fn spool_spec() -> string {
     s.switch("run", "jit", "", "Package the JIT runner");
     s.switch("run", "native", "", "Link a native executable (the default)");
     s.cmd("check", "Compile without packaging");
+    s.cmd("flags", "Print the flags spool gives coil for this project");
+    s.switch("flags", "json", "", "As JSON, with the project's root, entry and kind");
+    s.valued("flags", "for", "", "PURPOSE", "values:build,test,run,check", "For this command (default: build)");
+    s.valued("flags", "target", "", "TRIPLE", cross_targets(), "For another OS/CPU");
+    s.switch("flags", "jit", "", "As for a JIT runner build");
+    s.switch("flags", "native", "", "As for a native build (the default)");
+    s.cmd("wire", "Run wire, the build tool for wire.toml recipes");
+    s.arg("wire", "ARGS", "", true, "Recipes and wire flags");
     s.cmd("clean", "Remove target/");
     s.switch("clean", "all", "", "Also remove .spool/");
 

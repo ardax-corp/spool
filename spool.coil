@@ -1,5 +1,5 @@
 // spool — Coil project and dependency manager (standalone; build with bootstrap.sh).
-use env::{args, var, cwd, exit};
+use env::{args, var, cwd, exit, set_var};
 use term::{println, eprintln, print};
 use io::fs::remove_dir_all;
 use string::format;
@@ -23,7 +23,7 @@ use tags::{parse_ls_remote, ls_remote_tag_names};
 use semver::has_version_tag;
 use setup::{cmd_setup, cmd_self_update, install_section, shell_section, self_path, read_record, coil_home};
 use completions::{spool_spec, render_with_coil, completion_shell_name, completion_shells};
-use doctor::{Section, section, healthy, render_plain, render_json, render_panels};
+use doctor::{Section, section, healthy, render_plain, render_json, render_panels, json_str};
 use cli::term::{stdout_is_tty, columns};
 use cli::color::{color_level_from_env};
 use cachegc::{cache_gc, register_project};
@@ -47,6 +47,9 @@ Project:
   run [-O LEVEL] [--jit | --native] [-- ARGS...]
                                     build, then run target/<name> ARGS
   check                             compile without packaging
+  flags [--json] [--for build|test|run|check] [--target TRIPLE]
+                                    the flags spool gives coil for this project
+  wire [RECIPE...] [FLAGS...]       run wire, the build tool for wire.toml recipes
   clean [--all]                     remove target/ (--all: also .spool/)
 
 Language tools (flags go to coil unchanged; see `spool <cmd> --help`):
@@ -111,7 +114,7 @@ Lifecycle flags (install/add/update/remove):
   --enable-scripts    run [scripts] and allowlisted include-hooks
   --ignore-scripts    never run hooks (wins over --enable-scripts)
 
-Environment: COIL, COIL_HOME, COIL_STDLIB_REPO, XDG_CACHE_HOME, SPOOL_PROJECT,
+Environment: COIL, COIL_HOME, WIRE, COIL_STDLIB_REPO, XDG_CACHE_HOME, SPOOL_PROJECT,
              SPOOL_IGNORE_SCRIPTS=0
 Downloads:   HTTPS_PROXY / NO_PROXY, SPOOL_CA_FILE (extra CA bundle),
              SPOOL_DOWNLOAD_JOBS (parallel parts, default 4), SPOOL_PROGRESS=0,
@@ -1317,6 +1320,113 @@ fn cmd_cache(Vec<string> rest) -> Result<int, string> {
     raise "usage: " + usage;
 }
 
+// ---- wire -------------------------------------------------------------------
+// `wire` (ardax-corp/wire) builds multi-step projects from a wire.toml. It
+// asks spool for the coil flags of the project (`spool flags --json`) and
+// `spool wire` runs it with SPOOL set to this spool.
+
+fn json_list(Vec<string> xs) -> string {
+    let parts: Vec<string> = Vec::new();
+    let i = 0;
+    while i < xs.len() {
+        parts.push(json_str(xs[i]));
+        i = i + 1;
+    }
+    return "[" + parts.join(",") + "]";
+}
+
+/// `spool flags [--json] [--for build|test|run|check] [--target TRIPLE]
+/// [--jit | --native]`: the flags spool gives coil for this project, so
+/// another tool (wire) can run coil the way spool does. `flags` holds the
+/// module roots and grants every compiling command takes; with `--for
+/// build`, `package` holds what `coil package` takes on top of them.
+fn cmd_flags(Vec<string> rest) -> Result<int, string> {
+    let p = parse_args(rest, strs2("--for", "--target"), strs3("--json", "--jit", "--native"))?;
+    at_most(positionals(p), 0, "spool flags [--json] [--for build|test|run|check] [--target TRIPLE] [--jit | --native]")?;
+    let purpose = opt(p, "--for");
+    if purpose.len() == 0 {
+        purpose = "build";
+    }
+    if purpose != "build" && purpose != "test" && purpose != "run" && purpose != "check" {
+        raise format("--for `%s`: expected build, test, run or check", purpose);
+    }
+    let root = find_project()?;
+    ensure_installed(root)?;
+    let flags = compile_flags(root)?;
+    let package: Vec<string> = Vec::new();
+    let triple = "";
+    if opt(p, "--target").len() > 0 {
+        triple = resolve_triple(opt(p, "--target"))?;
+    }
+    let kind = build_kind(root)?;
+    let mode = "";
+    if purpose == "build" {
+        if kind == "app" {
+            mode = package_mode(root, mode_flag(p)?)?;
+            package = push_all(package, target_flags(triple));
+            package = push_all(package, package_native_flags(root, mode)?);
+            package = push_all(package, package_link_flags(root, mode, link_triple(triple))?);
+        } else if kind == "lib" {
+            package = push_all(package, target_flags(triple));
+            package.push("--emit");
+            package.push("lib");
+        }
+    }
+    let entry = entry_of(root)?;
+    if has(p, "--json") {
+        let fields: Vec<string> = Vec::new();
+        fields.push("\"spool\":" + json_str(spool_version()));
+        fields.push("\"coil\":" + json_str(find_coil()));
+        fields.push("\"root\":" + json_str(root));
+        fields.push("\"name\":" + json_str(project_name(root)));
+        fields.push("\"kind\":" + json_str(kind));
+        fields.push("\"mode\":" + json_str(mode));
+        fields.push("\"entry\":" + json_str(entry));
+        fields.push("\"for\":" + json_str(purpose));
+        fields.push("\"target\":" + json_str(triple));
+        fields.push("\"flags\":" + json_list(flags));
+        fields.push("\"package\":" + json_list(package));
+        out("{" + fields.join(",") + "}");
+        return 0;
+    }
+    out(push_all(flags, package).join(" "));
+    return 0;
+}
+
+/// The wire to run: $WIRE, else `wire` on PATH, else the one `spool setup`
+/// installed into the coil home's bin directory.
+fn find_wire() -> string {
+    let w = env_or("WIRE", "");
+    if w.len() > 0 {
+        return w;
+    }
+    let on_path = which("wire");
+    if on_path.len() > 0 {
+        return on_path;
+    }
+    if let Result::Ok(home) = coil_home() {
+        let p = join2(join2(home, "bin"), "wire" + exe_suffix(""));
+        if path_exists(p) {
+            return p;
+        }
+    }
+    return "";
+}
+
+/// `spool wire ARGS...`: run wire with ARGS, telling it which spool to ask
+/// for the project's flags.
+fn cmd_wire(Vec<string> rest) -> Result<int, string> {
+    let wire = find_wire();
+    if wire.len() == 0 {
+        raise "wire is not installed: `spool setup` installs it into ~/.coil/bin (or set WIRE)";
+    }
+    let me = self_exe();
+    if me.len() > 0 {
+        let _ = set_var("SPOOL", me);
+    }
+    return spawn(wire, tool_args(rest))?;
+}
+
 fn dispatch(string cmd, Vec<string> rest) -> Result<int, string> {
     if cmd == "help" || cmd == "--help" || cmd == "-h" {
         out(usage());
@@ -1420,6 +1530,12 @@ fn dispatch(string cmd, Vec<string> rest) -> Result<int, string> {
     }
     if cmd == "completions" {
         return cmd_completions(rest)?;
+    }
+    if cmd == "flags" {
+        return cmd_flags(rest)?;
+    }
+    if cmd == "wire" {
+        return cmd_wire(rest)?;
     }
     raise format("unknown command `%s` (see spool help)", cmd);
 }

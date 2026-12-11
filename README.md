@@ -231,6 +231,8 @@ way the library resolves them itself.
 | `run [-O LEVEL] [--jit \| --native] [-- ARGS]` | build, then exec `target/<name>` with ARGS and its exit code |
 | `check` | `coil compile` without packaging |
 | `clean [--all]` | remove `target/` (`--all`: also `.spool/`) |
+| `flags [--json] [--for build\|test\|run\|check] [--target TRIPLE]` | print the flags spool gives coil for this project (module roots, grants, and with `--for build` the `coil package` flags), for tools that run coil themselves; `--json` adds the project's root, name, kind, entry and the coil spool uses |
+| `wire [ARGS]` | run [wire](https://github.com/ardax-corp/wire), the build tool for `wire.toml` recipes (`$WIRE`, else `wire` on `PATH`, else `~/.coil/bin/wire`), with `SPOOL` set to this spool |
 | `test [PATH] [FLAGS]` | `coil test` (default `./tests`): `--coverage`, `--seed N`, `-j N`, `--fail-fast`, … |
 | `coverage [PATH] [FLAGS]` | `test --coverage`: per-file coverage table and `target/coverage/lcov.info` (`--coverage-out F`, `--coverage-per-test F`) |
 | `infect [PATH] [FLAGS]` | mutation testing (`coil mutate`): `--files GLOB`, `--operators`, `--min-score P`, `--json`, … |
