@@ -95,4 +95,17 @@ else
   echo "smoke_tools: coil lsp has no --workspace; skipping the project-root check"
 fi
 
+# spool flags: what spool gives coil, for other tools (wire).
+out="$("$SPOOL" flags --json)" || fail "flags --json"
+grep -q '"kind":"app"' <<<"$out" || fail "flags --json has no kind: $out"
+grep -q '"flags":\["--root"' <<<"$out" || fail "flags --json has no roots: $out"
+out="$("$SPOOL" flags --for test)" || fail "flags --for test"
+grep -q -- "--root" <<<"$out" || fail "flags --for test has no roots: $out"
+"$SPOOL" flags --for nope >/dev/null 2>&1 && fail "flags --for nope must fail"
+# spool wire runs $WIRE with SPOOL set to this spool.
+printf '#!/bin/sh\necho "wire $* spool=$SPOOL"\n' > "$BASE/fake-wire"
+chmod +x "$BASE/fake-wire"
+out="$(WIRE="$BASE/fake-wire" "$SPOOL" wire app -j 2)" || fail "spool wire"
+grep -q "wire app -j 2 spool=/" <<<"$out" || fail "spool wire did not forward: $out"
+
 echo "smoke_tools: ok"
