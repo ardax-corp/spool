@@ -1,8 +1,9 @@
 // `spool setup` and `spool self-update`: one downloaded `spool` binary
 // installs the rest. setup fetches a coil toolkit into ~/.coil/bin (or
 // $COIL_HOME), copies spool itself next to it and says how to put that on
-// PATH; self-update brings coil and spool to the newest build of their
-// channel. Archives come from the coil-lang and spool GitHub releases
+// PATH, and installs wire (the build tool) beside coil; self-update brings
+// coil, spool and wire to the newest build of their channel. Archives come
+// from the coil-lang, spool and wire GitHub releases
 // (`stable`, `edge` or a tag), must match the release's SHA256SUMS, and are
 // downloaded, checked and unpacked by spool itself (src/fetch.coil,
 // src/sha256.coil, src/untar.coil): no curl, tar or sha256sum. There is no
@@ -176,6 +177,8 @@ class Install {
     pub coil_sha256: string,
     pub spool_sha256: string,
     pub spool_path: string,
+    pub wire_channel: string,
+    pub wire_sha256: string,
 }
 
 fn record_path(string home) -> string {
@@ -202,6 +205,8 @@ fn read_record(string home) -> Install {
         record_field(body, "coil_sha256"),
         record_field(body, "spool_sha256"),
         record_field(body, "spool_path"),
+        record_field(body, "wire_channel"),
+        record_field(body, "wire_sha256"),
     );
 }
 
@@ -210,7 +215,9 @@ fn write_record(string home, Install r) -> Result<int, string> {
         format("channel = \"%s\"\n", r.channel) +
         format("coil_sha256 = \"%s\"\n", r.coil_sha256) +
         format("spool_sha256 = \"%s\"\n", r.spool_sha256) +
-        format("spool_path = \"%s\"\n", r.spool_path);
+        format("spool_path = \"%s\"\n", r.spool_path) +
+        format("wire_channel = \"%s\"\n", r.wire_channel) +
+        format("wire_sha256 = \"%s\"\n", r.wire_sha256);
     return match write_text(record_path(home), body) {
         Result::Ok(_) => 0,
         Result::Err(e) => raise format("cannot write %s: %s", record_path(home), e.show()),
@@ -523,6 +530,92 @@ fn update_spool(string target, string channel, string have_sha, bool force) -> R
     return (want, true);
 }
 
+// --- wire ----------------------------------------------------------------------
+
+fn wire_repo() -> string {
+    return env_or("WIRE_URL", "https://github.com/ardax-corp/wire");
+}
+
+/// Where setup puts wire: beside coil.
+fn wire_path(string home) -> string {
+    return join2(join2(home, "bin"), exe_name("wire"));
+}
+
+/// wire's channel for coil's `channel`: the same one when wire has a release
+/// there, else (a coil tag wire has no release for, or no stable wire yet)
+/// stable, then edge. "" when wire has no release at all.
+fn wire_channel_for(string channel) -> string {
+    let tries = strs3(channel, "stable", "edge");
+    for c in tries {
+        if has_release(release_base(wire_repo(), c)) {
+            if c != channel {
+                say(format("note: wire has no `%s` release; using its %s one", channel, c));
+            }
+            return c;
+        }
+    }
+    return "";
+}
+
+/// Installs wire, the build tool, from its release for `channel` into
+/// `home/bin` unless the installed one is already that build (`force`
+/// reinstalls). Returns wire's channel, the archive's sha256 and whether
+/// anything changed.
+fn install_wire(string home, string channel, string have_sha, bool force) -> Result<(string, string, bool), string> {
+    let wc = wire_channel_for(channel);
+    if wc.len() == 0 {
+        raise "wire has no release yet (" + wire_repo() + ")";
+    }
+    let triple = host_release_triple()?;
+    let base = release_base(wire_repo(), wc);
+    let asset = "wire-" + triple + ".tar.gz";
+    let want = listed_sum(release_sums(base, wc)?, asset);
+    if want.len() == 0 {
+        raise format("the %s wire release has no %s", wc, asset);
+    }
+    let dest = wire_path(home);
+    if !force && want == have_sha && path_exists(dest) {
+        say(format("wire is up to date (%s, %s)", wc, version_of(dest)));
+        return (wc, want, false);
+    }
+    let got = fetch_unpack(base, asset, want, format("wire (%s, %s)", wc, triple), 0)?;
+    let (tmp, _) = got;
+    let fresh = join2(join2(tmp, "out"), exe_name("wire"));
+    if !path_exists(fresh) {
+        remove_tree(tmp);
+        raise format("%s has no wire in it", asset);
+    }
+    let v = version_of(fresh);
+    if v.len() == 0 {
+        remove_tree(tmp);
+        raise "the downloaded wire does not run on this machine";
+    }
+    let done = match ensure_dir(path_dirname(dest)) {
+        Result::Ok(_) => replace_file(fresh, dest),
+        Result::Err(e) => Result::Err(e),
+    };
+    remove_tree(tmp);
+    done?;
+    say(format("installed %s in %s", v, dest));
+    return (wc, want, true);
+}
+
+/// install_wire for setup and self-update: a failure only warns, since
+/// coil and spool work without wire. Updates `rec`.
+fn try_install_wire(string home, string channel, Install rec, bool force) -> Install {
+    match install_wire(home, channel, rec.wire_sha256, force) {
+        Result::Ok(r) => {
+            let (wc, sha, _) = r;
+            rec.wire_channel = wc;
+            rec.wire_sha256 = sha;
+        },
+        Result::Err(e) => {
+            say("warning: wire not installed: " + e);
+        },
+    }
+    return rec;
+}
+
 // --- PATH and completions ----------------------------------------------------
 
 fn on_path(string dir) -> bool {
@@ -622,6 +715,20 @@ fn write_completions(string home, string kind, string coil, string spool) -> Res
             Result::Err(e) => raise format("cannot write %s: %s", file, e.show()),
         };
         files.push(file);
+    }
+    // wire writes its own (bash, zsh and fish), when setup installed it.
+    let wire = wire_path(home);
+    if (kind == "bash" || kind == "zsh" || kind == "fish") && path_exists(wire) {
+        let res = sh_capture("\"$1\" --completions \"$2\" 2>/dev/null", strs2(wire, kind))?;
+        let (code, text) = res;
+        if code == 0 && text.len() > 0 {
+            let file = completion_file(home, kind, "wire");
+            match write_text(file, text) {
+                Result::Ok(_) => 0,
+                Result::Err(e) => raise format("cannot write %s: %s", file, e.show()),
+            };
+            files.push(file);
+        }
     }
     return files;
 }
@@ -734,6 +841,8 @@ fn setup_completions(string home, string kind, string rc, bool add) -> Result<in
 fn bool_flags() -> Vec<string> {
     let v = strs4("--coil-only", "--stdlib-only", "--path", "--completions");
     v.push("--force");
+    v.push("--wire-only");
+    v.push("--no-wire");
     return v;
 }
 
@@ -744,7 +853,10 @@ fn cmd_setup(Vec<string> rest) -> Result<int, string> {
         bool_flags(),
     )?;
     if positionals(p).len() > 0 {
-        raise "usage: spool setup [--channel stable|edge|TAG] [--bin-dir DIR] [--path] [--completions] [--shell SHELL] [--coil-only] [--force]";
+        raise "usage: spool setup [--channel stable|edge|TAG] [--bin-dir DIR] [--path] [--completions] [--shell SHELL] [--coil-only | --wire-only] [--no-wire] [--force]";
+    }
+    if has(p, "--wire-only") && (has(p, "--coil-only") || has(p, "--no-wire")) {
+        raise "--wire-only excludes --coil-only and --no-wire";
     }
     if has(p, "--stdlib-only") {
         raise "there is no global stdlib any more: each project declares `stdlib` under [dependencies] (spool new adds it)";
@@ -753,10 +865,23 @@ fn cmd_setup(Vec<string> rest) -> Result<int, string> {
     let home = coil_home()?;
     ensure_dir(home)?;
     let rec = read_record(home);
+    if has(p, "--wire-only") {
+        let r = install_wire(home, channel, rec.wire_sha256, has(p, "--force"))?;
+        let (wc, sha, _) = r;
+        rec.wire_channel = wc;
+        rec.wire_sha256 = sha;
+        write_record(home, rec)?;
+        refresh_completions(home, "");
+        return 0;
+    }
     let coil = install_coil(home, channel, rec.coil_sha256, has(p, "--force"))?;
     let (coil_sha, _) = coil;
     rec.channel = channel;
     rec.coil_sha256 = coil_sha;
+    // wire beside coil, unless --coil-only or --no-wire.
+    if !has(p, "--coil-only") && !has(p, "--no-wire") {
+        rec = try_install_wire(home, channel, rec, has(p, "--force"));
+    }
     let bin = join2(home, "bin");
     // spool next to coil (or in --bin-dir), unless --coil-only.
     let dirs = strs(bin);
@@ -791,12 +916,23 @@ fn cmd_setup(Vec<string> rest) -> Result<int, string> {
 }
 
 fn cmd_self_update(Vec<string> rest) -> Result<int, string> {
-    let p = parse_args(rest, strs("--channel"), strs3("--coil-only", "--spool-only", "--force"))?;
+    let flags = strs4("--coil-only", "--spool-only", "--wire-only", "--no-wire");
+    flags.push("--force");
+    let p = parse_args(rest, strs("--channel"), flags)?;
     if positionals(p).len() > 0 {
-        raise "usage: spool self-update [--channel stable|edge|TAG] [--coil-only | --spool-only] [--force]";
+        raise "usage: spool self-update [--channel stable|edge|TAG] [--coil-only | --spool-only | --wire-only] [--no-wire] [--force]";
     }
-    if has(p, "--coil-only") && has(p, "--spool-only") {
-        raise "--coil-only and --spool-only exclude each other";
+    let only = 0;
+    for f in strs3("--coil-only", "--spool-only", "--wire-only") {
+        if has(p, f) {
+            only = only + 1;
+        }
+    }
+    if only > 1 {
+        raise "--coil-only, --spool-only and --wire-only exclude each other";
+    }
+    if has(p, "--wire-only") && has(p, "--no-wire") {
+        raise "--wire-only and --no-wire exclude each other";
     }
     let home = coil_home()?;
     let rec = read_record(home);
@@ -806,12 +942,26 @@ fn cmd_self_update(Vec<string> rest) -> Result<int, string> {
     }
     let channel = pick_channel(opt(p, "--channel"), fallback)?;
     let force = has(p, "--force");
+    if has(p, "--wire-only") {
+        let r = install_wire(home, channel, rec.wire_sha256, force)?;
+        let (wc, sha, _) = r;
+        rec.wire_channel = wc;
+        rec.wire_sha256 = sha;
+        write_record(home, rec)?;
+        refresh_completions(home, "");
+        return 0;
+    }
     rec.channel = channel;
     if !has(p, "--spool-only") {
         ensure_dir(home)?;
         let coil = install_coil(home, channel, rec.coil_sha256, force)?;
         let (sha, _) = coil;
         rec.coil_sha256 = sha;
+    }
+    // wire is updated with coil once setup installed it (or when asked).
+    let wire_too = !has(p, "--no-wire") && !has(p, "--spool-only") && !has(p, "--coil-only");
+    if wire_too && (rec.wire_sha256.len() > 0 || path_exists(wire_path(home))) {
+        rec = try_install_wire(home, channel, rec, force);
     }
     if !has(p, "--coil-only") {
         let target = self_path()?;
@@ -839,6 +989,12 @@ fn install_section(bool online) -> Result<Section, string> {
         return s;
     }
     s.ok("channel", rec.channel);
+    let wp = wire_path(home);
+    if path_exists(wp) {
+        s.ok("wire", version_of(wp) + " (" + wp + ")");
+    } else {
+        s.ok("wire", "not installed (`spool setup --wire-only` installs it)");
+    }
     if !online {
         return s;
     }
@@ -853,6 +1009,10 @@ fn install_section(bool online) -> Result<Section, string> {
     s.want("coil update", ct, cs == 0);
     let (ss, st) = update_status(spool_repo(), rec.channel, "spool-" + triple + ".tar.gz", rec.spool_sha256);
     s.want("spool update", st, ss == 0);
+    if rec.wire_channel.len() > 0 {
+        let (ws, wt) = update_status(wire_repo(), rec.wire_channel, "wire-" + triple + ".tar.gz", rec.wire_sha256);
+        s.want("wire update", wt, ws == 0);
+    }
     return s;
 }
 
