@@ -147,6 +147,10 @@ fn spool_spec() -> string {
     s.like("debug", "debug");
     s.cmd("dissect", "Dump MIR / HIR / AST of [entry].file");
     s.like("dissect", "dissect");
+    s.cmd("doc", "Documentation from /// comments (default: target/doc)");
+    s.like("doc", "doc");
+    s.switch("doc", "no-builtins", "", "Leave out the builtin modules");
+    s.switch("doc", "no-deps", "", "Leave out the stdlib and packages");
     s.cmd("lsp", "Start the language server on stdio");
     s.cmd("coil", "Run coil as-is from the project root");
     s.arg("coil", "ARGS", "", true, "Arguments for coil");
