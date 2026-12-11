@@ -4,12 +4,12 @@ use term::{println, eprintln, print};
 use io::fs::remove_dir_all;
 use string::format;
 use text::{Joined, Searchable};
-use util::{join2, path_exists, path_dirname, path_is_absolute, ensure_dir, home_dir, trim_or, check_pkg_name, check_git_url, vec_has};
+use util::{join2, path_exists, path_dirname, path_is_absolute, ensure_dir, home_dir, trim_or, check_pkg_name, check_git_url, vec_has, tsv_field};
 use argv::{parse_args, opt, has, positionals, raw_args, at_most, strs, strs2, strs3, strs4, no_strs};
 use version::spool_version;
 use proc::{run_in, spawn, sh_run, sh_capture, which};
-use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, env_or, package_native_flags, packaged_shared_rows, package_native_rows, package_mode, build_kind, coil_runtime_lib};
-use manifest::{deps_read, dep_kind, dep_name, make_git_rev_dep, make_path_dep, deps_append, deps_remove, manifest_body, section_string, package_name_read, native_name};
+use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, doc_roots, env_or, package_native_flags, packaged_shared_rows, package_native_rows, package_mode, build_kind, coil_runtime_lib};
+use manifest::{doc_flags, doc_switch, gives_flag, deps_read, dep_kind, dep_name, make_git_rev_dep, make_path_dep, deps_append, deps_remove, manifest_body, section_string, package_name_read, native_name};
 use lock::{lock_read_or_empty, lock_pkg_name, lock_add_allow_include, lock_add_allow_comptime};
 use hooks::hooks_are_off;
 use sync::{sync, snapshot, restore};
@@ -65,6 +65,11 @@ Language tools (flags go to coil unchanged; see `spool <cmd> --help`):
   fmt [--check] [PATHS...]          format sources (default: src tests)
   debug [FILE] [FLAGS...]           debugger REPL on [entry].file (--dap: IDE)
   dissect [FILE] [FLAGS...]         dump MIR / HIR / AST of [entry].file
+  doc [show NAME | search WORDS] [FLAGS...]
+                                    documentation from /// comments into target/doc
+                                    (html; -f markdown|man|json, --open), linked to the
+                                    builtins, stdlib and packages (--no-builtins,
+                                    --no-deps); [doc] in coil.toml sets the defaults
   lsp                               start the language server on stdio
   coil [ARGS...]                    run coil as-is from the project root
 
@@ -815,6 +820,113 @@ fn cmd_fmt(Vec<string> rest) -> Result<int, string> {
     return coil_in(root, argv)?;
 }
 
+/// `--root NAME=DIR` for each `name \t dir` row.
+fn doc_root_flags(Vec<string> argv, Vec<string> rows) -> Vec<string> {
+    let i = 0;
+    while i < rows.len() {
+        argv.push("--root");
+        argv.push(tsv_field(rows[i], 0) + "=" + tsv_field(rows[i], 1));
+        i = i + 1;
+    }
+    return argv;
+}
+
+/// `coil doc` for the project, from its root. A build (the default)
+/// documents the project's module root plus, so its docs link into them, the
+/// builtins (`--builtins`), the stdlib and every linked package (`--root`);
+/// `--no-builtins` and `--no-deps` (or `[doc] builtins` / `deps = false`)
+/// leave those out. coil.toml's `[doc]` table supplies options the command
+/// line does not give. `show` and `search` read the same libraries. A
+/// coil-doc.toml in the project root describes the libraries itself: spool
+/// then only forwards the flags.
+fn cmd_doc(Vec<string> rest) -> Result<int, string> {
+    let args = tool_args(rest);
+    let root = find_project()?;
+    ensure_installed(root)?;
+    let name = project_name(root);
+    let roots = doc_roots(root)?;
+    let (own, deps) = roots;
+    let named_own: Vec<string> = Vec::new();
+    let i = 0;
+    while i < own.len() {
+        named_own.push(name + "\t" + own[i]);
+        i = i + 1;
+    }
+    let argv = strs("doc");
+    let sub = "";
+    if args.len() > 0 {
+        sub = args[0];
+    }
+    if sub == "show" || sub == "search" {
+        argv.push(sub);
+        argv = doc_root_flags(argv, named_own);
+        argv = doc_root_flags(argv, deps);
+        i = 1;
+        while i < args.len() {
+            argv.push(args[i]);
+            i = i + 1;
+        }
+        return coil_in(root, argv)?;
+    }
+    if sub == "theme" || sub == "help" || path_exists(join2(root, "coil-doc.toml")) {
+        argv = push_all(argv, args);
+        return coil_in(root, argv)?;
+    }
+    let user: Vec<string> = Vec::new();
+    let no_builtins = false;
+    let no_deps = false;
+    i = 0;
+    while i < args.len() {
+        if args[i] == "--no-builtins" {
+            no_builtins = true;
+        } else if args[i] == "--no-deps" {
+            no_deps = true;
+        } else {
+            user.push(args[i]);
+        }
+        i = i + 1;
+    }
+    let body = manifest_body(join2(root, "coil.toml"))?;
+    argv = push_all(argv, doc_flags(body, user)?);
+    if gives_flag(user, "", "--name") == false {
+        argv.push("--name");
+        argv.push(name);
+    }
+    // `--builtins=`: the embedded builtins, without taking a path after it.
+    if no_builtins == false &&
+       doc_switch(body, "builtins", true)? &&
+       gives_flag(user, "", "--builtins") == false {
+        argv.push("--builtins=");
+    }
+    if no_deps == false && doc_switch(body, "deps", true)? {
+        argv = doc_root_flags(argv, deps);
+    }
+    let valued = strs4("-o", "--out", "-f", "--format");
+    valued = push_all(valued, strs4("--theme", "--templates", "--css", "--var"));
+    valued = push_all(valued, strs4("--config", "--title", "--name", "--source-url"));
+    valued = push_all(valued, strs2("--commit", "--root"));
+    if has_target(user, valued) == false {
+        if own.len() == 0 {
+            raise "nothing to document: no module root ([module].roots) exists";
+        }
+        argv.push(own[0]);
+        // coil doc takes one module root; the others are documented beside it.
+        i = 1;
+        while i < own.len() {
+            argv.push("--root");
+            argv.push(name + "-" + path_basename_of(own[i]) + "=" + own[i]);
+            i = i + 1;
+        }
+    }
+    argv = push_all(argv, user);
+    return coil_in(root, argv)?;
+}
+
+fn path_basename_of(string p) -> string {
+    let parts = p.split("/");
+    return parts[parts.len() - 1];
+}
+
 /// The language server talks over stdio, so nothing here may print to stdout.
 /// In a project (found upward from the editor's directory), dependencies are
 /// linked first and the server gets the project directory (`--workspace`)
@@ -1471,6 +1583,9 @@ fn dispatch(string cmd, Vec<string> rest) -> Result<int, string> {
     }
     if cmd == "dissect" {
         return cmd_dissect(rest)?;
+    }
+    if cmd == "doc" {
+        return cmd_doc(rest)?;
     }
     if cmd == "lsp" {
         return cmd_lsp(rest)?;

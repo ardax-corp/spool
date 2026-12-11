@@ -2,7 +2,7 @@
 use env::var;
 use string::format;
 use util::{join2, join3, path_exists, path_dirname, path_is_absolute, home_dir, trim_or, vec_has, tsv_field, source_stem, source_file};
-use roots::{dep_module_roots, dep_checkouts, checkout_module_root};
+use roots::{dep_module_roots, dep_checkouts, checkout_module_root, dep_named_roots};
 use proc::{which, sh_capture, first_line, sha256_of};
 use manifest::{manifest_body, manifest_validate, module_roots_parse, section_string, section_bool, section_strings, trusted_deps_parse, ffi_natives_parse, native_name, native_package, native_version, native_path, native_requires, native_requires_hint, native_static, native_is_static, native_trusted};
 use lock::{lock_native_parse, lock_native_pkg, lock_native_stem, lock_native_sha, lock_allow_comptime};
@@ -162,6 +162,41 @@ fn project_roots(string root) -> Result<Vec<string>, string> {
         i = i + 1;
     }
     return out;
+}
+
+/// What `spool doc` documents: the project's own module roots (absolute,
+/// `[module].roots`), then `name \t <root>` for its stdlib and each linked
+/// package, the stdlib first so the packages' docs can link to it. A
+/// project that is a stdlib (coil-stdlib itself) has no stdlib dependency.
+fn doc_roots(string root) -> Result<(Vec<string>, Vec<string>), string> {
+    let body = manifest_body(join2(root, "coil.toml"))?;
+    let rel = module_roots_parse(body)?;
+    let own: Vec<string> = Vec::new();
+    let i = 0;
+    while i < rel.len() {
+        let r = abs_under(root, rel[i]);
+        i = i + 1;
+        if path_exists(r) {
+            own.push(r);
+        }
+    }
+    let named = dep_named_roots(root);
+    let deps: Vec<string> = Vec::new();
+    i = 0;
+    while i < named.len() {
+        if is_stdlib_root(tsv_field(named[i], 1)) {
+            deps.push(named[i]);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < named.len() {
+        if vec_has(deps, named[i]) == false {
+            deps.push(named[i]);
+        }
+        i = i + 1;
+    }
+    return (own, deps);
 }
 
 /// The stdlib a project compiles against: a manifest root or a linked

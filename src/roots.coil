@@ -142,6 +142,44 @@ fn dep_module_roots(string project_root) -> Vec<string> {
     return out;
 }
 
+/// `name \t <module root>` for every `.spool/deps/<name>` directory link,
+/// sorted by name: the packages `spool doc` documents beside the project.
+/// Same links and roots as dep_module_roots, with the package names.
+fn dep_named_roots(string project_root) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    let deps = spool_deps_dir(project_root);
+    if path_exists(deps) == false {
+        return out;
+    }
+    let entries = match list_dir(deps) {
+        Result::Ok(v) => sort(v),
+        Result::Err(_) => out,
+    };
+    let i = 0;
+    while i < entries.len() {
+        let name = entries[i];
+        let p = join2(deps, name);
+        i = i + 1;
+        if source_stem(p).len() > 0 || is_link(p) == false {
+            continue;
+        }
+        let dir = match is_dir(p) {
+            Result::Ok(d) => d,
+            Result::Err(_) => false,
+        };
+        if dir == false {
+            continue;
+        }
+        match real_path(p) {
+            Result::Ok(r) => {
+                out.push(name + "\t" + r);
+            },
+            Result::Err(_) => {},
+        }
+    }
+    return out;
+}
+
 /// The checkout behind a link target: `<checkout>/src` maps back to
 /// `<checkout>` (link_dep links a checkout's src/ when it has one), anything
 /// else is the checkout itself.

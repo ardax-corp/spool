@@ -248,6 +248,7 @@ way the library resolves them itself.
 | `fmt [--check] [PATHS]` | `coil fmt` (default `src tests`) |
 | `debug [FILE] [FLAGS]` | `coil debug` on `[entry].file` (`--dap` for an IDE adapter) |
 | `dissect [FILE] [FLAGS]` | `coil dissect` of `[entry].file` (`--fn`, `--hir`, `--ast`, …) |
+| `doc [show NAME \| search WORDS] [FLAGS]` | `coil doc`: HTML (or `-f markdown\|man\|json`) from `///` comments into `target/doc`, with the builtins, the stdlib and every linked package documented beside the project so its docs link into them (`--no-builtins`, `--no-deps`); `show` / `search` read the same libraries in the terminal. `[doc]` in `coil.toml` sets the defaults (see below); a `coil-doc.toml` in the project root takes over and spool only forwards the flags |
 | `lsp` | `coil lsp` on stdio, started from the project root |
 | `coil [ARGS]` | plain `coil ARGS` from the project root (no flags added) |
 | `install [--locked] [--with-natives]` | fetch, resolve, prune and link dependencies |
@@ -272,10 +273,32 @@ Commands that compile (`build`, `run`, `check`, `test`, `infect`, `debug`,
 `dissect`) run `install` first when dependencies are declared but
 `.spool/deps` does not exist yet.
 
-`test`, `infect`, `fmt`, `debug`, `dissect` and `lsp` forward every flag to
+`test`, `infect`, `fmt`, `doc`, `debug`, `dissect` and `lsp` forward every flag to
 coil unchanged, so `spool <cmd> --help` shows coil's own options and new coil
 flags work without a spool release. spool adds the compile flags below and,
 for `debug`/`dissect`, `[entry].file` when no file is named.
+
+### Documentation
+
+`spool doc` takes its defaults from a `[doc]` table; options given on the
+command line win:
+
+```toml
+[doc]
+dir = "target/doc"        # -o
+format = "html"           # html, markdown, man, json
+theme = "doc/theme"       # a built-in theme name or a theme directory
+templates = "doc/override"
+css = ["doc/extra.css"]
+title = "Geo"
+clean = true              # empty dir first
+all = false               # also undocumented declarations
+builtins = true           # document and link the builtin modules
+deps = true               # document and link the stdlib and packages
+
+[doc.vars]                # theme variables (--var NAME=VALUE)
+accent = "#7c3aed"
+```
 
 ### Test and mutation reports
 

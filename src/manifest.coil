@@ -640,6 +640,9 @@ fn manifest_section_keys(string section) -> string {
     if section == "build" {
         return ",mode,";
     }
+    if section == "doc" {
+        return ",dir,format,theme,templates,css,title,clean,all,builtins,deps,vars,";
+    }
     return "";
 }
 
@@ -690,6 +693,128 @@ fn manifest_validate(string body) -> Result<int, string> {
     scripts_parse(body)?;
     ffi_natives_parse(body)?;
     return 0;
+}
+
+/// True when `args` give `long` (`--x`, `--x=v`) or `short` (`-x`).
+fn gives_flag(Vec<string> args, string short, string long) -> bool {
+    let i = 0;
+    while i < args.len() {
+        let a = args[i];
+        i = i + 1;
+        if a == "--" {
+            return false;
+        }
+        if a == long || a.starts_with(long + "=") || (short.len() > 0 && a == short) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// A TOML scalar as a flag value.
+fn doc_scalar(TomlValue v, string what) -> Result<string, string> {
+    if v.is_string() {
+        return v.s;
+    }
+    if v.is_bool() {
+        if v.flag {
+            return "true";
+        }
+        return "false";
+    }
+    if v.is_int() {
+        return format("%i", v.i);
+    }
+    raise format("[doc] %s must be a string, integer or bool", what);
+}
+
+/// `coil doc` flags for coil.toml's `[doc]` table (the keys of a
+/// coil-doc.toml `[output]`, plus `[doc.vars]`), leaving out every option
+/// `args` already give: the command line wins. `builtins` and `deps` are
+/// spool's (doc_switch).
+fn doc_flags(string body, Vec<string> args) -> Result<Vec<string>, string> {
+    let out: Vec<string> = Vec::new();
+    let root = decode_manifest(body)?;
+    let tab = match table_get(root, "doc") {
+        Option::None => {
+            return out;
+        },
+        Option::Some(t) => t,
+    };
+    let valued = "dir:-o:--out,format:-f:--format,theme::--theme,templates::--templates,title::--title"
+        .split(",");
+    let i = 0;
+    while i < valued.len() {
+        let spec = valued[i].split(":");
+        i = i + 1;
+        let key = spec[0];
+        if tab.has(key) == false || gives_flag(args, spec[1], spec[2]) {
+            continue;
+        }
+        let v = tab.get(key);
+        if v.is_string() == false {
+            raise format("[doc] %s must be a string", key);
+        }
+        out.push(spec[2]);
+        out.push(v.s);
+    }
+    if tab.has("css") {
+        let css = section_strings(body, "doc", "css")?;
+        let j = 0;
+        while j < css.len() {
+            out.push("--css");
+            out.push(css[j]);
+            j = j + 1;
+        }
+    }
+    let switches = strs_of("clean", "all");
+    i = 0;
+    while i < switches.len() {
+        let key = switches[i];
+        i = i + 1;
+        if section_bool(body, "doc", key)? && gives_flag(args, "", "--" + key) == false {
+            out.push("--" + key);
+        }
+    }
+    if tab.has("vars") {
+        let vars = tab.get("vars");
+        if vars.is_table() == false {
+            raise "[doc] vars must be a table";
+        }
+        let k = 0;
+        let n = vars.table_len();
+        while k < n {
+            let name = vars.key_at(k);
+            let value = doc_scalar(vars.child(k), "vars." + name)?;
+            k = k + 1;
+            out.push("--var");
+            out.push(name + "=" + value);
+        }
+    }
+    return out;
+}
+
+/// `[doc] key` as a bool, `dflt` when absent.
+fn doc_switch(string body, string key, bool dflt) -> Result<bool, string> {
+    let root = decode_manifest(body)?;
+    match table_get(root, "doc") {
+        Option::None => {
+            return dflt;
+        },
+        Option::Some(tab) => {
+            if tab.has(key) == false {
+                return dflt;
+            }
+            return section_bool(body, "doc", key)?;
+        },
+    }
+}
+
+fn strs_of(string a, string b) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    out.push(a);
+    out.push(b);
+    return out;
 }
 
 /// `[module].roots`, or `["./src"]` when absent.
