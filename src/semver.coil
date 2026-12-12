@@ -252,6 +252,14 @@ fn satisfies_caret(string requirement, SemVer version) -> Result<bool, string> {
     return satisfies_range(requirement, version)?;
 }
 
+/// Is `requirement` a version range spool can match tags against?
+fn is_version_range(string requirement) -> bool {
+    return match satisfies_range(requirement, SemVer::Ver(0, 0, 0)) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+}
+
 fn select_tag(string requirement, Vec<string> tags) -> Result<string, string> {
     let best_tag = "";
     let has_best = false;
