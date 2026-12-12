@@ -393,3 +393,31 @@ test("no [doc] table means no flags") {
     assert!(flags.len() == 0);
     assert!(doc_switch("", "deps", true)?);
 }
+
+test("a branch name as version points at rev") {
+    let body = "[dependencies]
+foo = { git = \"https://example/foo.git\", version = \"dev\" }
+";
+    match deps_parse(body) {
+        Result::Ok(_) => {
+            assert!(false);
+        },
+        Result::Err(e) => {
+            assert!(e.contains("foo"));
+            assert!(e.contains("not a version range"));
+            assert!(e.contains("rev = \"dev\""));
+        },
+    };
+}
+
+test("version ranges still parse") {
+    let body = "[dependencies]
+a = { git = \"https://example/a.git\", version = \"^1.2\" }
+b = { git = \"https://example/b.git\", version = \">=1.2, <2\" }
+c = { git = \"https://example/c.git\", version = \"*\" }
+d = { git = \"https://example/d.git\", version = \"v1.0.0\" }
+e = { git = \"https://example/e.git\", version = \"~0.3\" }
+";
+    let deps = deps_parse(body)?;
+    assert!(deps.len() == 5);
+}

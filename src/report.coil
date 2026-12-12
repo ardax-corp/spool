@@ -8,7 +8,7 @@ use manifest::{deps_read, dep_kind, dep_name, dep_path, package_name_read, packa
 use resolve::{collect, resolve_dep_path, reqs_for, latest_ref};
 use tags::{parse_ls_remote, ls_remote_tag_names};
 use semver::{select_tag, select_tag_all};
-use git::{checkout_path, ls_remote_tags, ls_remote_head, is_hex_sha};
+use git::{checkout_path, ls_remote_tags, ls_remote_head, ls_remote_ref, is_hex_sha};
 
 fn short_sha(string s) -> string {
     if s.len() <= 10 {
@@ -167,9 +167,17 @@ fn print_outdated(string root, Vec<string> packages) -> Result<int, string> {
         let p = packages[i];
         i = i + 1;
         let name = lock_pkg_name(p);
-        if lock_pkg_ref(p) == latest_ref() {
-            // latest: the locked sha against the current default-branch tip.
-            let tip = short_sha(ls_remote_head(tsv_field(p, 1))?);
+        let r = lock_pkg_ref(p);
+        if r.len() > 0 && is_hex_sha(r) == false {
+            // latest and branch pins: the locked sha against the current tip
+            // of the default branch (latest) or of the branch.
+            let full = "";
+            if r == latest_ref() {
+                full = ls_remote_head(tsv_field(p, 1))?;
+            } else {
+                full = ls_remote_ref(tsv_field(p, 1), r)?;
+            }
+            let tip = short_sha(full);
             let at = short_sha(lock_pkg_rev(p));
             if at != tip {
                 behind = behind + 1;
@@ -177,8 +185,8 @@ fn print_outdated(string root, Vec<string> packages) -> Result<int, string> {
             println(pad(name, 16) + pad(at, 12) + pad(tip, 12) + tip);
             continue;
         }
-        if lock_pkg_ref(p).len() > 0 {
-            println(pad(name, 16) + pad("@" + lock_pkg_ref(p), 12) + pad("-", 12) + "-");
+        if r.len() > 0 {
+            println(pad(name, 16) + pad("@" + short_sha(r), 12) + pad("-", 12) + "-");
             continue;
         }
         let body = ls_remote_tags(tsv_field(p, 1))?;

@@ -6,6 +6,7 @@ use io::file::write_text;
 use io::fs::exists;
 use string::format;
 use toml::{Toml, TomlValue, TomlError};
+use semver::is_version_range;
 
 fn make_git_rev_dep(string name, string git, string version, string rev) -> string {
     return "g\t" + name + "\t" + git + "\t" + version + "\t" + rev;
@@ -178,6 +179,15 @@ fn parse_dep_spec_value(string name, TomlValue value) -> Result<string, string> 
             raise format(
                 "git dependency %s: version = \"%s\" cannot be combined with rev",
                 name,
+                version,
+            );
+        }
+        if version.len() > 0 && version != "latest" && is_version_range(version) == false {
+            // A branch name is a `rev`: one spelling for pins (branch, tag, sha).
+            raise format(
+                "git dependency %s: version = \"%s\" is not a version range; to track a branch, write rev = \"%s\"",
+                name,
+                version,
                 version,
             );
         }

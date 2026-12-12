@@ -257,7 +257,7 @@ way the library resolves them itself.
 | `remove <name>` | drop the dependency, prune `coil.lock` and stale links |
 | `update [name]` | re-resolve to the newest allowed versions (moves `rev` branches and `latest`) |
 | `tree` | print the dependency graph |
-| `outdated` | locked vs newest compatible vs newest tag (`latest`: locked sha vs the current tip) |
+| `outdated` | locked vs newest compatible vs newest tag (`latest` and branch `rev`s: locked sha vs the current tip) |
 | `download [EXE] [--target TRIPLE]` | fetch FFI natives for the project (shared libraries and prebuilt static archives; `--target`: the static archives for that target) or a packaged EXE |
 | `allow-include <name>` | allow a dependency's include-hook |
 | `allow-comptime <name>` | let a dependency's compile-time code use its own `[comptime]` grants |
@@ -413,8 +413,11 @@ local = { path = "../local" }
   `>=`, `>`, `<=`, `<`, `=`, exact, `*`, and comma-joined ranges
   (`">=1.2, <2"`). Prerelease tags are never picked by a range.
 - `rev` pins a branch, tag or commit. The lock stores the resolved sha plus the
-  `ref`. `install` keeps the pin, and `update` moves a branch pin. A
-  dependency sets `version` or `rev`, not both.
+  `ref`. A branch name tracks that branch: `install` (and `install --locked`)
+  checks out the locked sha, and `update` moves it to the branch's newest
+  commit and rewrites `coil.lock`. A commit sha never moves. A dependency
+  sets `version` or `rev`, not both, and a branch name goes in `rev`:
+  `version = "dev"` is refused with a pointer to `rev = "dev"`.
 - `version = "latest"` tracks the tip of the default branch, whatever it is
   called (`git ls-remote URL HEAD`), for libraries without release tags. It
   is locked like a branch pin, with `ref = 'HEAD'` and the resolved sha:
