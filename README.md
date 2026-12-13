@@ -347,8 +347,8 @@ spool runs `coil` from the project root with:
 - `--root <checkout>/src` for each linked dependency, after the stdlib (see
   [Linking](#linking))
 - grants the manifest records: `[permissions]` (`read`, `write`, `net`,
-  `env`, `exec`, `exit` set to `true` give `--allow-<name>`, and
-  `all = true` gives `--allow-all`), the older `[env]
+  `env`, `exec`, `exit`, `libc` set to `true` give `--allow-<name>`, and
+  `all = true` gives `--allow-all`, which does not include `libc`), the older `[env]
   allow_exit/allow_ffi_exec`, `[ffi] allow` (`--allow-dload`), and `[ffi]
   search_paths` (`--ffi-search-path`). `[permissions] attach` and `[ffi]
   allow_attach` are accepted and ignored with a note: `Stream.attach` is gone,
@@ -388,8 +388,12 @@ spool runs `coil` from the project root with:
 
 A program needs a grant for each capability its `main` (or a test) can
 reach: reading or writing files, the network, environment variables,
-running programs (`exec`, for the built-in `process` module). coil names the
-missing flag when one is not granted:
+running programs (`exec`, for the built-in `process` module), and C or
+system libraries (`libc`, for `extern "c"`, `extern "CoreServices"`,
+`extern "kernel32"` blocks; they reach past every other grant, so `all`
+leaves it out). coil names the missing flag when one is not granted.
+`spool add` notes when a dependency's own `coil.toml` asks for `libc`: its
+`extern` blocks compile only once the project grants it too:
 
 ```toml
 [permissions]

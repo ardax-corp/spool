@@ -472,6 +472,40 @@ fn checkout_manifest(string checkout) -> string {
     };
 }
 
+/// The dependencies whose coil.toml grants itself `[permissions] libc`:
+/// their `extern "c"` (or system library) blocks compile only when the
+/// project grants `libc` too, which spool never does for it.
+fn deps_asking_libc(string root) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    let deps = dep_checkouts(root);
+    let i = 0;
+    while i < deps.len() {
+        let name = tsv_field(deps[i], 0);
+        let body = checkout_manifest(tsv_field(deps[i], 1));
+        i = i + 1;
+        let asks = match section_bool(body, "permissions", "libc") {
+            Result::Ok(b) => b,
+            Result::Err(_) => false,
+        };
+        if asks {
+            out.push(name);
+        }
+    }
+    return out;
+}
+
+/// Whether the project's coil.toml grants `[permissions] libc`.
+fn grants_libc(string root) -> bool {
+    let body = match manifest_body(join2(root, "coil.toml")) {
+        Result::Ok(b) => b,
+        Result::Err(_) => "",
+    };
+    return match section_bool(body, "permissions", "libc") {
+        Result::Ok(b) => b,
+        Result::Err(_) => false,
+    };
+}
+
 /// Each linked dependency's `[ffi] search_paths`, resolved against its own
 /// checkout, in dependency-name order. Only existing directories inside the
 /// checkout: an absolute or `..` path is dropped, and so is a consumer-layout
@@ -738,7 +772,9 @@ fn grant_flags(string root) -> Result<Vec<string>, string> {
     if section_bool(body, "permissions", "all")? {
         out.push("--allow-all");
     }
-    let caps = ["read", "write", "net", "env", "exec", "exit"];
+    // `libc = true` → `--allow-libc`: `extern "c"` and the system
+    // libraries (`CoreServices`, `kernel32`). Not part of `all`, as in coil.
+    let caps = ["read", "write", "net", "env", "exec", "exit", "libc"];
     let c = 0;
     while c < caps.len() {
         if section_bool(body, "permissions", caps[c])? {

@@ -8,7 +8,7 @@ use util::{join2, path_exists, path_dirname, path_is_absolute, ensure_dir, home_
 use argv::{parse_args, opt, has, positionals, raw_args, at_most, strs, strs2, strs3, strs4, no_strs};
 use version::spool_version;
 use proc::{run_in, spawn, sh_run, sh_capture, which};
-use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, doc_roots, env_or, package_native_flags, packaged_shared_rows, package_native_rows, package_mode, build_kind, coil_runtime_lib};
+use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, doc_roots, env_or, package_native_flags, packaged_shared_rows, package_native_rows, package_mode, build_kind, coil_runtime_lib, deps_asking_libc, grants_libc};
 use manifest::{doc_flags, doc_switch, gives_flag, deps_read, dep_kind, dep_name, make_git_rev_dep, make_path_dep, deps_append, deps_remove, manifest_body, section_string, package_name_read, native_name};
 use lock::{lock_read_or_empty, lock_pkg_name, lock_add_allow_include, lock_add_allow_comptime};
 use hooks::hooks_are_off;
@@ -1125,6 +1125,13 @@ fn cmd_add(Vec<string> rest) -> Result<int, string> {
         },
     }
     say("added " + name);
+    if vec_has(deps_asking_libc(root), name) && !grants_libc(root) {
+        say(
+            "note: " + name + " calls C or system libraries (`[permissions] libc = true` in its coil.toml); " +
+            "they reach past every other grant, so its `extern` blocks compile only once you add `libc = true` " +
+            "under [permissions] in your coil.toml",
+        );
+    }
     return 0;
 }
 
