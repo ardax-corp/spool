@@ -48,3 +48,16 @@ test("attach grants are ignored: Stream.attach is gone") {
     assert!(flags.contains("--allow-read"));
     assert!(flags.contains("--allow-attach") == false);
 }
+
+test("[permissions] libc is --allow-libc, and all does not include it") {
+    let proj = project(
+        "perm_libc",
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[permissions]\nlibc = true\n",
+    )?;
+    assert!((grant_flags(proj)?).join(" ").contains("--allow-libc"));
+    let all = project(
+        "perm_all_no_libc",
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[permissions]\nall = true\n",
+    )?;
+    assert!((grant_flags(all)?).join(" ").contains("--allow-libc") == false);
+}
