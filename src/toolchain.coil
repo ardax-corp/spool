@@ -762,6 +762,37 @@ fn lock_text(string root) -> string {
     };
 }
 
+/// `[memory]`: `strategy` names the program's memory strategy (`--memory`;
+/// coil refuses one that differs from `#[memory(X)]` on `fn main`), and
+/// `allow` lists the modules whose own code may use `mem::raw` or name a
+/// region's strategy (`--allow-memory=MODULE`, the modules under it too).
+fn memory_flags(string body) -> Result<Vec<string>, string> {
+    let out: Vec<string> = Vec::new();
+    let strategy = section_string(body, "memory", "strategy")?;
+    if strategy.len() > 0 {
+        out.push("--memory");
+        out.push(memory_strategy_flag(strategy)?);
+    }
+    let allow = section_strings(body, "memory", "allow")?;
+    let i = 0;
+    while i < allow.len() {
+        out.push("--allow-memory=" + allow[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// coil's `--memory` value for a strategy name as `#[memory(X)]` spells it.
+fn memory_strategy_flag(string name) -> Result<string, string> {
+    if name == "Counting" {
+        return "rc";
+    }
+    if name == "NoFree" {
+        return "none";
+    }
+    raise format("[memory] strategy must be \"Counting\" or \"NoFree\", got \"%s\"", name);
+}
+
 /// Host grants coil.toml records but coil does not apply by itself, plus the
 /// `dload` pins / trusted stems from coil.toml and coil.lock.
 fn grant_flags(string root) -> Result<Vec<string>, string> {
@@ -773,13 +804,21 @@ fn grant_flags(string root) -> Result<Vec<string>, string> {
         out.push("--allow-all");
     }
     // `libc = true` → `--allow-libc`: `extern "c"` and the system
-    // libraries (`CoreServices`, `kernel32`). Not part of `all`, as in coil.
-    let caps = ["read", "write", "net", "env", "exec", "exit", "libc"];
+    // libraries (`CoreServices`, `kernel32`); `memory = true` →
+    // `--allow-memory`: `mem::raw` and regions that name their memory
+    // strategy, in every module. Neither is part of `all`, as in coil.
+    let caps = ["read", "write", "net", "env", "exec", "exit", "libc", "memory"];
     let c = 0;
     while c < caps.len() {
         if section_bool(body, "permissions", caps[c])? {
             out.push("--allow-" + caps[c]);
         }
+        c = c + 1;
+    }
+    let memory = memory_flags(body)?;
+    c = 0;
+    while c < memory.len() {
+        out.push(memory[c]);
         c = c + 1;
     }
     if section_bool(body, "env", "allow_exit")? {

@@ -636,13 +636,16 @@ fn manifest_section_keys(string section) -> string {
         return ",file,";
     }
     if section == "permissions" {
-        return ",read,write,net,env,exec,exit,libc,attach,all,";
+        return ",read,write,net,env,exec,exit,libc,memory,attach,all,";
     }
     if section == "env" {
         return ",allow_exit,allow_ffi_exec,";
     }
     if section == "ffi" {
         return ",search_paths,allow,allow_attach,native,";
+    }
+    if section == "memory" {
+        return ",strategy,allow,";
     }
     if section == "comptime" {
         return ",read,write,env,net,cache,";
