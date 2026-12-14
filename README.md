@@ -347,12 +347,17 @@ spool runs `coil` from the project root with:
 - `--root <checkout>/src` for each linked dependency, after the stdlib (see
   [Linking](#linking))
 - grants the manifest records: `[permissions]` (`read`, `write`, `net`,
-  `env`, `exec`, `exit`, `libc` set to `true` give `--allow-<name>`, and
-  `all = true` gives `--allow-all`, which does not include `libc`), the older `[env]
+  `env`, `exec`, `exit`, `libc`, `memory` set to `true` give `--allow-<name>`, and
+  `all = true` gives `--allow-all`, which includes neither `libc` nor `memory`), the older `[env]
   allow_exit/allow_ffi_exec`, `[ffi] allow` (`--allow-dload`), and `[ffi]
   search_paths` (`--ffi-search-path`). `[permissions] attach` and `[ffi]
   allow_attach` are accepted and ignored with a note: `Stream.attach` is gone,
   and streams are `io::Read` / `io::Write` values
+- `[memory]`: `strategy = "Counting"` or `"NoFree"` gives `--memory rc` or
+  `--memory none`, the program's memory strategy (coil refuses one that
+  differs from `#[memory(X)]` on `fn main`), and each `allow` entry gives
+  `--allow-memory=MODULE`: that module and the ones under it may use
+  `mem::raw` and name a region's strategy (`#[memory(X)] region { }`)
 - `--ffi-search-path` for each linked dependency's own `[ffi] search_paths`,
   after the project's (see [Dependency natives](#dependency-natives))
 - `dload` integrity, which coil no longer reads from `coil.toml` /
