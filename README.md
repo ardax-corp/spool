@@ -335,6 +335,29 @@ and `--workspace`; with an older one spool passes what it accepts.
 
 `add` and `remove` restore `coil.toml` and `coil.lock` if the install fails.
 
+### Memory strategy
+
+With a Coil compiler that supports memory strategies, select a policy in the
+root project's `coil.toml`. A project using the built-in tracing collector
+only needs `strategy = "gc"` under `[memory]`. A project with a registered
+allocator in the `policy` module can use the following settings.
+
+```toml
+[memory]
+strategy = "policy::Batch"
+allow = ["policy"]
+```
+
+Spool forwards the selection as `--memory` when compiling a program. Use a
+built-in key (`rc`, `arena`, `gc`, `none`), a registered name such as `batch`,
+or a qualified type. Coil resolves it in each program. An explicit `--memory`
+on a forwarded command such as `spool test` takes precedence. Put allocator
+arguments on the entry point in Coil using `#[allocator(Batch, size = 4096)]`.
+
+Selection alone grants no raw memory access. Each entry in `allow` produces
+`--allow-memory=MODULE` for that module and its children. Use `"*"` only
+when every module is trusted. Dependency manifests cannot grant access.
+
 ### Compile flags
 
 spool runs `coil` from the project root with:
