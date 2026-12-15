@@ -9,7 +9,7 @@ use argv::{parse_args, opt, has, positionals, raw_args, at_most, strs, strs2, st
 use version::spool_version;
 use proc::{run_in, spawn, sh_run, sh_capture, which};
 use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, doc_roots, env_or, package_native_flags, packaged_shared_rows, package_native_rows, package_mode, build_kind, coil_runtime_lib, deps_asking_libc, grants_libc};
-use manifest::{doc_flags, doc_switch, gives_flag, deps_read, dep_kind, dep_name, make_git_rev_dep, make_path_dep, deps_append, deps_remove, manifest_body, section_string, package_name_read, native_name};
+use manifest::{memory_flags, doc_flags, doc_switch, gives_flag, deps_read, dep_kind, dep_name, make_git_rev_dep, make_path_dep, deps_append, deps_remove, manifest_body, section_string, package_name_read, native_name};
 use lock::{lock_read_or_empty, lock_pkg_name, lock_add_allow_include, lock_add_allow_comptime};
 use hooks::hooks_are_off;
 use sync::{sync, snapshot, restore};
@@ -257,6 +257,11 @@ fn push_all(Vec<string> dst, Vec<string> src) -> Vec<string> {
     return dst;
 }
 
+fn program_flags(string root, Vec<string> args) -> Result<Vec<string>, string> {
+    let body = manifest_body(join2(root, "coil.toml"))?;
+    return push_all(compile_flags(root)?, memory_flags(body, args)?);
+}
+
 /// `coil package` the project into `output`; `mode` is "native" (an AOT
 /// executable) or "jit" (the JIT runner, `--no-aot`), see package_mode.
 /// `triple` is the target ("" for the host, as before `--target`).
@@ -267,7 +272,7 @@ fn build_to(string root, string output, string opt_level, string mode, string tr
     let cross = cross_target(root, mode, triple)?;
     let argv = strs("package");
     argv = push_all(argv, target_flags(triple));
-    argv = push_all(argv, compile_flags(root)?);
+    argv = push_all(argv, program_flags(root, no_strs())?);
     argv = push_all(argv, package_native_flags(root, mode)?);
     argv = push_all(argv, package_link_flags(root, mode, link_triple(triple))?);
     if opt_level.len() > 0 {
@@ -384,7 +389,7 @@ fn build_lib(string root, string output, string opt_level, string triple) -> Res
     argv.push("--emit");
     argv.push("lib");
     argv = push_all(argv, target_flags(triple));
-    argv = push_all(argv, compile_flags(root)?);
+    argv = push_all(argv, program_flags(root, no_strs())?);
     argv = push_all(argv, package_native_flags(root, "native")?);
     let link = package_link_flags(root, "native", link_triple(triple))?;
     let host_args: Vec<string> = Vec::new();
@@ -426,7 +431,7 @@ fn build_module(string root, string output) -> Result<int, string> {
     let entry = entry_of(root)?;
     ensure_dir(path_dirname(output))?;
     let argv = strs("compile");
-    argv = push_all(argv, compile_flags(root)?);
+    argv = push_all(argv, program_flags(root, no_strs())?);
     argv.push("-o");
     argv.push(output);
     argv.push(entry);
@@ -517,7 +522,7 @@ fn cmd_check(Vec<string> rest) -> Result<int, string> {
     let dir = join2(root, "target/.check");
     ensure_dir(dir)?;
     let argv = strs("compile");
-    argv = push_all(argv, compile_flags(root)?);
+    argv = push_all(argv, program_flags(root, no_strs())?);
     argv.push("-o");
     argv.push(join2(dir, project_name(root) + ".ccoil"));
     argv.push(entry);
@@ -578,7 +583,7 @@ fn coil_tool(string sub, Vec<string> args, bool install) -> Result<int, string> 
         ensure_installed(root)?;
     }
     let argv = strs(sub);
-    argv = push_all(argv, compile_flags(root)?);
+    argv = push_all(argv, program_flags(root, args)?);
     argv = push_all(argv, args);
     return coil_in(root, argv)?;
 }
@@ -588,7 +593,7 @@ fn coil_entry_tool(string sub, Vec<string> args, Vec<string> valued) -> Result<i
     let root = find_project()?;
     ensure_installed(root)?;
     let argv = strs(sub);
-    argv = push_all(argv, compile_flags(root)?);
+    argv = push_all(argv, program_flags(root, args)?);
     argv = push_all(argv, args);
     if has_target(args, valued) == false {
         argv.push(entry_of(root)?);
@@ -599,6 +604,7 @@ fn coil_entry_tool(string sub, Vec<string> args, Vec<string> valued) -> Result<i
 /// Valued flags shared by coil's compiling subcommands.
 fn compile_valued() -> Vec<string> {
     let v = strs4("-O", "--opt-level", "--root", "--entry");
+    v.push("--memory");
     v.push("--allow-dload");
     v.push("--ffi-search-path");
     v.push("--dload-pin");
@@ -750,7 +756,7 @@ fn coil_rendered(string sub, string view, Vec<string> rest) -> Result<int, strin
     let argv = strs4(root, me, view, color);
     argv.push(coil);
     argv.push(sub);
-    argv = push_all(argv, compile_flags(root)?);
+    argv = push_all(argv, program_flags(root, coil_args)?);
     argv = push_all(argv, coil_args);
     argv.push("--json");
     // The renderer's status is the run's: it fails on a red summary, an
@@ -1471,7 +1477,7 @@ fn cmd_flags(Vec<string> rest) -> Result<int, string> {
     }
     let root = find_project()?;
     ensure_installed(root)?;
-    let flags = compile_flags(root)?;
+    let flags = program_flags(root, no_strs())?;
     let package: Vec<string> = Vec::new();
     let triple = "";
     if opt(p, "--target").len() > 0 {
