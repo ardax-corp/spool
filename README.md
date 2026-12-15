@@ -156,7 +156,7 @@ git clone https://github.com/ardax-corp/spool.git && cd spool
 ```
 
 Without a coil release for your platform (or with `--from-source`), it
-builds coil from source, which needs `cargo`, libffi and pcre2 dev files.
+builds coil from source, which needs `cargo` and pcre2 dev files.
 `spool build` makes an AOT executable, which needs coil's native runtime,
 `libcoil.a`. A release ships it beside coil (and inside it); a source build
 also builds it
@@ -176,7 +176,7 @@ A coil without it still bootstraps spool as the JIT runner (`--no-aot`).
    `coil-<triple>.tar.gz` of the chosen channel (see below), when one exists.
    When the release lists a `SHA256SUMS`, the archive is checked against it.
 3. If there is no release either, it builds coil-lang `$COIL_LANG_REF` (`main` by default) from source into
-   `.bootstrap/coil-lang` (needs `cargo`, libffi and pcre2 dev files).
+   `.bootstrap/coil-lang` (needs `cargo` and pcre2 dev files).
 4. Fetches coil-stdlib, coil-toml and coil-json (at the `rev`s
    pinned in this repo's `coil.toml`) into `.bootstrap/`. Pass `--use-siblings`
    to build against `../coil-stdlib`, `../coil-toml` and `../coil-json` instead.
