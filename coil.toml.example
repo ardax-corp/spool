@@ -59,7 +59,8 @@ roots = ["./src"]
 # --------------------------------------------------------------------------
 #
 # `strategy` is the program's memory strategy, as `#[memory(X)]` on `fn main`
-# spells it: "Counting" (`--memory rc`, the default) or "NoFree"
+# spells it: "Counting" (`--memory rc`, the default), "Arena"
+# (`--memory arena`), "MarkSweep" (`--memory gc`) or "NoFree"
 # (`--memory none`). coil refuses one that differs from `fn main`'s.
 # `allow` lists the modules (and the ones under them) that may use `mem::raw`
 # and name a region's strategy, `#[memory(X)] region { }`

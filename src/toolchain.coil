@@ -790,7 +790,16 @@ fn memory_strategy_flag(string name) -> Result<string, string> {
     if name == "NoFree" {
         return "none";
     }
-    raise format("[memory] strategy must be \"Counting\" or \"NoFree\", got \"%s\"", name);
+    if name == "Arena" {
+        return "arena";
+    }
+    if name == "MarkSweep" {
+        return "gc";
+    }
+    raise format(
+        "[memory] strategy must be \"Counting\", \"Arena\", \"MarkSweep\" or \"NoFree\", got \"%s\"",
+        name,
+    );
 }
 
 /// Host grants coil.toml records but coil does not apply by itself, plus the

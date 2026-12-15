@@ -353,8 +353,9 @@ spool runs `coil` from the project root with:
   search_paths` (`--ffi-search-path`). `[permissions] attach` and `[ffi]
   allow_attach` are accepted and ignored with a note: `Stream.attach` is gone,
   and streams are `io::Read` / `io::Write` values
-- `[memory]`: `strategy = "Counting"` or `"NoFree"` gives `--memory rc` or
-  `--memory none`, the program's memory strategy (coil refuses one that
+- `[memory]`: `strategy = "Counting"`, `"Arena"`, `"MarkSweep"` or
+  `"NoFree"` gives `--memory rc`, `arena`, `gc` or `none`, the program's
+  memory strategy (coil refuses one that
   differs from `#[memory(X)]` on `fn main`), and each `allow` entry gives
   `--allow-memory=MODULE`: that module and the ones under it may use
   `mem::raw` and name a region's strategy (`#[memory(X)] region { }`)
