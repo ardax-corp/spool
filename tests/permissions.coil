@@ -61,3 +61,53 @@ test("[permissions] libc is --allow-libc, and all does not include it") {
     )?;
     assert!((grant_flags(all)?).join(" ").contains("--allow-libc") == false);
 }
+
+test("[permissions] memory is --allow-memory, and all does not include it") {
+    let proj = project(
+        "perm_memory",
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[permissions]\nmemory = true\n",
+    )?;
+    assert!((grant_flags(proj)?).join(" ").contains("--allow-memory"));
+    let all = project(
+        "perm_all_no_memory",
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[permissions]\nall = true\n",
+    )?;
+    assert!((grant_flags(all)?).join(" ").contains("--allow-memory") == false);
+}
+
+test("[memory] strategy is --memory, allow is --allow-memory=MODULE") {
+    let proj = project(
+        "memory_strategy",
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[memory]\nstrategy = \"NoFree\"\nallow = [\"pool\", \"arena\"]\n",
+    )?;
+    let flags = (grant_flags(proj)?).join(" ");
+    assert!(flags.contains("--memory none"), flags);
+    assert!(flags.contains("--allow-memory=pool --allow-memory=arena"), flags);
+    let counting = project(
+        "memory_counting",
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[memory]\nstrategy = \"Counting\"\n",
+    )?;
+    assert!((grant_flags(counting)?).join(" ").contains("--memory rc"));
+    let arena = project(
+        "memory_arena",
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[memory]\nstrategy = \"Arena\"\n",
+    )?;
+    assert!((grant_flags(arena)?).join(" ").contains("--memory arena"));
+    let traced = project(
+        "memory_marksweep",
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[memory]\nstrategy = \"MarkSweep\"\n",
+    )?;
+    assert!((grant_flags(traced)?).join(" ").contains("--memory gc"));
+}
+
+test("[memory] strategy names a known strategy") {
+    let proj = project(
+        "memory_unknown",
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[memory]\nstrategy = \"rc\"\n",
+    )?;
+    let err = match grant_flags(proj) {
+        Result::Ok(_) => "",
+        Result::Err(e) => e,
+    };
+    assert!(err.contains("Counting"), err);
+}
