@@ -687,6 +687,9 @@ fn manifest_section_keys(string section) -> string {
     if section == "entry" {
         return ",file,";
     }
+    if section == "memory" {
+        return ",strategy,allow,";
+    }
     if section == "permissions" {
         return ",read,write,net,env,exec,exit,libc,attach,all,";
     }
@@ -751,6 +754,20 @@ fn manifest_validate(string body) -> Result<int, string> {
             }
         }
     }
+    if root.has("memory") {
+        let memory = root.get("memory");
+        if memory.has("strategy") && table_string(memory, "strategy").trim().len() == 0 {
+            raise "[memory] strategy must be a nonempty string";
+        }
+        let modules = section_strings(body, "memory", "allow")?;
+        let i = 0;
+        while i < modules.len() {
+            if modules[i].trim().len() == 0 {
+                raise "[memory] allow needs a module name or *";
+            }
+            i = i + 1;
+        }
+    }
     deps_parse(body)?;
     scripts_parse(body)?;
     ffi_natives_parse(body)?;
@@ -771,6 +788,32 @@ fn gives_flag(Vec<string> args, string short, string long) -> bool {
         }
     }
     return false;
+}
+
+/// Project policy and explicit memory grants are independent. Only the
+/// root project may grant memory access. The compiler resolves class names.
+fn memory_flags(string body, Vec<string> args) -> Result<Vec<string>, string> {
+    let out: Vec<string> = Vec::new();
+    let raw = section_string(body, "memory", "strategy")?;
+    let strategy = raw.trim();
+    if strategy.len() > 0 && gives_flag(args, "", "--memory") == false {
+        out.push("--memory");
+        out.push(strategy);
+    }
+    let modules = section_strings(body, "memory", "allow")?;
+    let i = 0;
+    while i < modules.len() {
+        let name = modules[i].trim();
+        if name == "*" {
+            out.push("--allow-memory");
+        } else if name.len() > 0 {
+            out.push("--allow-memory=" + name);
+        } else {
+            raise "[memory] allow needs a module name or *";
+        }
+        i = i + 1;
+    }
+    return out;
 }
 
 /// A TOML scalar as a flag value.
