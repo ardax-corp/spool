@@ -4,7 +4,7 @@ use string::format;
 use util::{join2, join3, path_exists, path_dirname, path_is_absolute, home_dir, trim_or, vec_has, tsv_field, source_stem, source_file};
 use roots::{dep_module_roots, dep_checkouts, checkout_module_root, dep_named_roots};
 use proc::{which, sh_capture, first_line, sha256_of};
-use manifest::{manifest_body, manifest_validate, module_roots_parse, section_string, section_bool, section_strings, trusted_deps_parse, ffi_natives_parse, native_name, native_package, native_version, native_path, native_requires, native_requires_hint, native_static, native_is_static, native_trusted};
+use manifest::{manifest_body, manifest_validate, module_roots_parse, dep_prefixes_parse, section_string, section_bool, section_strings, trusted_deps_parse, ffi_natives_parse, native_name, native_package, native_version, native_path, native_requires, native_requires_hint, native_static, native_is_static, native_trusted};
 use lock::{lock_native_parse, lock_native_pkg, lock_native_stem, lock_native_sha, lock_allow_comptime};
 use config::config_path;
 use io::file::read_text;
@@ -938,9 +938,15 @@ fn comptime_flags(string root, string body) -> Result<Vec<string>, string> {
             continue;
         }
         let modules = dep_top_modules(checkout);
+        // A package the project imports under a prefix has its modules
+        // named with it (`stdlib::io`).
+        let prefix = project_prefix(root, name);
+        if prefix.len() > 0 {
+            prefix = prefix + "::";
+        }
         let m = 0;
         while m < modules.len() {
-            let scoped = comptime_grants(dep_body, checkout, modules[m] + "=")?;
+            let scoped = comptime_grants(dep_body, checkout, prefix + modules[m] + "=")?;
             m = m + 1;
             let j = 0;
             while j < scoped.len() {
@@ -952,16 +958,133 @@ fn comptime_flags(string root, string body) -> Result<Vec<string>, string> {
     return out;
 }
 
-/// `--root <dir>` pairs plus grant flags, ready to append to a coil subcommand.
-fn compile_flags(string root) -> Result<Vec<string>, string> {
-    let roots = project_roots(root)?;
-    let out: Vec<string> = Vec::new();
+/// The prefix row (`name \t prefix`) of `name` in `rows`, or "".
+fn prefix_of(Vec<string> rows, string name) -> string {
     let i = 0;
-    while i < roots.len() {
-        out.push("--root");
-        out.push(roots[i]);
+    while i < rows.len() {
+        if tsv_field(rows[i], 0) == name {
+            return tsv_field(rows[i], 1);
+        }
         i = i + 1;
     }
+    return "";
+}
+
+/// `NAME` or `NAME:PREFIX`, as `coil --dep` takes it.
+fn dep_spec(string name, string prefix) -> string {
+    if prefix.len() > 0 {
+        return name + ":" + prefix;
+    }
+    return name;
+}
+
+/// The prefix the project imports dependency `name` under, or "".
+fn project_prefix(string root, string name) -> string {
+    let body = match manifest_body(join2(root, "coil.toml")) {
+        Result::Ok(b) => b,
+        Result::Err(_) => {
+            return "";
+        },
+    };
+    return match dep_prefixes_parse(body) {
+        Result::Ok(rows) => prefix_of(rows, name),
+        Result::Err(_) => "",
+    };
+}
+
+/// Module flags for coil. Without linked dependencies, the `--root` of each
+/// project root (project_roots). With them, every package is its own
+/// namespace: `--root` for the project's own roots, `--package name=<module
+/// root>` for each linked package, `--dep name[:prefix]` for each package the
+/// project declares, and `--dep from/name[:prefix]` for each package a
+/// package declares in its own coil.toml. Each one resolves `use` by its own
+/// prefixes, and the project sees only what it declares.
+fn module_flags(string root) -> Result<Vec<string>, string> {
+    let out: Vec<string> = Vec::new();
+    let named = dep_named_roots(root);
+    if named.len() == 0 {
+        let roots = project_roots(root)?;
+        let i = 0;
+        while i < roots.len() {
+            out.push("--root");
+            out.push(roots[i]);
+            i = i + 1;
+        }
+        return out;
+    }
+    let body = manifest_body(join2(root, "coil.toml"))?;
+    let rel = module_roots_parse(body)?;
+    let i = 0;
+    while i < rel.len() {
+        out.push("--root");
+        out.push(abs_under(root, rel[i]));
+        i = i + 1;
+    }
+    let names: Vec<string> = Vec::new();
+    i = 0;
+    while i < named.len() {
+        let name = tsv_field(named[i], 0);
+        names.push(name);
+        out.push("--package");
+        out.push(name + "=" + tsv_field(named[i], 1));
+        i = i + 1;
+    }
+    let own = dep_prefixes_parse(body)?;
+    i = 0;
+    while i < own.len() {
+        let name = tsv_field(own[i], 0);
+        if vec_has(names, name) {
+            out.push("--dep");
+            out.push(dep_spec(name, tsv_field(own[i], 1)));
+        }
+        i = i + 1;
+    }
+    let checkouts = dep_checkouts(root);
+    i = 0;
+    while i < checkouts.len() {
+        let from = tsv_field(checkouts[i], 0);
+        let manifest = join2(tsv_field(checkouts[i], 1), "coil.toml");
+        i = i + 1;
+        if path_exists(manifest) == false {
+            continue;
+        }
+        let rows = dep_prefixes_parse(manifest_body(manifest)?)?;
+        let j = 0;
+        while j < rows.len() {
+            let name = tsv_field(rows[j], 0);
+            j = j + 1;
+            if name != from && vec_has(names, name) {
+                out.push("--dep");
+                out.push(from + "/" + dep_spec(name, tsv_field(rows[j - 1], 1)));
+            }
+        }
+    }
+    return out;
+}
+
+/// The `--dep [from/]name:prefix` flags of module_flags: what `coil doc`
+/// needs to link a prefixed dependency (`--root name=dir` names the
+/// libraries the same way). With `project_only`, only the project's own.
+fn doc_dep_flags(string root, bool project_only) -> Result<Vec<string>, string> {
+    let flags = module_flags(root)?;
+    let out: Vec<string> = Vec::new();
+    let i = 0;
+    while i + 1 < flags.len() {
+        let spec = flags[i + 1];
+        if flags[i] == "--dep" && spec.contains(":") && (project_only == false || spec.contains("/") == false) {
+            out.push("--dep");
+            out.push(spec);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Module flags (module_flags) plus grant flags, ready to append to a coil
+/// subcommand.
+fn compile_flags(string root) -> Result<Vec<string>, string> {
+    let out = module_flags(root)?;
+    let i = 0;
     let grants = grant_flags(root)?;
     i = 0;
     while i < grants.len() {

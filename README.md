@@ -300,6 +300,11 @@ deps = true               # document and link the stdlib and packages
 accent = "#7c3aed"
 ```
 
+Each library is documented under its own names. A dependency imported under
+a `prefix` is passed as `--dep [<from>/]<name>:<prefix>`, so the docs that
+import it link `<prefix>::module` into it; `spool doc show <prefix>::…`
+finds its items under the prefix.
+
 ### Test and mutation reports
 
 `test` and `infect` run coil with `--json` and render its event stream
@@ -363,12 +368,16 @@ when every module is trusted. Dependency manifests cannot grant access.
 spool runs `coil` from the project root with:
 
 - `--root` for each `[module].roots` entry (default `./src`)
-- `--root .spool/deps` when dependencies are linked
-- `--root <stdlib>`: a manifest root that already is a stdlib (coil-stdlib
-  itself), else the project's `stdlib` dependency (see [The stdlib](#the-stdlib)).
-  A project without one compiles with no stdlib, and spool warns
-- `--root <checkout>/src` for each linked dependency, after the stdlib (see
-  [Linking](#linking))
+- with linked dependencies, each one as a package of its own:
+  `--package <name>=<checkout>/src`, `--dep <name>[:<prefix>]` for each of the
+  project's `[dependencies]`, and `--dep <from>/<name>[:<prefix>]` for each
+  dependency a package lists in its own `coil.toml`. The project sees only the
+  dependencies it lists, a prefixed one as `use <prefix>::module`; each
+  package resolves `use` with its own prefixes (see
+  [Modules](https://github.com/ardax-corp/coil-website/blob/main/src/content/docs/language/modules.md#packages))
+- without linked dependencies, `--root <stdlib>` when a manifest root is a
+  stdlib (coil-stdlib itself). A project without a stdlib compiles with none,
+  and spool warns
 - grants the manifest records: `[permissions]` (`read`, `write`, `net`,
   `env`, `exec`, `exit`, `libc` set to `true` give `--allow-<name>`, and
   `all = true` gives `--allow-all`, which does not include `libc`), the older `[env]
@@ -460,6 +469,9 @@ local = { path = "../local" }
 - `trusted = true` lets that dependency's `dload` stems skip the sha256 pin
   (`--dload-trusted`, see [Compile flags](#compile-flags)). The stem still
   needs `[ffi] allow`.
+- `prefix = "NAME"` (one identifier) imports that dependency's modules under
+  `NAME`: `use NAME::io::sync`. The prefix is the project's alone; libraries
+  that use the same dependency keep their own spelling and share its types.
 
 Resolution walks the reachable graph: the project, its path deps, and every
 locked checkout's `coil.toml`. Compatible requirements unify. Incompatible

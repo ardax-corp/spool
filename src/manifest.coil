@@ -4,7 +4,7 @@ use text::{Joined, Searchable, Text};
 use io::file::read_text;
 use io::file::write_text;
 use io::fs::exists;
-use string::format;
+use string::{format, to_bytes};
 use toml::{Toml, TomlValue, TomlError};
 use semver::is_version_range;
 
@@ -147,6 +147,12 @@ fn parse_dep_spec_value(string name, TomlValue value) -> Result<string, string> 
             }
             continue;
         }
+        if k == "prefix" {
+            if v.is_string() == false || is_prefix_name(v.s) == false {
+                raise format("dependency %s: prefix must be one identifier, such as \"%s\"", name, name);
+            }
+            continue;
+        }
         if v.is_string() == false {
             raise format("dependency %s key %s must be a string", name, k);
         }
@@ -200,6 +206,52 @@ fn parse_dep_spec_value(string name, TomlValue value) -> Result<string, string> 
         return make_path_dep(name, path);
     }
     raise "dependency needs git+version or path";
+}
+
+/// A namespace prefix: one identifier (`stdlib`, `std_v2`).
+fn is_prefix_name(string s) -> bool {
+    let b = to_bytes(s);
+    if b.len() == 0 {
+        return false;
+    }
+    let i = 0;
+    while i < b.len() {
+        let c = b[i] as int;
+        let alpha = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95;
+        let digit = c >= 48 && c <= 57;
+        if alpha == false && (digit == false || i == 0) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// `name \t prefix` for every dependency in coil.toml (`prefix` is "" when
+/// the dependency has none): `use prefix::module` imports from it.
+fn dep_prefixes_parse(string body) -> Result<Vec<string>, string> {
+    let root = decode_manifest(body)?;
+    let out: Vec<string> = Vec::new();
+    match table_get(root, "dependencies") {
+        Option::None => {
+            return out;
+        },
+        Option::Some(tab) => {
+            let i = 0;
+            let n = tab.table_len();
+            while i < n {
+                let name = tab.key_at(i);
+                let spec = tab.child(i);
+                i = i + 1;
+                let prefix = "";
+                if spec.is_table() {
+                    prefix = table_string(spec, "prefix");
+                }
+                out.push(name + "\t" + prefix);
+            }
+            return out;
+        },
+    }
 }
 
 fn deps_parse(string body) -> Result<Vec<string>, string> {

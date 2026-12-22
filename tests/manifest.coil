@@ -4,7 +4,7 @@ use manifest::{
     make_git_dep, format_dep_line, deps_has_name, package_name_parse, package_coil_parse,
     package_include_parse, scripts_parse, scripts_path_of, script_rel_ok, dep_rev, dep_req,
     deps_remove_line, manifest_validate, ffi_natives_parse, native_sha256, native_url,
-    doc_flags, doc_switch,
+    doc_flags, doc_switch, dep_prefixes_parse,
 };
 use text::{Joined, Searchable};
 
@@ -420,4 +420,18 @@ e = { git = \"https://example/e.git\", version = \"~0.3\" }
 ";
     let deps = deps_parse(body)?;
     assert!(deps.len() == 5);
+}
+
+test("dependencies take a namespace prefix") {
+    let body = "[dependencies]\nstdlib = { git = \"https://x/std.git\", version = \"latest\", prefix = \"stdlib\" }\njson = { path = \"../json\" }\n";
+    let deps = deps_parse(body)?;
+    assert!(deps.len() == 2);
+    let rows = dep_prefixes_parse(body)?;
+    assert!(rows.len() == 2);
+    assert!(rows[0] == "stdlib\tstdlib");
+    assert!(rows[1] == "json\t");
+    let bad = deps_parse("[dependencies]\njson = { path = \"../json\", prefix = \"a::b\" }\n");
+    assert!(bad.is_err());
+    let empty = deps_parse("[dependencies]\njson = { path = \"../json\", prefix = \"\" }\n");
+    assert!(empty.is_err());
 }

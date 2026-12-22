@@ -1,6 +1,6 @@
 use tests::assert;
 use roots::{checkout_module_root, link_all};
-use toolchain::{project_roots, project_stdlib};
+use toolchain::{project_roots, project_stdlib, module_flags, doc_dep_flags};
 use util::{join2, ensure_dir, vec_has, path_exists};
 use env::{cwd};
 use io::file::{write_text};
@@ -141,4 +141,42 @@ test("link_all and project_stdlib take a package still on .hy") {
     // Relinking keeps one file link per package.
     link_all(proj, rows)?;
     assert!(path_exists(join2(proj, ".spool/deps/old.hy")));
+}
+
+// Dependency prefixes: each package is its own namespace (`--package`), the
+// project declares its dependencies with their prefixes (`--dep
+// name[:prefix]`) and each package declares its own (`--dep from/name`).
+test("module_flags gives each package its own namespace and prefixes") {
+    let base = join2(here()?, "scratch/roots_prefixes");
+    ensure_dir(join2(base, "std/src/io"))?;
+    ensure_dir(join2(base, "json/src"))?;
+    ensure_dir(join2(base, "proj/src"))?;
+    write_file(join2(base, "std/src/text.coil"), "fn t() -> int { return 0; }\n")?;
+    write_file(join2(base, "std/src/io/file.coil"), "fn f() -> int { return 0; }\n")?;
+    write_file(join2(base, "json/src/json.coil"), "use io::file::{f};\n")?;
+    write_file(join2(base, "json/coil.toml"), "[package]\nname = \"json\"\nversion = \"0.0.1\"\n\n[dependencies]\nstdlib = { path = \"../std\", prefix = \"std\" }\n")?;
+    write_file(
+        join2(base, "proj/coil.toml"),
+        "[package]\nname = \"proj\"\nversion = \"0.0.1\"\n\n[module]\nroots = [\"./src\"]\n\n[dependencies]\nstdlib = { path = \"../std\", prefix = \"stdlib\" }\njson = { path = \"../json\" }\n",
+    )?;
+    let proj = join2(base, "proj");
+    let rows: Vec<string> = Vec::new();
+    rows.push("json\t" + join2(base, "json"));
+    rows.push("stdlib\t" + join2(base, "std"));
+    link_all(proj, rows)?;
+    let flags = module_flags(proj)?;
+    let at = index_of(flags, "--root");
+    assert!(at >= 0 && flags[at + 1] == join2(proj, "src"));
+    // The link farm is no root any more: packages are not the project's.
+    assert!(vec_has(flags, join2(proj, ".spool/deps")) == false);
+    assert!(vec_has(flags, "json=" + join2(base, "json/src")));
+    assert!(vec_has(flags, "stdlib=" + join2(base, "std/src")));
+    assert!(vec_has(flags, "stdlib:stdlib"));
+    assert!(vec_has(flags, "json"));
+    assert!(vec_has(flags, "json/stdlib:std"));
+    // `coil doc` gets only the prefixed ones; `show` only the project's.
+    let doc = doc_dep_flags(proj, false)?;
+    assert!(doc.len() == 4 && vec_has(doc, "stdlib:stdlib") && vec_has(doc, "json/stdlib:std"));
+    let mine = doc_dep_flags(proj, true)?;
+    assert!(mine.len() == 2 && mine[1] == "stdlib:stdlib");
 }
