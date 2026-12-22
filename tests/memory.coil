@@ -1,0 +1,44 @@
+use tests::assert;
+use manifest::{manifest_validate, memory_flags};
+
+test("policy selection grants no access and respects command line overrides") {
+    let body = "[memory]\nstrategy = \"policy::Batch\"\n";
+    assert!(manifest_validate(body)? == 0);
+    let flags = memory_flags(body, [])?;
+    assert!(flags.len() == 2);
+    assert!(flags[0] == "--memory");
+    assert!(flags[1] == "policy::Batch");
+    assert!((memory_flags(body, ["--memory", "arena"])?).len() == 0);
+    assert!((memory_flags(body, ["--memory=gc"])?).len() == 0);
+    assert!((memory_flags(body, ["--", "--memory"])?).len() == 2);
+    assert!((memory_flags("", [])?).len() == 0);
+}
+
+test("only explicit memory grants are forwarded") {
+    let body = "[memory]\nstrategy = \"batch\"\nallow = [\"policy\"]\n";
+    let flags = memory_flags(body, ["--memory=rc"])?;
+    assert!(flags.len() == 1);
+    assert!(flags[0] == "--allow-memory=policy");
+    let all = memory_flags("[memory]\nallow = [\"*\"]", [])?;
+    assert!(all[0] == "--allow-memory");
+}
+
+test("invalid memory declarations fail validation") {
+    let cases = [
+        "strategy = 1",
+        "strategy = \" \"",
+        "allow = true",
+        "allow = [\"\"]",
+        "stratgey = \"gc\"",
+    ];
+    let i = 0;
+    while i < cases.len() {
+        match manifest_validate("[memory]\n" + cases[i]) {
+            Result::Ok(_) => {
+                assert!(false);
+            },
+            Result::Err(_) => {},
+        }
+        i = i + 1;
+    }
+}
