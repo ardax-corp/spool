@@ -447,8 +447,6 @@ build_coil_from_source() {
   command -v cargo >/dev/null 2>&1 \
     || die "cargo is required to build coil from source (https://rustup.rs)"
   if command -v pkg-config >/dev/null 2>&1; then
-    pkg-config --exists libffi \
-      || say "warning: libffi dev files not found (apt: libffi-dev, pacman: libffi)"
     pkg-config --exists libpcre2-8 \
       || say "warning: pcre2 dev files not found (apt: libpcre2-dev, pacman: pcre2)"
   fi
