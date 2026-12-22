@@ -8,7 +8,7 @@ use util::{join2, path_exists, path_dirname, path_is_absolute, ensure_dir, home_
 use argv::{parse_args, opt, has, positionals, raw_args, at_most, strs, strs2, strs3, strs4, no_strs};
 use version::spool_version;
 use proc::{run_in, spawn, sh_run, sh_capture, which};
-use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, doc_roots, env_or, package_native_flags, packaged_shared_rows, package_native_rows, package_mode, build_kind, coil_runtime_lib, deps_asking_libc, grants_libc};
+use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, doc_roots, doc_dep_flags, env_or, package_native_flags, packaged_shared_rows, package_native_rows, package_mode, build_kind, coil_runtime_lib, deps_asking_libc, grants_libc};
 use manifest::{doc_flags, doc_switch, gives_flag, deps_read, dep_kind, dep_name, make_git_rev_dep, make_path_dep, deps_append, deps_remove, manifest_body, section_string, package_name_read, native_name};
 use lock::{lock_read_or_empty, lock_pkg_name, lock_add_allow_include, lock_add_allow_comptime};
 use hooks::hooks_are_off;
@@ -861,6 +861,7 @@ fn cmd_doc(Vec<string> rest) -> Result<int, string> {
         argv.push(sub);
         argv = doc_root_flags(argv, named_own);
         argv = doc_root_flags(argv, deps);
+        argv = push_all(argv, doc_dep_flags(root, true)?);
         i = 1;
         while i < args.len() {
             argv.push(args[i]);
@@ -900,6 +901,8 @@ fn cmd_doc(Vec<string> rest) -> Result<int, string> {
     }
     if no_deps == false && doc_switch(body, "deps", true)? {
         argv = doc_root_flags(argv, deps);
+        // A dependency imported under a prefix is linked through it.
+        argv = push_all(argv, doc_dep_flags(root, false)?);
     }
     let valued = strs4("-o", "--out", "-f", "--format");
     valued = push_all(valued, strs4("--theme", "--templates", "--css", "--var"));

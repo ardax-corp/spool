@@ -300,6 +300,11 @@ deps = true               # document and link the stdlib and packages
 accent = "#7c3aed"
 ```
 
+Each library is documented under its own names. A dependency imported under
+a `prefix` is passed as `--dep [<from>/]<name>:<prefix>`, so the docs that
+import it link `<prefix>::module` into it; `spool doc show <prefix>::…`
+finds its items under the prefix.
+
 ### Test and mutation reports
 
 `test` and `infect` run coil with `--json` and render its event stream

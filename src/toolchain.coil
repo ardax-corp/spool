@@ -1062,6 +1062,24 @@ fn module_flags(string root) -> Result<Vec<string>, string> {
     return out;
 }
 
+/// The `--dep [from/]name:prefix` flags of module_flags: what `coil doc`
+/// needs to link a prefixed dependency (`--root name=dir` names the
+/// libraries the same way). With `project_only`, only the project's own.
+fn doc_dep_flags(string root, bool project_only) -> Result<Vec<string>, string> {
+    let flags = module_flags(root)?;
+    let out: Vec<string> = Vec::new();
+    let i = 0;
+    while i + 1 < flags.len() {
+        let spec = flags[i + 1];
+        if flags[i] == "--dep" && spec.contains(":") && (project_only == false || spec.contains("/") == false) {
+            out.push("--dep");
+            out.push(spec);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
 /// Module flags (module_flags) plus grant flags, ready to append to a coil
 /// subcommand.
 fn compile_flags(string root) -> Result<Vec<string>, string> {

@@ -1,6 +1,6 @@
 use tests::assert;
 use roots::{checkout_module_root, link_all};
-use toolchain::{project_roots, project_stdlib, module_flags};
+use toolchain::{project_roots, project_stdlib, module_flags, doc_dep_flags};
 use util::{join2, ensure_dir, vec_has, path_exists};
 use env::{cwd};
 use io::file::{write_text};
@@ -174,4 +174,9 @@ test("module_flags gives each package its own namespace and prefixes") {
     assert!(vec_has(flags, "stdlib:stdlib"));
     assert!(vec_has(flags, "json"));
     assert!(vec_has(flags, "json/stdlib:std"));
+    // `coil doc` gets only the prefixed ones; `show` only the project's.
+    let doc = doc_dep_flags(proj, false)?;
+    assert!(doc.len() == 4 && vec_has(doc, "stdlib:stdlib") && vec_has(doc, "json/stdlib:std"));
+    let mine = doc_dep_flags(proj, true)?;
+    assert!(mine.len() == 2 && mine[1] == "stdlib:stdlib");
 }
