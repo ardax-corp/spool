@@ -1282,13 +1282,13 @@ fn cmd_doctor(Vec<string> rest) -> Result<int, string> {
     let coil = find_coil();
     if coil.len() > 0 {
         tc.ok("coil", coil_version_output(coil) + "  " + coil);
-        // Native packages (spool build without --jit) link with the runtime
-        // and the host C compiler; without them coil packages the JIT runner.
+        // Native packages (spool build without --jit) link with the host C
+        // compiler, and with this library when `[build] runtime` is "rust".
         let rt = coil_runtime_lib(coil);
         if rt.len() > 0 {
             tc.ok("coil runtime", rt);
         } else {
-            tc.warn("coil runtime", "(libcoil.a beside coil, or COIL_RT_LIB; native builds need it)");
+            tc.warn("coil runtime", "(libcoil.a beside coil, or COIL_RT_LIB; `[build] runtime = \"rust\"` needs it)");
         }
         let cc = env_or("CC", "cc");
         let cc_path = which(cc);
@@ -1498,6 +1498,7 @@ fn cmd_flags(Vec<string> rest) -> Result<int, string> {
             package = push_all(package, target_flags(triple));
             package.push("--emit");
             package.push("lib");
+            package = push_all(package, package_native_flags(root, "native")?);
         }
     }
     let entry = entry_of(root)?;

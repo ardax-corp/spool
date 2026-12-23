@@ -703,7 +703,7 @@ fn manifest_section_keys(string section) -> string {
         return ",read,write,env,net,cache,";
     }
     if section == "build" {
-        return ",mode,";
+        return ",mode,runtime,";
     }
     if section == "doc" {
         return ",dir,format,theme,templates,css,title,clean,all,builtins,deps,vars,";

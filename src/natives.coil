@@ -524,17 +524,27 @@ fn cache_packaged_natives(
     return 0;
 }
 
+/// Where the OS loader finds the libraries `exe` links by name.
+fn linked_natives_dir(string exe) -> string {
+    let dir = path_dirname(exe);
+    if exe.ends_with(".exe") {
+        return dir;
+    }
+    return join2(dir, "lib");
+}
+
 /// After a native `spool build`: coil links a shared native it does not pin
-/// by name (`DT_NEEDED`, run path `$ORIGIN:$ORIGIN/lib`; the natives cache is
-/// not on the loader's path), so copy each shared row's library into `lib/`
-/// beside `exe`, where `target/<name>` finds it from any directory
-/// (spool#77). A library the exe loads by pin ignores the copy.
+/// by name (ELF run path `$ORIGIN:$ORIGIN/lib`, the same on macOS; the natives
+/// cache is not on the loader's path), so copy each shared row's library into
+/// `lib/` beside `exe`, where `target/<name>` finds it from any directory
+/// (spool#77). Windows looks only beside the executable. A library the exe
+/// loads by pin ignores the copy.
 fn place_linked_natives(
     string root,
     string exe,
     Vec<string> rows,
 ) -> Result<int, string> {
-    let dest_dir = join2(path_dirname(exe), "lib");
+    let dest_dir = linked_natives_dir(exe);
     let i = 0;
     while i < rows.len() {
         let r = rows[i];

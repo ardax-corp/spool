@@ -586,6 +586,7 @@ behind `.spool/deps/<name>`), never against the consumer:
 - a native (AOT) build also copies each shared native into `lib/` beside the
   exe (`target/lib/`): coil links an AOT exe's shared natives by name, and the
   loader looks beside the exe and in its `lib/`, not in the natives cache.
+  Windows looks only beside the exe, so there the copies go to `target/`.
   Copy `target/` as a whole to move the exe.
 
 These paths only locate files. Loading one still needs the consumer's
@@ -601,9 +602,9 @@ coil's `expected library at <checkout>/native/libtls.so`.
 
 `spool build` and `spool run` make one of two kinds of executable:
 
-- **native** (the default): `coil package` compiles the program to machine
-  code and links it with coil's runtime (`libcoil.a`, beside `coil`) using
-  the host C compiler (`cc`, or `$CC`). When the host cannot link one, coil
+- **native** (the default): `coil package` compiles the program and coil's
+  runtime to machine code and links them using the host C compiler (`cc`, or
+  `$CC`). When the host cannot link one, coil
   warns and packages the JIT runner instead. `--target` builds for another
   OS or CPU (see [Cross builds](#cross-builds)).
 - **jit**: the JIT runner with the compiled program inside (`coil package
@@ -611,7 +612,10 @@ coil's `expected library at <checkout>/native/libtls.so`.
 
 `[build] mode = "native"` or `"jit"` in `coil.toml` sets the project's mode;
 `--native` or `--jit` on `spool build` / `spool run` overrides it for one
-build. `spool doctor` reports whether the runtime and `cc` are there.
+build. `[build] runtime = "rust"` links a native build or a `lib` with coil's
+runtime library in Rust (`libcoil.a`, beside `coil`) instead of the runtime
+written in Coil. `spool doctor` reports whether that library and `cc` are
+there.
 
 ### Static natives
 
