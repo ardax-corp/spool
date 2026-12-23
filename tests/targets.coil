@@ -1,5 +1,6 @@
 use tests::assert;
 use targets::{valid_triple, release_kits, kit_field, exe_suffix, kit_status, kit_asset};
+use natives::linked_natives_dir;
 use util::{join2, ensure_dir};
 use proc::scratch_file;
 use io::file::write_text;
@@ -33,6 +34,11 @@ test("kit.toml fields") {
     assert!(kit_field(body, "coil_build_id") == "abc123");
     assert!(kit_field(body, "format") == "1");
     assert!(kit_field(body, "missing") == "");
+}
+
+test("linked libraries go where the target's loader looks") {
+    assert!(linked_natives_dir("target/app") == "target/lib");
+    assert!(linked_natives_dir("target/app.exe") == "target");
 }
 
 test("windows executables end in .exe") {
