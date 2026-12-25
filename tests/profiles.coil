@@ -1,0 +1,82 @@
+use tests::assert;
+use manifest::{manifest_validate, profile_flags, profile_names, take_profile};
+use text::{Joined, Searchable};
+
+fn flags(string body, string name) -> string {
+    return match profile_flags(body, name) {
+        Result::Ok(v) => v.join(" "),
+        Result::Err(e) => "error: " + e,
+    };
+}
+
+fn rejected(string body) -> bool {
+    return match manifest_validate(body) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+}
+
+test("a built-in profile is coil's own") {
+    assert!(flags("", "release") == "--profile release");
+    assert!(flags("", "dev") == "--profile dev");
+    assert!(flags("", "size") == "--profile size");
+    assert!(flags("", "bench").starts_with("error: unknown profile bench"));
+}
+
+test("a profile table expands to coil flags, the nearest table winning") {
+    let body = "[profile.bench]
+inherits = \"release\"
+contracts = \"all\"
+
+[profile.ci]
+inherits = \"bench\"
+debug = 2
+";
+    assert!(manifest_validate(body)? == 0);
+    assert!(flags(body, "bench") == "--profile release --contracts all");
+    assert!(flags(body, "ci") == "--profile release --contracts all -g 2");
+    let names = profile_names(body)?;
+    assert!(names.len() == 2);
+    assert!(names[0] == "bench");
+    // A table may change a built-in profile.
+    let body = "[profile.release]\ncontracts = \"off\"\n";
+    assert!(manifest_validate(body)? == 0);
+    assert!(flags(body, "release") == "--profile release --contracts off");
+}
+
+test("a broken profile table fails validation") {
+    let cases = [
+        "[profile.bench]\ncontracts = \"all\"\n",
+        "[profile.bench]\ninherits = \"fast\"\n",
+        "[profile.a]\ninherits = \"b\"\n[profile.b]\ninherits = \"a\"\n",
+        "[profile.bench]\ninherits = \"release\"\ncontracts = \"some\"\n",
+        "[profile.bench]\ninherits = \"release\"\ndebug = 3\n",
+        "[profile.bench]\ninherits = \"release\"\nopt-level = 3\n",
+        "[profile.bench]\ninherits = \"release\"\nlto = true\n",
+        "[profile]\ninherits = \"release\"\n",
+    ];
+    let i = 0;
+    while i < cases.len() {
+        assert!(rejected(cases[i]));
+        i = i + 1;
+    }
+}
+
+test("the profile flags come out of a command line") {
+    let (name, rest) = take_profile(["--release", "-v"])?;
+    assert!(name == "release");
+    assert!(rest.join(" ") == "-v");
+    let (name, rest) = take_profile(["--profile", "bench", "x.coil"])?;
+    assert!(name == "bench");
+    assert!(rest.join(" ") == "x.coil");
+    let (name, _) = take_profile(["--profile=size"])?;
+    assert!(name == "size");
+    let (name, rest) = take_profile(["--", "--release"])?;
+    assert!(name == "");
+    assert!(rest.len() == 2);
+    let both = match take_profile(["--release", "--profile", "dev"]) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    assert!(both);
+}

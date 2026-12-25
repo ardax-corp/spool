@@ -86,8 +86,10 @@ fn hook_switches(Spec s, string path) {
     s.switch(path, "ignore-scripts", "", "Never run hooks (wins over --enable-scripts)");
 }
 
-fn opt_level(Spec s, string path) {
-    s.valued(path, "opt-level", "O", "LEVEL", "values:0,1,2,3,s,g", "Optimization level");
+/// `--release` and `--profile`. coil's hidden `-O` stays out.
+fn profile_flags(Spec s, string path) {
+    s.switch(path, "release", "", "Build for shipping (the release profile)");
+    s.valued(path, "profile", "", "NAME", "values:dev,release,size", "Build profile: dev, release, size or a [profile.NAME] of coil.toml");
 }
 
 fn report_flags(Spec s, string path) {
@@ -119,12 +121,12 @@ fn spool_spec() -> string {
 
     s.cmd("build", "Package [entry].file into target/NAME");
     s.valued("build", "output", "o", "PATH", "file", "Where to write the executable");
-    opt_level(s, "build");
+    profile_flags(s, "build");
     s.switch("build", "jit", "", "Package the JIT runner");
     s.switch("build", "native", "", "Link a native executable (the default)");
     s.valued("build", "target", "", "TRIPLE", cross_targets(), "Build for another OS/CPU (see spool target)");
     s.cmd("run", "Build, then run target/NAME ARGS");
-    opt_level(s, "run");
+    profile_flags(s, "run");
     s.switch("run", "jit", "", "Package the JIT runner");
     s.switch("run", "native", "", "Link a native executable (the default)");
     s.cmd("check", "Compile without packaging");
@@ -133,6 +135,7 @@ fn spool_spec() -> string {
     s.valued("flags", "for", "", "PURPOSE", "values:build,test,run,check", "For this command (default: build)");
     s.valued("flags", "target", "", "TRIPLE", cross_targets(), "For another OS/CPU");
     s.switch("flags", "jit", "", "As for a JIT runner build");
+    profile_flags(s, "flags");
     s.switch("flags", "native", "", "As for a native build (the default)");
     s.cmd("wire", "Run wire, the build tool for wire.toml recipes");
     s.arg("wire", "ARGS", "", true, "Recipes and wire flags");
