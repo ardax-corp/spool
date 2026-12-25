@@ -9,7 +9,7 @@ use argv::{parse_args, opt, has, positionals, raw_args, at_most, strs, strs2, st
 use version::spool_version;
 use proc::{run_in, spawn, sh_run, sh_capture, which};
 use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, doc_roots, doc_dep_flags, env_or, package_native_flags, packaged_shared_rows, package_native_rows, package_mode, build_kind, coil_runtime_lib, deps_asking_libc, grants_libc};
-use manifest::{memory_flags, doc_flags, doc_switch, gives_flag, deps_read, dep_kind, dep_name, make_git_rev_dep, make_path_dep, deps_append, deps_remove, manifest_body, section_string, package_name_read, native_name};
+use manifest::{memory_flags, profile_flags, profile_names, take_profile, doc_flags, doc_switch, gives_flag, deps_read, dep_kind, dep_name, make_git_rev_dep, make_path_dep, deps_append, deps_remove, manifest_body, section_string, package_name_read, native_name};
 use lock::{lock_read_or_empty, lock_pkg_name, lock_add_allow_include, lock_add_allow_comptime};
 use hooks::hooks_are_off;
 use sync::{sync, snapshot, restore};
@@ -39,15 +39,18 @@ Project:
   new <name> [--lib] [--no-git]     create a project in ./<name>
   init [--name N] [--lib] [--no-git]
                                     create a project in the current directory
-  build [-o PATH] [-O LEVEL] [--jit | --native] [--target TRIPLE]
+  build [-o PATH] [--release | --profile NAME] [--jit | --native] [--target TRIPLE]
                                     package [entry].file into target/<name>
                                     (a native executable; --jit: the JIT runner;
                                     --target: for another OS/CPU, into
-                                    target/<triple>/<name>, see `spool target`)
-  run [-O LEVEL] [--jit | --native] [-- ARGS...]
+                                    target/<triple>/<name>, see `spool target`;
+                                    a profile: dev, release (the default),
+                                    size or a [profile.NAME] of coil.toml)
+  run [--release | --profile NAME] [--jit | --native] [-- ARGS...]
                                     build, then run target/<name> ARGS
   check                             compile without packaging
   flags [--json] [--for build|test|run|check] [--target TRIPLE]
+        [--release | --profile NAME]
                                     the flags spool gives coil for this project
   wire [RECIPE...] [FLAGS...]       run wire, the build tool for wire.toml recipes
   clean [--all]                     remove target/ (--all: also .spool/)
@@ -265,7 +268,8 @@ fn program_flags(string root, Vec<string> args) -> Result<Vec<string>, string> {
 /// `coil package` the project into `output`; `mode` is "native" (an AOT
 /// executable) or "jit" (the JIT runner, `--no-aot`), see package_mode.
 /// `triple` is the target ("" for the host, as before `--target`).
-fn build_to(string root, string output, string opt_level, string mode, string triple) -> Result<int, string> {
+/// `build_args` pick the profile (profile_args).
+fn build_to(string root, string output, Vec<string> build_args, string mode, string triple) -> Result<int, string> {
     ensure_installed(root)?;
     let entry = entry_of(root)?;
     ensure_dir(path_dirname(output))?;
@@ -275,10 +279,7 @@ fn build_to(string root, string output, string opt_level, string mode, string tr
     argv = push_all(argv, program_flags(root, no_strs())?);
     argv = push_all(argv, package_native_flags(root, mode)?);
     argv = push_all(argv, package_link_flags(root, mode, link_triple(triple))?);
-    if opt_level.len() > 0 {
-        argv.push("-O");
-        argv.push(opt_level);
-    }
+    argv = push_all(argv, build_args);
     argv.push("-o");
     argv.push(output);
     argv.push(entry);
@@ -380,7 +381,7 @@ fn cross_target(string root, string mode, string triple) -> Result<bool, string>
 /// runtime inside and its C header beside it (`coil package --emit lib`),
 /// for a host to link. Static natives go in with `--link-static`; their
 /// `link_args` belong to the host's own link, so they are printed.
-fn build_lib(string root, string output, string opt_level, string triple) -> Result<int, string> {
+fn build_lib(string root, string output, Vec<string> build_args, string triple) -> Result<int, string> {
     ensure_installed(root)?;
     let entry = entry_of(root)?;
     ensure_dir(path_dirname(output))?;
@@ -403,10 +404,7 @@ fn build_lib(string root, string output, string opt_level, string triple) -> Res
         }
         i = i + 2;
     }
-    if opt_level.len() > 0 {
-        argv.push("-O");
-        argv.push(opt_level);
-    }
+    argv = push_all(argv, build_args);
     argv.push("-o");
     argv.push(output);
     argv.push(entry);
@@ -456,11 +454,39 @@ fn mode_flag(Vec<string> p) -> Result<string, string> {
     return "";
 }
 
+/// The coil flags for the profile `p` picks: `--release` or `--profile
+/// NAME` (a built-in profile or a `[profile.NAME]` of coil.toml), or the
+/// hidden `-O LEVEL`; none for coil's default (release for a build).
+fn profile_args(string root, Vec<string> p) -> Result<Vec<string>, string> {
+    let name = opt(p, "--profile");
+    if has(p, "--release") {
+        if name.len() > 0 && name != "release" {
+            raise format("both --release and --profile %s given", name);
+        }
+        name = "release";
+    }
+    let lvl = opt(p, "-O");
+    if lvl.len() == 0 {
+        lvl = opt(p, "--opt-level");
+    }
+    if lvl.len() > 0 {
+        if name.len() > 0 {
+            raise "-O and a profile both pick the optimizations; give one";
+        }
+        return strs2("-O", lvl);
+    }
+    if name.len() == 0 {
+        return no_strs();
+    }
+    return profile_flags(manifest_body(join2(root, "coil.toml"))?, name)?;
+}
+
 fn cmd_build(Vec<string> rest) -> Result<int, string> {
     let valued = strs4("-o", "--output", "-O", "--opt-level");
     valued.push("--target");
-    let p = parse_args(rest, valued, strs2("--jit", "--native"))?;
-    at_most(positionals(p), 0, "spool build [-o PATH] [-O LEVEL] [--jit | --native] [--target TRIPLE]")?;
+    valued.push("--profile");
+    let p = parse_args(rest, valued, strs3("--jit", "--native", "--release"))?;
+    at_most(positionals(p), 0, "spool build [-o PATH] [--release | --profile NAME] [--jit | --native] [--target TRIPLE]")?;
     let root = find_project()?;
     let kind = build_kind(root)?;
     let triple = "";
@@ -477,10 +503,7 @@ fn cmd_build(Vec<string> rest) -> Result<int, string> {
     if o.len() == 0 {
         o = default_output(root, kind, triple);
     }
-    let lvl = opt(p, "-O");
-    if lvl.len() == 0 {
-        lvl = opt(p, "--opt-level");
-    }
+    let lvl = profile_args(root, p)?;
     let mode = mode_flag(p)?;
     if kind != "app" && mode.len() > 0 {
         raise format("--jit and --native choose how an app is packaged; a %s is built one way", kind);
@@ -497,17 +520,14 @@ fn cmd_build(Vec<string> rest) -> Result<int, string> {
 }
 
 fn cmd_run(Vec<string> rest) -> Result<int, string> {
-    let p = parse_args(rest, strs2("-O", "--opt-level"), strs2("--jit", "--native"))?;
+    let p = parse_args(rest, strs3("-O", "--opt-level", "--profile"), strs3("--jit", "--native", "--release"))?;
     let root = find_project()?;
     let kind = build_kind(root)?;
     if kind != "app" {
         raise format("a [package] kind = \"%s\" project has no program to run; `spool build` writes %s for a host", kind, default_output(root, kind, ""));
     }
     let o = default_output(root, kind, "");
-    let lvl = opt(p, "-O");
-    if lvl.len() == 0 {
-        lvl = opt(p, "--opt-level");
-    }
+    let lvl = profile_args(root, p)?;
     build_to(root, o, lvl, package_mode(root, mode_flag(p)?)?, "")?;
     let argv = push_all(positionals(p), raw_args(p));
     return spawn(o, argv)?;
@@ -576,6 +596,21 @@ fn has_target(Vec<string> args, Vec<string> valued) -> bool {
     return false;
 }
 
+/// `args` with a `[profile.NAME]` of coil.toml (`--profile NAME`, or
+/// `--release` when coil.toml changes release) turned into coil's flags.
+/// A built-in profile coil.toml leaves alone goes through as given.
+fn expand_profile(string root, Vec<string> args) -> Result<Vec<string>, string> {
+    let (name, rest) = take_profile(args)?;
+    if name.len() == 0 {
+        return args;
+    }
+    let body = manifest_body(join2(root, "coil.toml"))?;
+    if vec_has(profile_names(body)?, name) == false {
+        return args;
+    }
+    return push_all(profile_flags(body, name)?, rest);
+}
+
 /// `coil <sub> <project flags> <args…>` from the project root.
 fn coil_tool(string sub, Vec<string> args, bool install) -> Result<int, string> {
     let root = find_project()?;
@@ -584,7 +619,7 @@ fn coil_tool(string sub, Vec<string> args, bool install) -> Result<int, string> 
     }
     let argv = strs(sub);
     argv = push_all(argv, program_flags(root, args)?);
-    argv = push_all(argv, args);
+    argv = push_all(argv, expand_profile(root, args)?);
     return coil_in(root, argv)?;
 }
 
@@ -594,7 +629,7 @@ fn coil_entry_tool(string sub, Vec<string> args, Vec<string> valued) -> Result<i
     ensure_installed(root)?;
     let argv = strs(sub);
     argv = push_all(argv, program_flags(root, args)?);
-    argv = push_all(argv, args);
+    argv = push_all(argv, expand_profile(root, args)?);
     if has_target(args, valued) == false {
         argv.push(entry_of(root)?);
     }
@@ -604,6 +639,9 @@ fn coil_entry_tool(string sub, Vec<string> args, Vec<string> valued) -> Result<i
 /// Valued flags shared by coil's compiling subcommands.
 fn compile_valued() -> Vec<string> {
     let v = strs4("-O", "--opt-level", "--root", "--entry");
+    v.push("--profile");
+    v.push("--contracts");
+    v.push("-g");
     v.push("--memory");
     v.push("--allow-dload");
     v.push("--ffi-search-path");
@@ -757,7 +795,7 @@ fn coil_rendered(string sub, string view, Vec<string> rest) -> Result<int, strin
     argv.push(coil);
     argv.push(sub);
     argv = push_all(argv, program_flags(root, coil_args)?);
-    argv = push_all(argv, coil_args);
+    argv = push_all(argv, expand_profile(root, coil_args)?);
     argv.push("--json");
     // The renderer's status is the run's: it fails on a red summary, an
     // error event, or a coil that stops without a summary.
@@ -1269,6 +1307,22 @@ fn cmd_allow_comptime(Vec<string> rest) -> Result<int, string> {
 
 // ---- tooling ---------------------------------------------------------------
 
+/// The profile each command builds with, and the project's own profiles
+/// as coil flags: "build and run: release; test, check: dev; bench =
+/// --profile release --contracts all".
+fn profiles_row(string root) -> Result<string, string> {
+    let body = manifest_body(join2(root, "coil.toml"))?;
+    let row = "build and run: release; test, check: dev (--release or --profile NAME picks another)";
+    let names = profile_names(body)?;
+    let i = 0;
+    while i < names.len() {
+        let expanded = profile_flags(body, names[i])?;
+        row = row + "; " + names[i] + " = " + expanded.join(" ");
+        i = i + 1;
+    }
+    return row;
+}
+
 fn cmd_doctor(Vec<string> rest) -> Result<int, string> {
     let p = parse_args(rest, no_strs(), strs3("--plain", "--json", "--online"))?;
     let head = "spool " + spool_version();
@@ -1364,6 +1418,14 @@ fn cmd_doctor(Vec<string> rest) -> Result<int, string> {
                 },
                 Result::Err(e) => {
                     proj.missing("coil.toml", e);
+                },
+            }
+            match profiles_row(root) {
+                Result::Ok(row) => {
+                    proj.ok("profile", row);
+                },
+                Result::Err(e) => {
+                    proj.warn("profile", e);
                 },
             }
         },
@@ -1468,9 +1530,17 @@ fn json_list(Vec<string> xs) -> string {
 /// another tool (wire) can run coil the way spool does. `flags` holds the
 /// module roots and grants every compiling command takes; with `--for
 /// build`, `package` holds what `coil package` takes on top of them.
+/// `--release` / `--profile NAME` add `profile_flags`: the profile as coil
+/// flags, a `[profile.NAME]` of coil.toml expanded.
 fn cmd_flags(Vec<string> rest) -> Result<int, string> {
-    let p = parse_args(rest, strs2("--for", "--target"), strs3("--json", "--jit", "--native"))?;
-    at_most(positionals(p), 0, "spool flags [--json] [--for build|test|run|check] [--target TRIPLE] [--jit | --native]")?;
+    let bools = strs3("--json", "--jit", "--native");
+    bools.push("--release");
+    let p = parse_args(rest, strs3("--for", "--target", "--profile"), bools)?;
+    at_most(
+        positionals(p),
+        0,
+        "spool flags [--json] [--for build|test|run|check] [--target TRIPLE] [--jit | --native] [--release | --profile NAME]",
+    )?;
     let purpose = opt(p, "--for");
     if purpose.len() == 0 {
         purpose = "build";
@@ -1501,6 +1571,11 @@ fn cmd_flags(Vec<string> rest) -> Result<int, string> {
             package = push_all(package, package_native_flags(root, "native")?);
         }
     }
+    let profile = opt(p, "--profile");
+    if has(p, "--release") {
+        profile = "release";
+    }
+    let profile_list = profile_args(root, p)?;
     let entry = entry_of(root)?;
     if has(p, "--json") {
         let fields: Vec<string> = Vec::new();
@@ -1515,10 +1590,12 @@ fn cmd_flags(Vec<string> rest) -> Result<int, string> {
         fields.push("\"target\":" + json_str(triple));
         fields.push("\"flags\":" + json_list(flags));
         fields.push("\"package\":" + json_list(package));
+        fields.push("\"profile\":" + json_str(profile));
+        fields.push("\"profile_flags\":" + json_list(profile_list));
         out("{" + fields.join(",") + "}");
         return 0;
     }
-    out(push_all(flags, package).join(" "));
+    out(push_all(push_all(flags, profile_list), package).join(" "));
     return 0;
 }
 
