@@ -721,6 +721,10 @@ fn manifest_validate(string body) -> Result<int, string> {
         let section = root.key_at(i);
         let tab = root.child(i);
         i = i + 1;
+        if section == "profile" {
+            profiles_validate(root)?;
+            continue;
+        }
         if section == "dependencies" || section == "scripts" {
             if tab.is_table() == false {
                 raise format("[%s] must be a table", section);
@@ -1365,4 +1369,203 @@ fn ffi_natives_parse(string body) -> Result<Vec<string>, string> {
             return out;
         },
     }
+}
+
+// ---- build profiles -------------------------------------------------------
+// coil has three profiles (dev, release, size). A `[profile.NAME]` table
+// makes another one, or changes a built-in one, as coil flags: `inherits`
+// names the profile it starts from, `contracts` and `debug` set
+// `--contracts` and `-g`. coil never reads coil.toml, so spool expands it.
+
+/// The profiles coil knows.
+fn builtin_profile(string name) -> bool {
+    return name == "dev" || name == "release" || name == "size";
+}
+
+/// The `[profile]` table, if any.
+fn profile_tables(TomlValue root) -> Option<TomlValue> {
+    return table_get(root, "profile");
+}
+
+/// Check every `[profile.NAME]`: known keys, values coil takes, and an
+/// `inherits` chain that ends at a built-in profile.
+fn profiles_validate(TomlValue root) -> Result<int, string> {
+    let tabs = match profile_tables(root) {
+        Option::Some(t) => t,
+        Option::None => raise "[profile] must hold [profile.NAME] tables",
+    };
+    let i = 0;
+    while i < tabs.table_len() {
+        let name = tabs.key_at(i);
+        let tab = tabs.child(i);
+        i = i + 1;
+        if tab.is_table() == false {
+            raise format("[profile.%s] must be a table", name);
+        }
+        let j = 0;
+        while j < tab.table_len() {
+            let k = tab.key_at(j);
+            let v = tab.child(j);
+            j = j + 1;
+            if k == "inherits" {
+                if v.is_string() == false {
+                    raise format("profile.%s.inherits must be a profile name", name);
+                }
+            } else if k == "contracts" {
+                if v.is_string() == false || (v.s != "all" && v.s != "requires" && v.s != "off") {
+                    raise format("profile.%s.contracts must be \"all\", \"requires\" or \"off\"", name);
+                }
+            } else if k == "debug" {
+                if v.is_int() == false || v.i < 0 || v.i > 2 {
+                    raise format("profile.%s.debug must be 0, 1 or 2", name);
+                }
+            } else if k == "opt-level" || k == "opt_level" {
+                raise format("profile.%s.%s: a profile picks its optimizations by inheriting dev, release or size", name, k);
+            } else {
+                raise format("unknown key profile.%s.%s", name, k);
+            }
+        }
+        if builtin_profile(name) == false && tab.has("inherits") == false {
+            raise format("[profile.%s] needs `inherits = \"dev\"` (or release, size, another profile)", name);
+        }
+        profile_chain(tabs, name)?;
+    }
+    return 0;
+}
+
+/// `name` and the profiles it inherits from, the built-in one last.
+fn profile_chain(TomlValue tabs, string name) -> Result<Vec<string>, string> {
+    let chain: Vec<string> = Vec::new();
+    let at = name;
+    while true {
+        if vec_contains(chain, at) {
+            raise format("profile %s inherits from itself (%s)", name, chain.join(" -> ") + " -> " + at);
+        }
+        chain.push(at);
+        let custom = tabs.is_table() && tabs.has(at) && tabs.get(at).is_table();
+        if custom == false {
+            if builtin_profile(at) {
+                return chain;
+            }
+            raise format("unknown profile %s: dev, release, size or a [profile.NAME] in coil.toml", at);
+        }
+        let tab = tabs.get(at);
+        if tab.has("inherits") == false {
+            if builtin_profile(at) {
+                return chain;
+            }
+            raise format("[profile.%s] needs `inherits`", at);
+        }
+        at = table_string(tab, "inherits");
+    }
+}
+
+fn vec_contains(Vec<string> xs, string x) -> bool {
+    let i = 0;
+    while i < xs.len() {
+        if xs[i] == x {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// The coil flags for profile `name` (dev, release, size or a
+/// `[profile.NAME]` of `body`): `--profile BASE`, then what the tables on
+/// the way set, the nearest one winning.
+fn profile_flags(string body, string name) -> Result<Vec<string>, string> {
+    let root = decode_manifest(body)?;
+    let tabs = match profile_tables(root) {
+        Option::Some(t) => t,
+        Option::None => TomlValue::empty_table(),
+    };
+    let chain = profile_chain(tabs, name)?;
+    let out: Vec<string> = Vec::new();
+    out.push("--profile");
+    out.push(chain[chain.len() - 1]);
+    let contracts = "";
+    let debug = -1;
+    let i = 0;
+    while i < chain.len() {
+        if tabs.is_table() && tabs.has(chain[i]) {
+            let tab = tabs.get(chain[i]);
+            if contracts.len() == 0 {
+                contracts = table_string(tab, "contracts");
+            }
+            if debug < 0 && tab.has("debug") && tab.get("debug").is_int() {
+                debug = tab.get("debug").i;
+            }
+        }
+        i = i + 1;
+    }
+    if contracts.len() > 0 {
+        out.push("--contracts");
+        out.push(contracts);
+    }
+    if debug >= 0 {
+        out.push("-g");
+        out.push(format("%i", debug));
+    }
+    return out;
+}
+
+/// The custom profiles `body` declares, in order.
+fn profile_names(string body) -> Result<Vec<string>, string> {
+    let out: Vec<string> = Vec::new();
+    match profile_tables(decode_manifest(body)?) {
+        Option::None => {},
+        Option::Some(tabs) => {
+            let i = 0;
+            while i < tabs.table_len() {
+                out.push(tabs.key_at(i));
+                i = i + 1;
+            }
+        },
+    }
+    return out;
+}
+
+/// The profile `args` pick (`--release`, `--profile NAME`,
+/// `--profile=NAME`; "" for none), and `args` without those flags. Two
+/// picks are an error, as in coil.
+fn take_profile(Vec<string> args) -> Result<(string, Vec<string>), string> {
+    let rest: Vec<string> = Vec::new();
+    let name = "";
+    let i = 0;
+    while i < args.len() {
+        let a = args[i];
+        i = i + 1;
+        if a == "--" {
+            rest.push(a);
+            while i < args.len() {
+                rest.push(args[i]);
+                i = i + 1;
+            }
+            break;
+        }
+        let picked = "";
+        if a == "--release" {
+            picked = "release";
+        } else if a == "--profile" {
+            if i >= args.len() {
+                raise "--profile needs a value";
+            }
+            picked = args[i];
+            i = i + 1;
+        } else if a.starts_with("--profile=") {
+            picked = match a.slice(10, a.len()) {
+                Result::Ok(x) => x,
+                Result::Err(_) => "",
+            };
+        } else {
+            rest.push(a);
+            continue;
+        }
+        if name.len() > 0 && name != picked {
+            raise format("both profile %s and %s given", name, picked);
+        }
+        name = picked;
+    }
+    return (name, rest);
 }
