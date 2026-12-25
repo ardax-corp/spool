@@ -236,11 +236,11 @@ way the library resolves them itself.
 | Command | What it does |
 |---|---|
 | `new <name> [--lib] [--no-git]` / `init` | scaffold `coil.toml`, `src/`, `tests/`, `.gitignore` (and `git init`) |
-| `build [-o PATH] [-O LEVEL] [--jit \| --native] [--target TRIPLE]` | `coil package` of `[entry].file` (default `src/main.coil`) into `target/<name>`: a native executable, or the JIT runner with `--jit` (see [Packaging mode](#packaging-mode)); the shared natives it pins go into the natives cache. `--target` builds for another OS or CPU into `target/<triple>/<name>` (see [Cross builds](#cross-builds)). A `lib` or `module` project builds for a host instead (see [Embedding](#embedding)) |
-| `run [-O LEVEL] [--jit \| --native] [-- ARGS]` | build, then exec `target/<name>` with ARGS and its exit code |
+| `build [-o PATH] [--release \| --profile NAME] [--jit \| --native] [--target TRIPLE]` | `coil package` of `[entry].file` (default `src/main.coil`) into `target/<name>`: a native executable, or the JIT runner with `--jit` (see [Packaging mode](#packaging-mode)); the shared natives it pins go into the natives cache. `--target` builds for another OS or CPU into `target/<triple>/<name>` (see [Cross builds](#cross-builds)). A `lib` or `module` project builds for a host instead (see [Embedding](#embedding)). A build uses coil's release profile unless `--profile` picks another (see [Build profiles](#build-profiles)) |
+| `run [--release \| --profile NAME] [--jit \| --native] [-- ARGS]` | build, then exec `target/<name>` with ARGS and its exit code |
 | `check` | `coil compile` without packaging |
 | `clean [--all]` | remove `target/` (`--all`: also `.spool/`) |
-| `flags [--json] [--for build\|test\|run\|check] [--target TRIPLE]` | print the flags spool gives coil for this project (module roots, grants, and with `--for build` the `coil package` flags), for tools that run coil themselves; `--json` adds the project's root, name, kind, entry and the coil spool uses |
+| `flags [--json] [--for build\|test\|run\|check] [--target TRIPLE] [--release \| --profile NAME]` | print the flags spool gives coil for this project (module roots, grants, and with `--for build` the `coil package` flags), for tools that run coil themselves; `--json` adds the project's root, name, kind, entry and the coil spool uses; a profile adds `profile` and `profile_flags`, the profile as coil flags |
 | `wire [ARGS]` | run [wire](https://github.com/ardax-corp/wire), the build tool for `wire.toml` recipes (`$WIRE`, else `wire` on `PATH`, else `~/.coil/bin/wire`), with `SPOOL` set to this spool |
 | `test [PATH] [FLAGS]` | `coil test` (default `./tests`): `--coverage`, `--seed N`, `-j N`, `--fail-fast`, … |
 | `coverage [PATH] [FLAGS]` | `test --coverage`: per-file coverage table and `target/coverage/lcov.info` (`--coverage-out F`, `--coverage-per-test F`) |
@@ -339,6 +339,34 @@ That needs a coil whose `coil lsp` accepts `--root` (ardax-corp/coil-lang#589)
 and `--workspace`; with an older one spool passes what it accepts.
 
 `add` and `remove` restore `coil.toml` and `coil.lock` if the install fails.
+
+### Build profiles
+
+coil builds with a profile: `dev` (the default for `coil run` and `coil
+test`: every optimization, every contract checked, full debug info),
+`release` (only `requires` checked, function names and lines for
+backtraces; the default for `coil package`, so for `spool build` and
+`spool run`) and `size` (release with smaller code). `--release` and
+`--profile NAME` pick one on `build`, `run`, `flags` and the commands that
+forward to coil (`test`, `check`, ...).
+
+A `[profile.NAME]` table in `coil.toml` makes another profile from one of
+those, or changes one of them. coil never reads `coil.toml`, so spool turns
+the table into coil flags:
+
+```toml
+[profile.bench]
+inherits = "release"   # dev, release, size or another [profile.NAME]
+contracts = "all"      # all, requires or off (coil's --contracts)
+debug = 2              # 0, 1 or 2 (coil's -g)
+```
+
+`spool build --profile bench` runs `coil package --profile release
+--contracts all -g 2`. A profile that is not built in needs `inherits`; a
+chain of them ends at a built-in one, and the nearest table that sets a key
+wins. A profile picks its optimizations only by what it inherits: there is
+no optimization level to set. `spool doctor` lists the profile each command
+uses and the project's own profiles as the flags they expand to.
 
 ### Memory strategy
 
