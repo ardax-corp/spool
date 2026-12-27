@@ -62,11 +62,11 @@ triple = "$1"
 coil_build_id = "$2"
 lld_flavor = "elf"
 pre = []
-libs = ["libcoil.a"]
+libs = ["libstub.a"]
 post = []
 system = []
 EOF
-  : > "$S/kits/$1/libcoil.a"
+  : > "$S/kits/$1/libstub.a"
   tar -C "$S/kits" -czf "$REL/coil-target-$1.tar.gz" "$1"
   echo "$(sha_of "$REL/coil-target-$1.tar.gz")  coil-target-$1.tar.gz" >> "$REL/SHA256SUMS"
 }
@@ -115,7 +115,7 @@ export SPOOL_PROGRESS=0
 # 1. add: downloaded, sha256 checked, unpacked into $COIL_HOME/targets.
 out="$("$SPOOL" target add "$WIN" --channel edge 2>&1)" || fail "target add: $out"
 [[ -f "$COIL_HOME/targets/$WIN/kit.toml" ]] || fail "kit not installed: $out"
-[[ -f "$COIL_HOME/targets/$WIN/libcoil.a" ]] || fail "kit files missing: $out"
+[[ -f "$COIL_HOME/targets/$WIN/libstub.a" ]] || fail "kit files missing: $out"
 out="$("$SPOOL" target add "$WIN" --channel edge 2>&1)" || fail "second add: $out"
 grep -q "up to date" <<<"$out" || fail "second add downloaded again: $out"
 # Without --channel (no install.toml, no stable release): edge.

@@ -157,12 +157,6 @@ git clone https://github.com/ardax-corp/spool.git && cd spool
 
 Without a coil release for your platform (or with `--from-source`), it
 builds coil from source, which needs `cargo` and pcre2 dev files.
-`spool build` makes an AOT executable, which needs coil's native runtime,
-`libcoil.a`. A release ships it beside coil (and inside it); a source build
-also builds it
-(`scripts/build_runtime.sh`, which wants `rustup component add rust-src`, and
-falls back to a plain build); `--install` copies it next to `~/.coil/bin/coil`.
-A coil without it still bootstraps spool as the JIT runner (`--no-aot`).
 
 `bootstrap.sh` does this:
 
@@ -262,7 +256,7 @@ way the library resolves them itself.
 | `allow-include <name>` | allow a dependency's include-hook |
 | `allow-comptime <name>` | let a dependency's compile-time code use its own `[comptime]` grants |
 | `target add\|list\|remove TRIPLE...` | install, list or delete the link kits cross builds need (see [Cross builds](#cross-builds)) |
-| `doctor [--plain\|--json] [--online]` | check coil, its native runtime (`libcoil.a`), `cc`, git, sh, downloads, the install, cross-build targets (lld, installed kits), your shell (`PATH`, completions), stdlib and project roots |
+| `doctor [--plain\|--json] [--online]` | check coil, `cc`, git, sh, downloads, the install, cross-build targets (lld, installed kits), your shell (`PATH`, completions), stdlib and project roots |
 | `setup [--channel C] [--path] [--completions] [--shell S]` | install coil (and spool itself) into `~/.coil/bin`; put it on `PATH` and load tab completion in your shell |
 | `completions SHELL` | print spool's tab-completion script (bash, zsh, fish, powershell, elvish, nushell, clink) |
 | `self-update [--coil-only\|--spool-only]` | update coil and spool to the newest build of their channel |
@@ -640,10 +634,7 @@ coil's `expected library at <checkout>/native/libtls.so`.
 
 `[build] mode = "native"` or `"jit"` in `coil.toml` sets the project's mode;
 `--native` or `--jit` on `spool build` / `spool run` overrides it for one
-build. `[build] runtime = "rust"` links a native build or a `lib` with coil's
-runtime library in Rust (`libcoil.a`, beside `coil`) instead of the runtime
-written in Coil. `spool doctor` reports whether that library and `cc` are
-there.
+build. `spool doctor` reports whether `cc` is there.
 
 ### Static natives
 

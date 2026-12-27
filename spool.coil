@@ -8,7 +8,7 @@ use util::{join2, path_exists, path_dirname, path_is_absolute, ensure_dir, home_
 use argv::{parse_args, opt, has, positionals, raw_args, at_most, strs, strs2, strs3, strs4, no_strs};
 use version::spool_version;
 use proc::{run_in, spawn, sh_run, sh_capture, which};
-use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, doc_roots, doc_dep_flags, env_or, package_native_flags, packaged_shared_rows, package_native_rows, package_mode, build_kind, coil_runtime_lib, deps_asking_libc, grants_libc};
+use toolchain::{find_coil, require_coil, coil_version_output, project_stdlib, compile_flags, project_roots, doc_roots, doc_dep_flags, env_or, package_native_flags, packaged_shared_rows, package_native_rows, package_mode, build_kind, deps_asking_libc, grants_libc};
 use manifest::{memory_flags, profile_flags, profile_names, take_profile, doc_flags, doc_switch, gives_flag, deps_read, dep_kind, dep_name, make_git_rev_dep, make_path_dep, deps_append, deps_remove, manifest_body, section_string, package_name_read, native_name};
 use lock::{lock_read_or_empty, lock_pkg_name, lock_add_allow_include, lock_add_allow_comptime};
 use hooks::hooks_are_off;
@@ -1337,13 +1337,7 @@ fn cmd_doctor(Vec<string> rest) -> Result<int, string> {
     if coil.len() > 0 {
         tc.ok("coil", coil_version_output(coil) + "  " + coil);
         // Native packages (spool build without --jit) link with the host C
-        // compiler, and with this library when `[build] runtime` is "rust".
-        let rt = coil_runtime_lib(coil);
-        if rt.len() > 0 {
-            tc.ok("coil runtime", rt);
-        } else {
-            tc.warn("coil runtime", "(libcoil.a beside coil, or COIL_RT_LIB; `[build] runtime = \"rust\"` needs it)");
-        }
+        // compiler.
         let cc = env_or("CC", "cc");
         let cc_path = which(cc);
         if cc_path.len() > 0 {

@@ -110,16 +110,15 @@ test("[build] mode picks the packaging; flags override it") {
     assert!(e.contains("[build] mode"));
 }
 
-test("[build] runtime picks the runtime of a native package") {
-    let text = head() + "\n[build]\nruntime = \"rust\"\n";
-    manifest_validate(text)?;
-    let proj = join2(fixture("natpkg_runtime", text)?, "proj");
-    let flags = package_native_flags(proj, "native")?;
-    assert!(flags[0] == "--runtime" && flags[1] == "rust");
-    // The JIT runner has one runtime.
-    assert!(vec_has(package_native_flags(proj, "jit")?, "--runtime") == false);
-    let coil = join2(fixture("natpkg_runtime_coil", head() + "\n[build]\nruntime = \"coil\"\n")?, "proj");
-    assert!(vec_has(package_native_flags(coil, "native")?, "--runtime") == false);
+test("[build] runtime names the one runtime there is") {
+    let coil = head() + "\n[build]\nruntime = \"coil\"\n";
+    manifest_validate(coil)?;
+    assert!((package_native_flags(join2(fixture("natpkg_runtime_coil", coil)?, "proj"), "native")?).len() == 0);
+    let gone = match package_native_flags(join2(fixture("natpkg_runtime", head() + "\n[build]\nruntime = \"rust\"\n")?, "proj"), "native") {
+        Result::Ok(_) => "",
+        Result::Err(e) => e,
+    };
+    assert!(gone.contains("was removed"));
     let bad = join2(fixture("natpkg_runtime_bad", head() + "\n[build]\nruntime = \"go\"\n")?, "proj");
     let e = match package_native_flags(bad, "native") {
         Result::Ok(_) => "",

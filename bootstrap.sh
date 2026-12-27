@@ -458,12 +458,6 @@ build_coil_from_source() {
   # coil-lsp, coil-debug, coil-dissect) and the coil-embed packaging runner.
   ( cd "$src" && cargo build --release ) >&2 \
     || die "cargo build failed in $src"
-  # libcoil.a, the runtime an AOT `coil package` links (the small build
-  # needs rust-src; without it fall back to the plain one).
-  if [[ -f "$src/scripts/build_runtime.sh" ]]; then
-    ( cd "$src" && sh scripts/build_runtime.sh || COIL_RT_PLAIN=1 sh scripts/build_runtime.sh ) >&2 \
-      || say "warning: could not build libcoil.a; spool packages the JIT runner (--no-aot)"
-  fi
   local bin="$src/target/release/coil$EXE"
   coil_is_valid "$bin" || die "freshly built coil at $bin is not usable"
   printf '%s\n' "$bin"
@@ -599,58 +593,6 @@ for lib in libtls.so libtls.dylib tls.dll; do
   fi
 done
 
-# The native runtime an AOT `coil package` links for coil $1, as coil finds
-# it: COIL_RT_LIB, libcoil.a beside it, the copy embedded at the end of coil
-# (a release), else libcoil_rt.a (its name before coil-lang renamed it).
-# Prints the path, or "embedded"; fails when there is none.
-coil_runtime() {
-  local bin="$1" dir
-  if [[ -n "${COIL_RT_LIB:-}" && -f "$COIL_RT_LIB" ]]; then
-    printf '%s\n' "$COIL_RT_LIB"; return 0
-  fi
-  dir="$(dirname "$(readlink -f "$bin")")"
-  [[ -f "$dir/libcoil.a" ]] && { printf '%s\n' "$dir/libcoil.a"; return 0; }
-  if [[ "$(tail -c 8 "$bin" 2>/dev/null | head -c 6)" == COILRT ]]; then
-    printf '%s\n' embedded; return 0
-  fi
-  [[ -f "$dir/libcoil_rt.a" ]] && { printf '%s\n' "$dir/libcoil_rt.a"; return 0; }
-  return 1
-}
-
-# `--no-aot` when this coil has no native runtime to link, so bootstrap
-# still packages the JIT runner (slower: it compiles when it starts).
-aot_flags() {
-  local bin="$1"
-  coil_runtime "$bin" >/dev/null && return 0
-  if "$bin" package --help 2>&1 | grep -q -- '--no-aot'; then
-    say "no native runtime (libcoil.a) for $bin: packaging the JIT runner (--no-aot)"
-    printf '%s\n' --no-aot
-  fi
-}
-
-# libtls linked into an AOT spool; a JIT-runner spool (--no-aot) carries the
-# shared library in its native lock instead.
-tls_flags() {
-  if [[ -n "$(aot_flags "$1" 2>/dev/null)" ]]; then
-    # The runner looks for it in lib/ beside the executable.
-    mkdir -p "$OUT_DIR/lib"
-    cp -f "$TLS_SHARED_DIR"/*tls* "$OUT_DIR/lib/"
-    printf '%s\n' --ffi-native "name=tls,version=0.1.0,path=$TLS_SHARED_DIR"
-  else
-    printf '%s\n' --link-static "tls=$TLS_STATIC"
-  fi
-}
-
-# On Windows, name the runtime for coil as a plain Windows path: the
-# path coil works out for itself does not reach GNU ld or lld through gcc
-# (ardax-corp/coil-lang#3250).
-if [[ -n "$EXE" && -z "${COIL_RT_LIB:-}" ]] && rt="$(coil_runtime "$COIL_BIN")" \
-    && [[ "$rt" != embedded ]] && command -v cygpath >/dev/null 2>&1; then
-  COIL_RT_LIB="$(cygpath -m "$rt")"
-  export COIL_RT_LIB
-  say "runtime: $COIL_RT_LIB"
-fi
-
 mkdir -p "$OUT_DIR"
 say "packaging $OUT"
 ( cd "$ROOT" && "$COIL_BIN" package \
@@ -659,8 +601,8 @@ say "packaging $OUT"
     --root "$TOML_DIR/src" \
     --root "$JSON_DIR/src" \
     "${EXTRA_ROOTS[@]}" \
-    $(tls_flags "$COIL_BIN") --allow-dload tls --dload-trusted tls --allow-net \
-    --allow-exec --allow-exit $(cap_flags "$COIL_BIN") $(aot_flags "$COIL_BIN") \
+    --link-static "tls=$TLS_STATIC" --allow-dload tls --dload-trusted tls --allow-net \
+    --allow-exec --allow-exit $(cap_flags "$COIL_BIN") \
     -o "$OUT" spool.coil ) \
   || die "coil package failed"
 
@@ -683,16 +625,8 @@ if [[ -n "$INSTALL_DIR" ]]; then
         bin="$(dirname "$COIL_BIN")/$tool$EXE"
         [[ -x "$bin" ]] && install -m 0755 "$bin" "$COIL_HOME/bin/$tool$EXE"
       done
-      # The native runtime an AOT `coil package` links, beside coil. A
-      # libcoil_rt.a (the old name) left there by an earlier install would
-      # not match this coil.
-      rm -f "$COIL_HOME/bin/libcoil_rt.a"
-      for rt in libcoil.a libcoil_rt.a; do
-        if [[ -f "$(dirname "$COIL_BIN")/$rt" ]]; then
-          install -m 0644 "$(dirname "$COIL_BIN")/$rt" "$COIL_HOME/bin/$rt"
-          break
-        fi
-      done
+      # Runtime libraries an earlier coil had beside it.
+      rm -f "$COIL_HOME/bin/libcoil.a" "$COIL_HOME/bin/libcoil_rt.a"
       say "installed $COIL_HOME/bin/coil$EXE"
       ;;
   esac
