@@ -1,0 +1,211 @@
+// What `--target` names for `spool build` and `spool flags`: a triple
+// (`host` is this machine's), the path of a target file (`*.toml`, coil's
+// `--target ./board.toml` for a platform coil has no target for), a target
+// file kept in a kit directory under its name, or a `[targets.NAME]` table
+// of coil.toml:
+//
+//     [targets.android]
+//     target = "aarch64-linux-android"
+//
+//     [targets.board]
+//     target = "./board.toml"
+//     emit = "lib"
+//
+// Each target has a default for what an app is packaged as: a shared
+// library for Android (the library an app loads), a static library for iOS
+// (Xcode links the app) and for a target file (the platform's tools link
+// it), an executable (`.html` page for Emscripten) everywhere else. A
+// table's `emit` overrides it.
+use string::format;
+use text::{Searchable, Text};
+use io::file::read_text;
+use util::{join2, path_exists, path_is_absolute};
+use manifest::{decode_manifest, table_get, table_string, manifest_body};
+use targets::{resolve_triple, find_kit, kit_roots};
+use natives::host_triple;
+use toolchain::require_coil;
+
+class BuildTarget {
+    /// coil package's `--target` ("" for the host).
+    pub arg: string,
+    /// The directory under target/ the output goes in ("" for the host).
+    pub dir: string,
+    /// What `{target}` is in a native's static_url ("" for the host).
+    pub natives: string,
+    /// What an app is packaged as: "exe", "shared" or "lib".
+    pub emit: string,
+    /// Whether it links with a kit `spool target add` installs.
+    pub kit: bool,
+}
+
+/// The machine spool runs on.
+fn host_target() -> BuildTarget {
+    return new BuildTarget("", "", "", "exe", false);
+}
+
+fn is_host(BuildTarget t) -> bool {
+    return t.arg.len() == 0;
+}
+
+/// What an app for `triple` is packaged as when nothing says otherwise.
+fn default_emit(string triple) -> string {
+    if triple.contains("-android") {
+        return "shared";
+    }
+    if triple.contains("-apple-ios") {
+        return "lib";
+    }
+    return "exe";
+}
+
+fn check_emit(string emit, string where) -> Result<int, string> {
+    if emit != "exe" && emit != "shared" && emit != "lib" {
+        raise format("%s: emit must be \"exe\", \"shared\" or \"lib\", got \"%s\"", where, emit);
+    }
+    return 0;
+}
+
+/// A target for `triple`, already checked.
+fn triple_target(string triple) -> BuildTarget {
+    if triple == host_triple() {
+        return host_target();
+    }
+    // iOS links in Xcode: coil writes the library with no kit.
+    let kit = !triple.contains("-apple-ios");
+    return new BuildTarget(triple, triple, triple, default_emit(triple), kit);
+}
+
+/// The file's `name`, else its file name without `.toml`.
+fn target_file_name(string path, string body) -> Result<string, string> {
+    let n = table_string(decode_manifest(body)?, "name");
+    if n.len() > 0 {
+        return n;
+    }
+    let parts = path.split("/");
+    let base = parts[parts.len() - 1];
+    if base.ends_with(".toml") {
+        base = match base.slice(0, base.len() - 5) {
+            Result::Ok(x) => x,
+            Result::Err(_) => base,
+        };
+    }
+    return base;
+}
+
+/// A target file at `path`: coil builds a static library for it and the
+/// platform's own tools link it.
+fn file_target(string path) -> Result<BuildTarget, string> {
+    let body = match read_text(path) {
+        Result::Ok(s) => s,
+        Result::Err(_) => {
+            raise format("--target %s: no such target file", path);
+        },
+    };
+    let name = target_file_name(path, body)?;
+    return new BuildTarget(path, name, name, "lib", false);
+}
+
+/// A triple, a target file's path or a target file kept in a kit
+/// directory as `<name>/target.toml`.
+fn plain_target(string root, string t) -> Result<BuildTarget, string> {
+    if t.ends_with(".toml") {
+        let path = t;
+        if !path_is_absolute(path) {
+            path = join2(root, path);
+        }
+        return file_target(path)?;
+    }
+    if t.len() == 0 || t == "host" {
+        return host_target();
+    }
+    let triple = resolve_triple(t)?;
+    if find_kit(require_coil()?, triple).len() == 0 {
+        for dir in kit_roots(require_coil()?) {
+            let f = join2(join2(dir, triple), "target.toml");
+            if path_exists(f) {
+                let ft = file_target(f)?;
+                // coil finds the file by name itself.
+                return new BuildTarget(triple, ft.dir, ft.natives, ft.emit, false);
+            }
+        }
+    }
+    return triple_target(triple);
+}
+
+/// The `[targets.NAME]` table's `target` and `emit` ("" when unset), or
+/// None when coil.toml has no such table.
+fn target_table(string body, string name) -> Result<Option<(string, string)>, string> {
+    let tabs = match table_get(decode_manifest(body)?, "targets") {
+        Option::Some(t) => t,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    let tab = match table_get(tabs, name) {
+        Option::Some(t) => t,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    let target = table_string(tab, "target");
+    if target.len() == 0 {
+        raise format("[targets.%s] needs `target`: a triple or the path of a target file", name);
+    }
+    let emit = table_string(tab, "emit");
+    if emit.len() > 0 {
+        check_emit(emit, format("[targets.%s]", name))?;
+    }
+    return Option::Some((target, emit));
+}
+
+/// The names of coil.toml's `[targets.NAME]` tables, in order.
+fn target_names(string body) -> Result<Vec<string>, string> {
+    let out: Vec<string> = Vec::new();
+    match table_get(decode_manifest(body)?, "targets") {
+        Option::None => {},
+        Option::Some(tabs) => {
+            let i = 0;
+            while i < tabs.table_len() {
+                out.push(tabs.key_at(i));
+                i = i + 1;
+            }
+        },
+    }
+    return out;
+}
+
+/// What `--target t` names in the project at `root`; "" is the host.
+fn resolve_target(string root, string t) -> Result<BuildTarget, string> {
+    if t.len() == 0 {
+        return host_target();
+    }
+    let body = manifest_body(join2(root, "coil.toml"))?;
+    match target_table(body, t)? {
+        Option::None => {
+            return plain_target(root, t)?;
+        },
+        Option::Some(pair) => {
+            let (target, emit) = pair;
+            let base = plain_target(root, target)?;
+            if is_host(base) {
+                raise format("[targets.%s] names this machine; build it without --target", t);
+            }
+            if emit.len() == 0 {
+                emit = base.emit;
+            }
+            // The table's name is the directory, so two tables for one
+            // triple (an `exe` and a `shared`) do not overwrite each other.
+            return new BuildTarget(base.arg, t, base.natives, emit, base.kit);
+        },
+    }
+}
+
+/// The emit a `[package] kind` project packages as for `t`: an app as the
+/// target says; a lib as a static library, or the shared library Android
+/// loads, unless a table chose one.
+fn emit_for(string kind, BuildTarget t) -> string {
+    if kind == "lib" && t.emit == "exe" {
+        return "lib";
+    }
+    return t.emit;
+}

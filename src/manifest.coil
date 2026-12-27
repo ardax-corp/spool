@@ -711,6 +711,36 @@ fn manifest_section_keys(string section) -> string {
     return "";
 }
 
+/// `[targets.NAME]` tables: what `spool build --target NAME` builds for
+/// (build_target.coil). Each has `target` and may have `emit`.
+fn targets_validate(TomlValue tabs) -> Result<int, string> {
+    if tabs.is_table() == false {
+        raise "[targets] must hold [targets.NAME] tables";
+    }
+    let i = 0;
+    while i < tabs.table_len() {
+        let name = tabs.key_at(i);
+        let tab = tabs.child(i);
+        i = i + 1;
+        if tab.is_table() == false {
+            raise format("targets.%s must be a [targets.%s] table", name, name);
+        }
+        let j = 0;
+        while j < tab.table_len() {
+            let k = tab.key_at(j);
+            let v = tab.child(j);
+            j = j + 1;
+            if k != "target" && k != "emit" {
+                raise format("unknown key targets.%s.%s (target, emit)", name, k);
+            }
+            if v.is_string() == false {
+                raise format("targets.%s.%s must be a string", name, k);
+            }
+        }
+    }
+    return 0;
+}
+
 /// Reject unknown sections and keys in a project coil.toml, so a typo
 /// (`[permisions]`, `allow_exce`) fails instead of silently granting nothing.
 fn manifest_validate(string body) -> Result<int, string> {
@@ -723,6 +753,10 @@ fn manifest_validate(string body) -> Result<int, string> {
         i = i + 1;
         if section == "profile" {
             profiles_validate(root)?;
+            continue;
+        }
+        if section == "targets" {
+            targets_validate(tab)?;
             continue;
         }
         if section == "dependencies" || section == "scripts" {

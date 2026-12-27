@@ -230,11 +230,11 @@ way the library resolves them itself.
 | Command | What it does |
 |---|---|
 | `new <name> [--lib] [--no-git]` / `init` | scaffold `coil.toml`, `src/`, `tests/`, `.gitignore` (and `git init`) |
-| `build [-o PATH] [--release \| --profile NAME] [--jit \| --native] [--target TRIPLE]` | `coil package` of `[entry].file` (default `src/main.coil`) into `target/<name>`: a native executable, or the JIT runner with `--jit` (see [Packaging mode](#packaging-mode)); the shared natives it pins go into the natives cache. `--target` builds for another OS or CPU into `target/<triple>/<name>` (see [Cross builds](#cross-builds)). A `lib` or `module` project builds for a host instead (see [Embedding](#embedding)). A build uses coil's release profile unless `--profile` picks another (see [Build profiles](#build-profiles)) |
+| `build [-o PATH] [--release \| --profile NAME] [--jit \| --native] [--target TARGET]` | `coil package` of `[entry].file` (default `src/main.coil`) into `target/<name>`: a native executable, or the JIT runner with `--jit` (see [Packaging mode](#packaging-mode)); the shared natives it pins go into the natives cache. `--target` builds for another OS or CPU into `target/<triple>/<name>`, or for Android, iOS, the web or a target file of your own (see [Cross builds](#cross-builds)). A `lib` or `module` project builds for a host instead (see [Embedding](#embedding)). A build uses coil's release profile unless `--profile` picks another (see [Build profiles](#build-profiles)) |
 | `run [--release \| --profile NAME] [--jit \| --native] [-- ARGS]` | build, then exec `target/<name>` with ARGS and its exit code |
 | `check` | `coil compile` without packaging |
 | `clean [--all]` | remove `target/` (`--all`: also `.spool/`) |
-| `flags [--json] [--for build\|test\|run\|check] [--target TRIPLE] [--release \| --profile NAME]` | print the flags spool gives coil for this project (module roots, grants, and with `--for build` the `coil package` flags), for tools that run coil themselves; `--json` adds the project's root, name, kind, entry and the coil spool uses; a profile adds `profile` and `profile_flags`, the profile as coil flags |
+| `flags [--json] [--for build\|test\|run\|check] [--target TARGET] [--release \| --profile NAME]` | print the flags spool gives coil for this project (module roots, grants, and with `--for build` the `coil package` flags), for tools that run coil themselves; `--json` adds the project's root, name, kind, entry and the coil spool uses; a profile adds `profile` and `profile_flags`, the profile as coil flags |
 | `wire [ARGS]` | run [wire](https://github.com/ardax-corp/wire), the build tool for `wire.toml` recipes (`$WIRE`, else `wire` on `PATH`, else `~/.coil/bin/wire`), with `SPOOL` set to this spool |
 | `test [PATH] [FLAGS]` | `coil test` (default `./tests`): `--coverage`, `--seed N`, `-j N`, `--fail-fast`, … |
 | `coverage [PATH] [FLAGS]` | `test --coverage`: per-file coverage table and `target/coverage/lcov.info` (`--coverage-out F`, `--coverage-per-test F`) |
@@ -735,6 +735,39 @@ machines. `--target host` (or the host's own triple) is a normal build.
 - `[package] kind = "lib"` takes `--target` too (`target/<triple>/lib<name>.a`);
   a `module` (`.ccoil`) runs on any target and takes none. `spool run` runs on
   this machine only.
+
+#### Phones, the web and platforms of your own
+
+An app for a platform that starts it itself is built as what that platform
+takes:
+
+| `--target` | Writes | Then |
+|---|---|---|
+| `aarch64-linux-android`, `x86_64-linux-android` | `target/<triple>/lib<name>.so` | the app's `jniLibs/<abi>/`; needs `spool target add` |
+| `aarch64-apple-ios`, `aarch64-apple-ios-sim` | `target/<triple>/lib<name>.a` and `<name>.h` | the Xcode project; no kit |
+| `wasm32-unknown-emscripten` | `target/<triple>/<name>.html`, `.js`, `.wasm` | a web server; needs emcc |
+| `./board.toml` (a target file) | `target/<file's name>/lib<name>.a`, `<name>.h`, `coil_platform.h` | the platform's own linker |
+
+A target file describes a platform coil has no target for; a target file
+kept in a kit directory as `<name>/target.toml` is found by `--target NAME`
+too. A program with no `main`, whose entry is an `extern fn` the platform
+calls (`android_main`, `SDL_main`), starts the runtime on that first call.
+
+`[targets.NAME]` in `coil.toml` gives a target a short name and, with
+`emit`, chooses what an app is built as (`exe`, `shared` or `lib`):
+
+```toml
+[targets.android]
+target = "aarch64-linux-android"
+
+[targets.board]
+target = "./board.toml"     # relative to the project
+emit = "lib"
+```
+
+`spool build --target android` then writes into `target/android/`.
+`spool flags --target NAME` shows the `coil package` flags, and `--json`
+adds `emit`.
 
 ## Embedding
 

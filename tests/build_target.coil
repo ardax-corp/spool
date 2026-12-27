@@ -1,0 +1,88 @@
+use tests::assert;
+use build_target::{default_emit, target_table, target_names, target_file_name, triple_target, emit_for};
+use manifest::manifest_validate;
+use text::Searchable;
+
+fn rejected(string body) -> bool {
+    return match manifest_validate(body) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+}
+
+fn table(string body, string name) -> string {
+    return match target_table(body, name) {
+        Result::Ok(Option::Some(pair)) => {
+            let (target, emit) = pair;
+            target + "|" + emit
+        },
+        Result::Ok(Option::None) => "none",
+        Result::Err(e) => "error: " + e,
+    };
+}
+
+test("each target packages an app as what its platform takes") {
+    assert!(default_emit("aarch64-linux-android") == "shared");
+    assert!(default_emit("x86_64-linux-android") == "shared");
+    assert!(default_emit("aarch64-apple-ios") == "lib");
+    assert!(default_emit("aarch64-apple-ios-sim") == "lib");
+    assert!(default_emit("wasm32-unknown-emscripten") == "exe");
+    assert!(default_emit("x86_64-pc-windows-gnu") == "exe");
+}
+
+test("iOS needs no kit; other cross targets do") {
+    assert!(!triple_target("aarch64-apple-ios").kit);
+    assert!(triple_target("aarch64-linux-android").kit);
+    assert!(triple_target("x86_64-pc-windows-gnu").dir == "x86_64-pc-windows-gnu");
+}
+
+test("a lib project builds a library for every target") {
+    let ios = triple_target("aarch64-apple-ios");
+    let android = triple_target("aarch64-linux-android");
+    let windows = triple_target("x86_64-pc-windows-gnu");
+    assert!(emit_for("lib", windows) == "lib");
+    assert!(emit_for("lib", android) == "shared");
+    assert!(emit_for("app", ios) == "lib");
+    assert!(emit_for("app", windows) == "exe");
+}
+
+test("[targets.NAME] tables name a target and what to emit") {
+    let body = "[targets.android]
+target = \"aarch64-linux-android\"
+
+[targets.board]
+target = \"./board.toml\"
+emit = \"lib\"
+";
+    assert!(!rejected(body));
+    assert!(table(body, "android") == "aarch64-linux-android|");
+    assert!(table(body, "board") == "./board.toml|lib");
+    assert!(table(body, "phone") == "none");
+    assert!(table("", "android") == "none");
+    let names = match target_names(body) {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    assert!(names.len() == 2 && names[0] == "android" && names[1] == "board");
+}
+
+test("a [targets.NAME] table is checked") {
+    assert!(rejected("[targets.a]\ntriple = \"x86_64-pc-windows-gnu\"\n"));
+    assert!(rejected("[targets.a]\ntarget = 3\n"));
+    assert!(rejected("[targets]\na = \"x86_64-pc-windows-gnu\"\n"));
+    assert!(table("[targets.a]\nemit = \"lib\"\n", "a").starts_with("error: [targets.a] needs `target`"));
+    assert!(table("[targets.a]\ntarget = \"x\"\nemit = \"apk\"\n", "a").starts_with("error: [targets.a]: emit must be"));
+}
+
+fn file_name(string path, string body) -> string {
+    return match target_file_name(path, body) {
+        Result::Ok(n) => n,
+        Result::Err(e) => "error: " + e,
+    };
+}
+
+test("a target file is named by its `name`, else its file name") {
+    assert!(file_name("/p/board.toml", "name = \"my-board\"\n") == "my-board");
+    assert!(file_name("/p/board.toml", "format = 1\n") == "board");
+    assert!(file_name("rig.toml", "") == "rig");
+}

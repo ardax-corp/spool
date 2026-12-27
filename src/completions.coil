@@ -99,7 +99,7 @@ fn report_flags(Spec s, string path) {
 
 /// Completion values for `--target`: the triples coil cross-builds for.
 fn cross_targets() -> string {
-    return "values:x86_64-pc-windows-gnu,aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,wasm32-wasip1";
+    return "values:x86_64-pc-windows-gnu,aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,wasm32-wasip1,aarch64-linux-android,x86_64-linux-android,aarch64-apple-ios,aarch64-apple-ios-sim,wasm32-unknown-emscripten";
 }
 
 /// spool's command line as a completion spec.
@@ -124,7 +124,7 @@ fn spool_spec() -> string {
     profile_flags(s, "build");
     s.switch("build", "jit", "", "Package the JIT runner");
     s.switch("build", "native", "", "Link a native executable (the default)");
-    s.valued("build", "target", "", "TRIPLE", cross_targets(), "Build for another OS/CPU (see spool target)");
+    s.valued("build", "target", "", "TARGET", cross_targets(), "Build for another OS/CPU, a target file or a [targets.NAME]");
     s.cmd("run", "Build, then run target/NAME ARGS");
     profile_flags(s, "run");
     s.switch("run", "jit", "", "Package the JIT runner");
@@ -133,7 +133,7 @@ fn spool_spec() -> string {
     s.cmd("flags", "Print the flags spool gives coil for this project");
     s.switch("flags", "json", "", "As JSON, with the project's root, entry and kind");
     s.valued("flags", "for", "", "PURPOSE", "values:build,test,run,check", "For this command (default: build)");
-    s.valued("flags", "target", "", "TRIPLE", cross_targets(), "For another OS/CPU");
+    s.valued("flags", "target", "", "TARGET", cross_targets(), "For another OS/CPU, a target file or a [targets.NAME]");
     s.switch("flags", "jit", "", "As for a JIT runner build");
     profile_flags(s, "flags");
     s.switch("flags", "native", "", "As for a native build (the default)");
