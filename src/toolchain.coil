@@ -686,18 +686,18 @@ fn package_mode(string root, string cli) -> Result<string, string> {
     return m;
 }
 
-/// `[build] runtime`: "coil" (the default, the runtime written in Coil that
-/// `coil package` links on its own) or "rust" (`libcoil.a`).
-fn package_runtime(string root) -> Result<string, string> {
+/// Checks `[build] runtime`. The runtime written in Coil ("coil") is the only
+/// one; "rust" asked for the library coil had before it.
+fn check_runtime(string root) -> Result<(), string> {
     let body = manifest_body(join2(root, "coil.toml"))?;
     let r = section_string(body, "build", "runtime")?;
-    if r.len() == 0 {
-        return "coil";
+    if r == "rust" {
+        raise "[build] runtime = \"rust\": the Rust runtime was removed from coil; delete the line";
     }
-    if r != "coil" && r != "rust" {
-        raise format("[build] runtime must be \"coil\" or \"rust\", got \"%s\"", r);
+    if r.len() > 0 && r != "coil" {
+        raise format("[build] runtime must be \"coil\", got \"%s\"", r);
     }
-    return r;
+    return ();
 }
 
 /// What `spool build` makes, from `[package] kind`: "app" (default; an
@@ -741,18 +741,13 @@ fn packaged_shared_rows(string root, string mode) -> Result<Vec<string>, string>
 }
 
 /// The `coil package` flags for shared natives in `mode`: `--no-aot` for
-/// jit, `--runtime rust` for native when `[build] runtime` says so, and
-/// `--ffi-native SPEC` for each shared row (the static link flags come from
-/// natives::package_link_flags).
+/// jit, and `--ffi-native SPEC` for each shared row (the static link flags
+/// come from natives::package_link_flags).
 fn package_native_flags(string root, string mode) -> Result<Vec<string>, string> {
     let out: Vec<string> = Vec::new();
-    let runtime = package_runtime(root)?;
+    check_runtime(root)?;
     if mode == "jit" {
         out.push("--no-aot");
-    } else if runtime == "rust" {
-        // Only when asked for: a coil from before the flag links this one.
-        out.push("--runtime");
-        out.push(runtime);
     }
     let rows = packaged_shared_rows(root, mode)?;
     let specs: Vec<string> = Vec::new();
@@ -1114,11 +1109,6 @@ fn compile_flags(string root) -> Result<Vec<string>, string> {
     return out;
 }
 
-/// The native runtime `coil package` links into a native executable, found
-/// as coil finds it: `COIL_RT_LIB`, else `libcoil.a` beside the real `coil`
-/// binary (symlinks resolved, as coil does), else the copy embedded at the end
-/// of `coil` (a release; "embedded in <coil>"), else `libcoil_rt.a` beside it
-/// (the name before coil-lang renamed it). "" when there is none.
 /// `p` with its symlinks resolved, or `p` when that fails.
 fn resolved_path(string p) -> string {
     let a: Vec<string> = Vec::new();
@@ -1134,32 +1124,4 @@ fn resolved_path(string p) -> string {
         },
         Result::Err(_) => p,
     };
-}
-
-fn coil_runtime_lib(string coil) -> string {
-    let env = env_or("COIL_RT_LIB", "");
-    if env.len() > 0 {
-        return env;
-    }
-    let real = resolved_path(coil);
-    let lib = join2(path_dirname(real), "libcoil.a");
-    if path_exists(lib) {
-        return lib;
-    }
-    let b: Vec<string> = Vec::new();
-    b.push(real);
-    match sh_capture("[ \"$(tail -c 8 \"$1\" 2>/dev/null | head -c 6)\" = COILRT ]", b) {
-        Result::Ok(r) => {
-            let (code, _) = r;
-            if code == 0 {
-                return "embedded in " + real;
-            }
-        },
-        Result::Err(_) => {},
-    }
-    let legacy = join2(path_dirname(real), "libcoil_rt.a");
-    if path_exists(legacy) {
-        return legacy;
-    }
-    return "";
 }
