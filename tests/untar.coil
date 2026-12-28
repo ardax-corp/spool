@@ -128,6 +128,11 @@ test("GNU long names and pax paths name the next entry") {
 test("paths that leave the destination are refused") {
     assert!(strip_path("/etc/passwd", 0).is_err(), "absolute");
     assert!(strip_path("coil/../../x", 1).is_err(), "dot dot");
+    assert!(strip_path("C:/Windows/x", 0).is_err(), "a drive");
+    assert!(strip_path("coil/C:/Windows/x", 1).is_err(), "a drive once stripped");
+    assert!(strip_path("C:x", 0).is_err(), "a drive's current directory");
+    assert!(strip_path("coil/..\\..\\x", 1).is_err(), "dot dot with backslashes");
+    assert!(strip_path("\\\\host\\share\\x", 0).is_err(), "a network share");
     assert!(strip_path("coil/./bin//coil", 1).unwrap_or("") == "bin/coil", "normalised");
     assert!(strip_path("coil", 1).unwrap_or("x") == "", "nothing left");
     let d = dest("escape");
@@ -135,6 +140,8 @@ test("paths that leave the destination are refused") {
     assert!(extract_tar(evil, d, 0).is_err(), "dot dot entry");
     let link = cat([entry("x/l", 511, "2", "../../etc", none())]);
     assert!(extract_tar(link, d, 0).is_err(), "symlink out");
+    let drive = cat([entry("x/l", 511, "2", "C:/Windows", none())]);
+    assert!(extract_tar(drive, d, 0).is_err(), "symlink to a drive");
     let _ = remove_dir_all(d);
 }
 
