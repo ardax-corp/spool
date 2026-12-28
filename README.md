@@ -704,9 +704,9 @@ The cross targets are `x86_64-unknown-linux-musl` and
 `aarch64-unknown-linux-musl` (fully static, any distro),
 `x86_64-pc-windows-gnu`, `aarch64-apple-darwin` and `x86_64-apple-darwin`
 (ad-hoc signed), plus `wasm32-wasip1` (`target/wasm32-wasip1/<name>.wasm`,
-coil's interpreter with the program inside, for wasmtime or Node; no native
-libraries); `spool target list --available` shows which of them the
-release has kits for. glibc Linux and `windows-msvc` build only on their own
+the program compiled to WebAssembly with coil's runtime, for wasmtime or Node;
+only a program that links C libraries needs the kit); `spool target list
+--available` shows which of them the release has kits for. glibc Linux and `windows-msvc` build only on their own
 machines. `--target host` (or the host's own triple) is a normal build.
 
 - `spool target add TRIPLE...` downloads `coil-target-<triple>.tar.gz` from
