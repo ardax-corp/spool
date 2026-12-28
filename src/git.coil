@@ -142,10 +142,15 @@ fn lock_timeout(string bare) -> string {
 
 fn bare_sync_script() -> string {
     // A fetch that fails once (a ref lock another git still held) is tried
-    // again before it fails the install (spool#87).
+    // again before it fails the install (spool#87). A new clone is made
+    // beside the bare path and renamed into place, so an install that finds
+    // a clone there already, however it got past the lock, fetches into it
+    // instead of failing (spool#108).
     return bare_lock_script() + git_env_prefix() + "fetch_bare() { git -C \"$1\" fetch -q --tags --force origin \"+refs/heads/*:refs/heads/*\"; }; " +
            "if [ -d \"$1\" ]; then fetch_bare \"$1\" || { sleep 1; fetch_bare \"$1\"; } || exit 3; " +
-           "else git clone -q --bare -- \"$2\" \"$1\" || exit 3; fi; ";
+           "else t=\"$1.clone.$$\"; rm -rf \"$t\"; git clone -q --bare -- \"$2\" \"$t\" || { rm -rf \"$t\"; exit 3; }; " +
+           "mv -T \"$t\" \"$1\" 2>/dev/null || { [ -e \"$1\" ] || mv \"$t\" \"$1\"; }; " +
+           "if [ -d \"$t\" ]; then rm -rf \"$t\"; fetch_bare \"$1\" || { sleep 1; fetch_bare \"$1\"; } || exit 3; fi; fi; ";
 }
 
 /// Fetch `rev` from `url` into the cache and return the checkout tree id.
