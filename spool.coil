@@ -29,6 +29,7 @@ use cli::color::{color_level_from_env};
 use cachegc::{cache_gc, register_project};
 use targets::{cmd_target, refresh_kits, require_kit, targets_section, resolve_triple, exe_suffix};
 use natives::{host_triple};
+use build_target::{BuildTarget, host_target, is_host, resolve_target, emit_for};
 
 fn usage() -> string {
     return "spool " + spool_version() + " — Coil project and dependency manager
@@ -39,17 +40,20 @@ Project:
   new <name> [--lib] [--no-git]     create a project in ./<name>
   init [--name N] [--lib] [--no-git]
                                     create a project in the current directory
-  build [-o PATH] [--release | --profile NAME] [--jit | --native] [--target TRIPLE]
+  build [-o PATH] [--release | --profile NAME] [--jit | --native] [--target TARGET]
                                     package [entry].file into target/<name>
                                     (a native executable; --jit: the JIT runner;
                                     --target: for another OS/CPU, into
-                                    target/<triple>/<name>, see `spool target`;
+                                    target/<target>/: a triple, a target.toml
+                                    or a [targets.NAME] of coil.toml, see
+                                    `spool target`; Android gets lib<name>.so,
+                                    iOS and target files lib<name>.a;
                                     a profile: dev, release (the default),
                                     size or a [profile.NAME] of coil.toml)
   run [--release | --profile NAME] [--jit | --native] [-- ARGS...]
                                     build, then run target/<name> ARGS
   check                             compile without packaging
-  flags [--json] [--for build|test|run|check] [--target TRIPLE]
+  flags [--json] [--for build|test|run|check] [--target TARGET]
         [--release | --profile NAME]
                                     the flags spool gives coil for this project
   wire [RECIPE...] [FLAGS...]       run wire, the build tool for wire.toml recipes
@@ -267,18 +271,18 @@ fn program_flags(string root, Vec<string> args) -> Result<Vec<string>, string> {
 
 /// `coil package` the project into `output`; `mode` is "native" (an AOT
 /// executable) or "jit" (the JIT runner, `--no-aot`), see package_mode.
-/// `triple` is the target ("" for the host, as before `--target`).
+/// `t` is the target (host_target() for this machine).
 /// `build_args` pick the profile (profile_args).
-fn build_to(string root, string output, Vec<string> build_args, string mode, string triple) -> Result<int, string> {
+fn build_to(string root, string output, Vec<string> build_args, string mode, BuildTarget t) -> Result<int, string> {
     ensure_installed(root)?;
     let entry = entry_of(root)?;
     ensure_dir(path_dirname(output))?;
-    let cross = cross_target(root, mode, triple)?;
+    let cross = cross_target(root, mode, t)?;
     let argv = strs("package");
-    argv = push_all(argv, target_flags(triple));
+    argv = push_all(argv, target_flags(t));
     argv = push_all(argv, program_flags(root, no_strs())?);
     argv = push_all(argv, package_native_flags(root, mode)?);
-    argv = push_all(argv, package_link_flags(root, mode, link_triple(triple))?);
+    argv = push_all(argv, package_link_flags(root, mode, link_triple(t))?);
     argv = push_all(argv, build_args);
     argv.push("-o");
     argv.push(output);
@@ -304,49 +308,60 @@ fn build_to(string root, string output, Vec<string> build_args, string mode, str
 
 /// Where `spool build` writes for a `[package] kind`: target/<name> for an
 /// app, target/lib<name>.a (and <name>.h beside it) for a lib,
-/// target/<name>.ccoil for a module. With `--target` (`triple` not ""),
-/// apps and libs go in target/<triple>/, with the target's `.exe` suffix.
-fn default_output(string root, string kind, string triple) -> string {
+/// target/<name>.ccoil for a module. With `--target`, apps and libs go in
+/// target/<dir>/ (the triple, a target file's name or a `[targets.NAME]`
+/// table's name), named for what they are packaged as there: the target's
+/// executable (`.exe`, `.wasm`, an Emscripten `.html` page),
+/// lib<name>.so (`shared`) or lib<name>.a (`lib`).
+fn default_output(string root, string kind, BuildTarget t) -> string {
     let name = project_name(root);
-    let dir = "target/";
-    if triple.len() > 0 && kind != "module" {
-        dir = "target/" + triple + "/";
+    if kind == "module" {
+        return join2(root, "target/" + name + ".ccoil");
     }
-    if kind == "lib" {
+    let dir = "target/";
+    if t.dir.len() > 0 {
+        dir = "target/" + t.dir + "/";
+    }
+    let emit = emit_for(kind, t);
+    if emit == "lib" {
         return join2(root, dir + "lib" + name + ".a");
     }
-    if kind == "module" {
-        return join2(root, dir + name + ".ccoil");
+    if emit == "shared" {
+        return join2(root, dir + "lib" + name + ".so");
     }
-    return join2(root, dir + name + exe_suffix(triple));
+    return join2(root, dir + name + exe_suffix(t.arg));
 }
 
-/// `--target TRIPLE` for coil package when building for a chosen target.
-fn target_flags(string triple) -> Vec<string> {
-    if triple.len() == 0 {
+/// `--target T` for coil package when building for a chosen target.
+fn target_flags(BuildTarget t) -> Vec<string> {
+    if is_host(t) {
         return no_strs();
     }
-    return strs2("--target", triple);
+    return strs2("--target", t.arg);
 }
 
-/// The triple static natives are fetched for: `triple`, or the host's.
-fn link_triple(string triple) -> string {
-    if triple.len() == 0 {
+/// What static natives are fetched for (`{target}` in a static_url): the
+/// target's triple or name, or the host's triple.
+fn link_triple(BuildTarget t) -> string {
+    if t.natives.len() == 0 {
         return host_triple();
     }
-    return triple;
+    return t.natives;
 }
 
 /// Whether a `mode` build for `triple` is a cross build, after checking it
 /// can run: the target's link kit is installed for this coil, and every
 /// native is linked statically, since a shared library spool has is the
 /// host's (the static_url archives are fetched per target).
-fn cross_target(string root, string mode, string triple) -> Result<bool, string> {
-    if triple.len() == 0 || triple == host_triple() {
+fn cross_target(string root, string mode, BuildTarget t) -> Result<bool, string> {
+    if is_host(t) {
         return false;
     }
-    require_kit(require_coil()?, triple)?;
-    if triple.starts_with("wasm") {
+    let triple = t.natives;
+    if t.kit {
+        require_kit(require_coil()?, t.arg)?;
+    }
+    if t.arg.starts_with("wasm32-wasi") {
         // The .wasm is the MIR interpreter with the program inside: it
         // links nothing and loads no native library.
         let rows = package_native_rows(root)?;
@@ -377,26 +392,29 @@ fn cross_target(string root, string mode, string triple) -> Result<bool, string>
     return true;
 }
 
-/// `[package] kind = "lib"`: the program as a static library with the
-/// runtime inside and its C header beside it (`coil package --emit lib`),
-/// for a host to link. Static natives go in with `--link-static`; their
-/// `link_args` belong to the host's own link, so they are printed.
-fn build_lib(string root, string output, Vec<string> build_args, string triple) -> Result<int, string> {
+/// `[package] kind = "lib"`, or an app for a target that loads or links it
+/// (Android, iOS, a target file): the program as a library with the runtime
+/// inside and its C header beside it (`coil package --emit lib|shared`),
+/// for a host to link or load. Static natives go in with `--link-static`;
+/// for a static library their `link_args` belong to the host's own link,
+/// so they are printed.
+fn build_lib(string root, string output, Vec<string> build_args, BuildTarget t, string emit) -> Result<int, string> {
     ensure_installed(root)?;
     let entry = entry_of(root)?;
     ensure_dir(path_dirname(output))?;
-    let cross = cross_target(root, "native", triple)?;
+    let cross = cross_target(root, "native", t)?;
     let argv = strs("package");
     argv.push("--emit");
-    argv.push("lib");
-    argv = push_all(argv, target_flags(triple));
+    argv.push(emit);
+    argv = push_all(argv, target_flags(t));
     argv = push_all(argv, program_flags(root, no_strs())?);
     argv = push_all(argv, package_native_flags(root, "native")?);
-    let link = package_link_flags(root, "native", link_triple(triple))?;
+    let link = package_link_flags(root, "native", link_triple(t))?;
     let host_args: Vec<string> = Vec::new();
     let i = 0;
     while i + 1 < link.len() {
-        if link[i] == "--link-arg" {
+        // A shared library is linked here, so its link args go to coil.
+        if link[i] == "--link-arg" && emit == "lib" {
             host_args.push(link[i + 1]);
         } else {
             argv.push(link[i]);
@@ -486,34 +504,38 @@ fn cmd_build(Vec<string> rest) -> Result<int, string> {
     valued.push("--target");
     valued.push("--profile");
     let p = parse_args(rest, valued, strs3("--jit", "--native", "--release"))?;
-    at_most(positionals(p), 0, "spool build [-o PATH] [--release | --profile NAME] [--jit | --native] [--target TRIPLE]")?;
+    at_most(positionals(p), 0, "spool build [-o PATH] [--release | --profile NAME] [--jit | --native] [--target TARGET]")?;
     let root = find_project()?;
     let kind = build_kind(root)?;
-    let triple = "";
+    let t = host_target();
     if opt(p, "--target").len() > 0 {
-        triple = resolve_triple(opt(p, "--target"))?;
         if kind == "module" {
             raise "a [package] kind = \"module\" archive runs on any target; build it without --target";
         }
+        t = resolve_target(root, opt(p, "--target"))?;
     }
     let o = opt(p, "-o");
     if o.len() == 0 {
         o = opt(p, "--output");
     }
     if o.len() == 0 {
-        o = default_output(root, kind, triple);
+        o = default_output(root, kind, t);
     }
     let lvl = profile_args(root, p)?;
     let mode = mode_flag(p)?;
+    let emit = emit_for(kind, t);
+    if kind == "app" && emit != "exe" && mode.len() > 0 {
+        raise format("--jit and --native choose how an executable is packaged; for %s the app is a library (emit = \"%s\")", t.dir, emit);
+    }
     if kind != "app" && mode.len() > 0 {
         raise format("--jit and --native choose how an app is packaged; a %s is built one way", kind);
     }
-    if kind == "lib" {
-        build_lib(root, o, lvl, triple)?;
-    } else if kind == "module" {
+    if kind == "module" {
         build_module(root, o)?;
+    } else if emit != "exe" {
+        build_lib(root, o, lvl, t, emit)?;
     } else {
-        build_to(root, o, lvl, package_mode(root, mode)?, triple)?;
+        build_to(root, o, lvl, package_mode(root, mode)?, t)?;
     }
     say("built " + o);
     return 0;
@@ -524,11 +546,11 @@ fn cmd_run(Vec<string> rest) -> Result<int, string> {
     let root = find_project()?;
     let kind = build_kind(root)?;
     if kind != "app" {
-        raise format("a [package] kind = \"%s\" project has no program to run; `spool build` writes %s for a host", kind, default_output(root, kind, ""));
+        raise format("a [package] kind = \"%s\" project has no program to run; `spool build` writes %s for a host", kind, default_output(root, kind, host_target()));
     }
-    let o = default_output(root, kind, "");
+    let o = default_output(root, kind, host_target());
     let lvl = profile_args(root, p)?;
-    build_to(root, o, lvl, package_mode(root, mode_flag(p)?)?, "")?;
+    build_to(root, o, lvl, package_mode(root, mode_flag(p)?)?, host_target())?;
     let argv = push_all(positionals(p), raw_args(p));
     return spawn(o, argv)?;
 }
@@ -1533,7 +1555,7 @@ fn cmd_flags(Vec<string> rest) -> Result<int, string> {
     at_most(
         positionals(p),
         0,
-        "spool flags [--json] [--for build|test|run|check] [--target TRIPLE] [--jit | --native] [--release | --profile NAME]",
+        "spool flags [--json] [--for build|test|run|check] [--target TARGET] [--jit | --native] [--release | --profile NAME]",
     )?;
     let purpose = opt(p, "--for");
     if purpose.len() == 0 {
@@ -1546,22 +1568,24 @@ fn cmd_flags(Vec<string> rest) -> Result<int, string> {
     ensure_installed(root)?;
     let flags = program_flags(root, no_strs())?;
     let package: Vec<string> = Vec::new();
-    let triple = "";
+    let t = host_target();
     if opt(p, "--target").len() > 0 {
-        triple = resolve_triple(opt(p, "--target"))?;
+        t = resolve_target(root, opt(p, "--target"))?;
     }
     let kind = build_kind(root)?;
     let mode = "";
-    if purpose == "build" {
-        if kind == "app" {
+    let emit = "";
+    if purpose == "build" && kind != "module" {
+        emit = emit_for(kind, t);
+        if emit == "exe" {
             mode = package_mode(root, mode_flag(p)?)?;
-            package = push_all(package, target_flags(triple));
+            package = push_all(package, target_flags(t));
             package = push_all(package, package_native_flags(root, mode)?);
-            package = push_all(package, package_link_flags(root, mode, link_triple(triple))?);
-        } else if kind == "lib" {
-            package = push_all(package, target_flags(triple));
+            package = push_all(package, package_link_flags(root, mode, link_triple(t))?);
+        } else {
+            package = push_all(package, target_flags(t));
             package.push("--emit");
-            package.push("lib");
+            package.push(emit);
             package = push_all(package, package_native_flags(root, "native")?);
         }
     }
@@ -1581,7 +1605,8 @@ fn cmd_flags(Vec<string> rest) -> Result<int, string> {
         fields.push("\"mode\":" + json_str(mode));
         fields.push("\"entry\":" + json_str(entry));
         fields.push("\"for\":" + json_str(purpose));
-        fields.push("\"target\":" + json_str(triple));
+        fields.push("\"target\":" + json_str(t.arg));
+        fields.push("\"emit\":" + json_str(emit));
         fields.push("\"flags\":" + json_list(flags));
         fields.push("\"package\":" + json_list(package));
         fields.push("\"profile\":" + json_str(profile));

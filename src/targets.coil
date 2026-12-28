@@ -96,6 +96,10 @@ fn exe_suffix(string triple) -> string {
     if triple.contains("-windows") {
         return ".exe";
     }
+    if triple.contains("-emscripten") {
+        // The page; the .js and .wasm it loads go beside it.
+        return ".html";
+    }
     if triple.starts_with("wasm") {
         return ".wasm";
     }
