@@ -232,14 +232,14 @@ way the library resolves them itself.
 | `new <name> [--lib] [--no-git]` / `init` | scaffold `coil.toml`, `src/`, `tests/`, `.gitignore` (and `git init`) |
 | `build [-o PATH] [--release \| --profile NAME] [--jit \| --native] [--target TARGET]` | `coil package` of `[entry].file` (default `src/main.coil`) into `target/<name>`: a native executable, or the JIT runner with `--jit` (see [Packaging mode](#packaging-mode)); the shared natives it pins go into the natives cache. `--target` builds for another OS or CPU into `target/<triple>/<name>`, or for Android, iOS, the web or a target file of your own (see [Cross builds](#cross-builds)). A `lib` or `module` project builds for a host instead (see [Embedding](#embedding)). A build uses coil's release profile unless `--profile` picks another (see [Build profiles](#build-profiles)) |
 | `run [--release \| --profile NAME] [--jit \| --native] [-- ARGS]` | build, then exec `target/<name>` with ARGS and its exit code |
-| `check` | `coil compile` without packaging |
+| `check` | `coil compile` without packaging. `--deny-warnings` here, on `build` and on `run` treats warnings in the project's own code as errors (dependencies keep theirs) |
 | `clean [--all]` | remove `target/` (`--all`: also `.spool/`) |
 | `flags [--json] [--for build\|test\|run\|check] [--target TARGET] [--release \| --profile NAME]` | print the flags spool gives coil for this project (module roots, grants, and with `--for build` the `coil package` flags), for tools that run coil themselves; `--json` adds the project's root, name, kind, entry and the coil spool uses; a profile adds `profile` and `profile_flags`, the profile as coil flags |
 | `wire [ARGS]` | run [wire](https://github.com/ardax-corp/wire), the build tool for `wire.toml` recipes (`$WIRE`, else `wire` on `PATH`, else `~/.coil/bin/wire`), with `SPOOL` set to this spool |
 | `test [PATH] [FLAGS]` | `coil test` (default `./tests`): `--coverage`, `--seed N`, `-j N`, `--fail-fast`, … |
 | `coverage [PATH] [FLAGS]` | `test --coverage`: per-file coverage table and `target/coverage/lcov.info` (`--coverage-out F`, `--coverage-per-test F`) |
 | `infect [PATH] [FLAGS]` | mutation testing (`coil mutate`): `--files GLOB`, `--operators`, `--min-score P`, `--json`, … |
-| `fmt [--check] [PATHS]` | `coil fmt` (default `src tests`) |
+| `fmt [--check] [--fix] [PATHS]` | `coil fmt` (default `src tests`); `--fix` also rewrites longhand code into idiomatic Coil |
 | `debug [FILE] [FLAGS]` | `coil debug` on `[entry].file` (`--dap` for an IDE adapter) |
 | `dissect [FILE] [FLAGS]` | `coil dissect` of `[entry].file` (`--fn`, `--hir`, `--ast`, …) |
 | `doc [show NAME \| search WORDS] [FLAGS]` | `coil doc`: HTML (or `-f markdown\|man\|json`) from `///` comments into `target/doc`, with the builtins, the stdlib and every linked package documented beside the project so its docs link into them (`--no-builtins`, `--no-deps`); `show` / `search` read the same libraries in the terminal. `[doc]` in `coil.toml` sets the defaults (see below); a `coil-doc.toml` in the project root takes over and spool only forwards the flags |

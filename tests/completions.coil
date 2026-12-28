@@ -22,6 +22,13 @@ test("forwarded commands take coil's flags") {
     assert!(spec.contains("\nlike\tdissect\tdissect\n"));
 }
 
+test("commands that compile the project can deny warnings") {
+    let spec = spool_spec();
+    for c in ["build", "run", "check"] {
+        assert!(spec.contains("\nflag\t" + c + "\t") && spec.contains(c + "\tdeny-warnings"));
+    }
+}
+
 test("every record has its fields") {
     for line in spool_spec().split("\n") {
         if line.len() == 0 {

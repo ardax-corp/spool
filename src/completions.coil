@@ -92,6 +92,10 @@ fn profile_flags(Spec s, string path) {
     s.valued(path, "profile", "", "NAME", "values:dev,release,size", "Build profile: dev, release, size or a [profile.NAME] of coil.toml");
 }
 
+fn deny_switch(Spec s, string path) {
+    s.switch(path, "deny-warnings", "", "Treat warnings as errors");
+}
+
 fn report_flags(Spec s, string path) {
     s.valued(path, "color", "", "WHEN", "values:auto,always,never", "Color the report");
     s.switch(path, "plain", "", "coil's own text report");
@@ -122,14 +126,17 @@ fn spool_spec() -> string {
     s.cmd("build", "Package [entry].file into target/NAME");
     s.valued("build", "output", "o", "PATH", "file", "Where to write the executable");
     profile_flags(s, "build");
+    deny_switch(s, "build");
     s.switch("build", "jit", "", "Package the JIT runner");
     s.switch("build", "native", "", "Link a native executable (the default)");
     s.valued("build", "target", "", "TARGET", cross_targets(), "Build for another OS/CPU, a target file or a [targets.NAME]");
     s.cmd("run", "Build, then run target/NAME ARGS");
     profile_flags(s, "run");
+    deny_switch(s, "run");
     s.switch("run", "jit", "", "Package the JIT runner");
     s.switch("run", "native", "", "Link a native executable (the default)");
     s.cmd("check", "Compile without packaging");
+    deny_switch(s, "check");
     s.cmd("flags", "Print the flags spool gives coil for this project");
     s.switch("flags", "json", "", "As JSON, with the project's root, entry and kind");
     s.valued("flags", "for", "", "PURPOSE", "values:build,test,run,check", "For this command (default: build)");
@@ -153,6 +160,7 @@ fn spool_spec() -> string {
     report_flags(s, "infect");
     s.cmd("fmt", "Format sources (default: src tests)");
     s.switch("fmt", "check", "", "Exit 1 if files would change (no writes)");
+    s.switch("fmt", "fix", "", "Also rewrite longhand code into idiomatic Coil");
     s.arg("fmt", "PATH", "file", true, "Files or directories");
     s.cmd("debug", "Debugger REPL on [entry].file (--dap: IDE)");
     s.like("debug", "debug");

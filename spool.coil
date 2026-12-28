@@ -53,6 +53,8 @@ Project:
   run [--release | --profile NAME] [--jit | --native] [-- ARGS...]
                                     build, then run target/<name> ARGS
   check                             compile without packaging
+                                    (build, run and check: --deny-warnings
+                                    makes warnings errors)
   flags [--json] [--for build|test|run|check] [--target TARGET]
         [--release | --profile NAME]
                                     the flags spool gives coil for this project
@@ -69,7 +71,7 @@ Language tools (flags go to coil unchanged; see `spool <cmd> --help`):
                                     --min-score P, --operators, ...)
     test/infect also take --color auto|always|never and --plain (coil's
     own text report); --json prints coil's raw NDJSON events
-  fmt [--check] [PATHS...]          format sources (default: src tests)
+  fmt [--check] [--fix] [PATHS...]  format sources (default: src tests)
   debug [FILE] [FLAGS...]           debugger REPL on [entry].file (--dap: IDE)
   dissect [FILE] [FLAGS...]         dump MIR / HIR / AST of [entry].file
   doc [show NAME | search WORDS] [FLAGS...]
@@ -442,12 +444,13 @@ fn build_lib(string root, string output, Vec<string> build_args, BuildTarget t, 
 /// `[package] kind = "module"`: the program as a `.ccoil` archive that a
 /// host loads on the JIT (`coil_runtime_load`) and reloads after a rebuild.
 /// A loaded program loads no native library yet, so natives are not built.
-fn build_module(string root, string output) -> Result<int, string> {
+fn build_module(string root, string output, Vec<string> flags) -> Result<int, string> {
     ensure_installed(root)?;
     let entry = entry_of(root)?;
     ensure_dir(path_dirname(output))?;
     let argv = strs("compile");
     argv = push_all(argv, program_flags(root, no_strs())?);
+    argv = push_all(argv, flags);
     argv.push("-o");
     argv.push(output);
     argv.push(entry);
@@ -499,12 +502,20 @@ fn profile_args(string root, Vec<string> p) -> Result<Vec<string>, string> {
     return profile_flags(manifest_body(join2(root, "coil.toml"))?, name)?;
 }
 
+/// `--deny-warnings` for coil when `p` has it.
+fn deny_args(Vec<string> p) -> Vec<string> {
+    if has(p, "--deny-warnings") {
+        return strs("--deny-warnings");
+    }
+    return no_strs();
+}
+
 fn cmd_build(Vec<string> rest) -> Result<int, string> {
     let valued = strs4("-o", "--output", "-O", "--opt-level");
     valued.push("--target");
     valued.push("--profile");
-    let p = parse_args(rest, valued, strs3("--jit", "--native", "--release"))?;
-    at_most(positionals(p), 0, "spool build [-o PATH] [--release | --profile NAME] [--jit | --native] [--target TARGET]")?;
+    let p = parse_args(rest, valued, strs4("--jit", "--native", "--release", "--deny-warnings"))?;
+    at_most(positionals(p), 0, "spool build [-o PATH] [--release | --profile NAME] [--jit | --native] [--target TARGET] [--deny-warnings]")?;
     let root = find_project()?;
     let kind = build_kind(root)?;
     let t = host_target();
@@ -521,7 +532,7 @@ fn cmd_build(Vec<string> rest) -> Result<int, string> {
     if o.len() == 0 {
         o = default_output(root, kind, t);
     }
-    let lvl = profile_args(root, p)?;
+    let lvl = push_all(profile_args(root, p)?, deny_args(p));
     let mode = mode_flag(p)?;
     let emit = emit_for(kind, t);
     if kind == "app" && emit != "exe" && mode.len() > 0 {
@@ -531,7 +542,7 @@ fn cmd_build(Vec<string> rest) -> Result<int, string> {
         raise format("--jit and --native choose how an app is packaged; a %s is built one way", kind);
     }
     if kind == "module" {
-        build_module(root, o)?;
+        build_module(root, o, deny_args(p))?;
     } else if emit != "exe" {
         build_lib(root, o, lvl, t, emit)?;
     } else {
@@ -542,22 +553,22 @@ fn cmd_build(Vec<string> rest) -> Result<int, string> {
 }
 
 fn cmd_run(Vec<string> rest) -> Result<int, string> {
-    let p = parse_args(rest, strs3("-O", "--opt-level", "--profile"), strs3("--jit", "--native", "--release"))?;
+    let p = parse_args(rest, strs3("-O", "--opt-level", "--profile"), strs4("--jit", "--native", "--release", "--deny-warnings"))?;
     let root = find_project()?;
     let kind = build_kind(root)?;
     if kind != "app" {
         raise format("a [package] kind = \"%s\" project has no program to run; `spool build` writes %s for a host", kind, default_output(root, kind, host_target()));
     }
     let o = default_output(root, kind, host_target());
-    let lvl = profile_args(root, p)?;
+    let lvl = push_all(profile_args(root, p)?, deny_args(p));
     build_to(root, o, lvl, package_mode(root, mode_flag(p)?)?, host_target())?;
     let argv = push_all(positionals(p), raw_args(p));
     return spawn(o, argv)?;
 }
 
 fn cmd_check(Vec<string> rest) -> Result<int, string> {
-    let p = parse_args(rest, no_strs(), no_strs())?;
-    at_most(positionals(p), 0, "spool check")?;
+    let p = parse_args(rest, no_strs(), strs("--deny-warnings"))?;
+    at_most(positionals(p), 0, "spool check [--deny-warnings]")?;
     let root = find_project()?;
     ensure_installed(root)?;
     let entry = entry_of(root)?;
@@ -565,6 +576,7 @@ fn cmd_check(Vec<string> rest) -> Result<int, string> {
     ensure_dir(dir)?;
     let argv = strs("compile");
     argv = push_all(argv, program_flags(root, no_strs())?);
+    argv = push_all(argv, deny_args(p));
     argv.push("-o");
     argv.push(join2(dir, project_name(root) + ".ccoil"));
     argv.push(entry);
