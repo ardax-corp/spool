@@ -168,6 +168,8 @@ test("script paths stay in the project tree") {
     assert!(script_rel_ok("./scripts/pre-install.sh"));
     assert!(script_rel_ok("../evil.sh") == false);
     assert!(script_rel_ok("/tmp/x.sh") == false);
+    assert!(script_rel_ok("C:/tmp/x.sh") == false);
+    assert!(script_rel_ok("..\\evil.sh") == false);
 }
 
 test("deps_insert_line keeps entries together and ends with a newline") {

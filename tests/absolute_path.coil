@@ -1,0 +1,30 @@
+// A Windows path with a drive is absolute (#105): spool used to join it to
+// the project's root.
+use tests::assert;
+use util::{join2, path_is_absolute, stays_below};
+
+test("a drive path is absolute, a drive's current directory is not") {
+    assert!(path_is_absolute("/work/lib"));
+    assert!(path_is_absolute("D:/work/lib"));
+    assert!(path_is_absolute("d:\\work\\lib"));
+    assert!(path_is_absolute("\\\\host\\share"));
+    assert!(path_is_absolute("D:lib") == false);
+    assert!(path_is_absolute("lib") == false);
+    assert!(path_is_absolute("1:/lib") == false);
+    assert!(path_is_absolute("D") == false);
+    assert!(path_is_absolute("") == false);
+}
+
+test("joining keeps an absolute path as it is written") {
+    assert!(join2("C:/Users/me/app", "D:/work/coil-stdlib") == "D:/work/coil-stdlib");
+    assert!(join2("/home/me/app", "/work/coil-stdlib") == "/work/coil-stdlib");
+    assert!(join2("C:/Users/me/app", "../lib") == "C:/Users/me/app/../lib");
+}
+
+test("a path that may leave its directory is known by either separator") {
+    assert!(stays_below("native/lib"));
+    assert!(stays_below("./a..b/c"));
+    assert!(stays_below("D:lib") == false);
+    assert!(stays_below("\\lib") == false);
+    assert!(stays_below("a/..\\..\\b") == false);
+}

@@ -1,7 +1,7 @@
 // Locate the coil toolchain and turn a project manifest into coil flags.
 use env::var;
 use string::format;
-use util::{join2, join3, path_exists, path_dirname, path_is_absolute, home_dir, trim_or, vec_has, tsv_field, source_stem, source_file};
+use util::{join2, join3, path_exists, path_dirname, path_is_absolute, stays_below, home_dir, trim_or, vec_has, tsv_field, source_stem, source_file};
 use roots::{dep_module_roots, dep_checkouts, checkout_module_root, dep_named_roots};
 use proc::{which, sh_capture, first_line, sha256_of};
 use manifest::{manifest_body, manifest_validate, module_roots_parse, dep_prefixes_parse, section_string, section_bool, section_strings, trusted_deps_parse, ffi_natives_parse, native_name, native_package, native_version, native_path, native_requires, native_requires_hint, native_static, native_is_static, native_trusted};
@@ -436,18 +436,7 @@ fn ffi_native_flags(string root) -> Result<Vec<string>, string> {
 
 /// Relative and free of `..` segments, so it stays inside the checkout.
 fn inside_checkout(string p) -> bool {
-    if p.len() == 0 || path_is_absolute(p) {
-        return false;
-    }
-    let parts = p.split("/");
-    let i = 0;
-    while i < parts.len() {
-        if parts[i] == ".." {
-            return false;
-        }
-        i = i + 1;
-    }
-    return true;
+    return p.len() > 0 && stays_below(p);
 }
 
 fn is_directory(string p) -> bool {
