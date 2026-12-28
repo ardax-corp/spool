@@ -7,6 +7,7 @@ use io::fs::exists;
 use string::{format, to_bytes};
 use toml::{Toml, TomlValue, TomlError};
 use semver::is_version_range;
+use util::stays_below;
 
 fn make_git_rev_dep(string name, string git, string version, string rev) -> string {
     return "g\t" + name + "\t" + git + "\t" + version + "\t" + rev;
@@ -329,21 +330,7 @@ fn script_slot_known(string k) -> bool {
 }
 
 fn script_rel_ok(string p) -> bool {
-    if p.len() == 0 {
-        return false;
-    }
-    if p.starts_with("/") {
-        return false;
-    }
-    let parts = p.split("/");
-    let i = 0;
-    while i < parts.len() {
-        if parts[i] == ".." {
-            return false;
-        }
-        i = i + 1;
-    }
-    return true;
+    return p.len() > 0 && stays_below(p);
 }
 
 fn package_include_read(string path) -> Result<string, string> {

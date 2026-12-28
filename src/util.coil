@@ -15,7 +15,7 @@ fn join2(string a, string b) -> string {
     if b.len() == 0 {
         return a;
     }
-    if b.starts_with("/") {
+    if path_is_absolute(b) {
         return b;
     }
     if a.ends_with("/") {
@@ -32,8 +32,41 @@ fn join4(string a, string b, string c, string d) -> string {
     return join2(join3(a, b, c), d);
 }
 
+/// Whether `p` starts with a Windows drive (`D:`).
+fn has_drive(string p) -> bool {
+    if p.len() < 2 || p.slice(1, 2).unwrap_or("") != ":" {
+        return false;
+    }
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    return letters.contains(p.slice(0, 1).unwrap_or(" "));
+}
+
+/// `/x`, and on Windows `D:/x`, `D:\x` and `\\host\share` too. The spelling
+/// decides, not the host: a manifest means the same everywhere. `D:x` is
+/// relative to that drive's current directory, so it is not absolute.
 fn path_is_absolute(string p) -> bool {
-    return p.starts_with("/");
+    if p.starts_with("/") || p.starts_with("\\\\") {
+        return true;
+    }
+    let after = p.slice(2, 3).unwrap_or("");
+    return has_drive(p) && (after == "/" || after == "\\");
+}
+
+/// Whether `p` can only name something below the directory it is joined to:
+/// not absolute, no drive and no `..`, with either separator (Windows takes
+/// both).
+fn stays_below(string p) -> bool {
+    if p.starts_with("/") || p.starts_with("\\") || has_drive(p) {
+        return false;
+    }
+    for part in p.split("/") {
+        for piece in part.split("\\") {
+            if piece == ".." {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 fn path_dirname(string p) -> string {

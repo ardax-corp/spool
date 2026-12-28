@@ -7,7 +7,7 @@ use text::{Joined, Searchable, Text};
 use io::file::{read_bytes, write_bytes};
 use io::fs::{create_dir_all, symlink, remove_file};
 use gzip::{decompress};
-use util::{join2};
+use util::{join2, path_is_absolute, stays_below};
 
 fn field(Vec<byte> b, int at, int len) -> string {
     let out: Vec<byte> = Vec::new();
@@ -78,25 +78,30 @@ fn pax_path(Vec<byte> data) -> string {
 }
 
 /// `name` with its first `strip` components removed, or "" when nothing is
-/// left. Fails for an absolute name or one with a `..` component.
+/// left. Fails for an absolute name, one on a Windows drive, or one with a
+/// `..` component.
 fn strip_path(string name, int strip) -> Result<string, string> {
-    if name.starts_with("/") {
+    if path_is_absolute(name) {
         raise "absolute path in archive: " + name;
+    }
+    if !stays_below(name) {
+        raise "archive path leaves the archive: " + name;
     }
     let parts = name.split("/");
     let kept: Vec<string> = Vec::new();
     let i = 0;
     while i < parts.len() {
         let p = parts[i];
-        if p == ".." {
-            raise "`..` in archive path: " + name;
-        }
         if i >= strip && p != "" && p != "." {
             kept.push(p);
         }
         i = i + 1;
     }
-    return kept.join("/");
+    let rel = kept.join("/");
+    if !stays_below(rel) {
+        raise "archive path leaves the archive: " + name;
+    }
+    return rel;
 }
 
 /// One unpacked entry: its path under the destination and its mode.
@@ -191,7 +196,7 @@ fn extract_tar(Vec<byte> tar, string dest, int strip) -> Result<Vec<Entry>, stri
             };
         }
         if kind == "2" {
-            if link.starts_with("/") || link.contains("..") {
+            if !stays_below(link) || link.contains("..") {
                 raise "symlink out of the archive: " + name + " -> " + link;
             }
             let _ = remove_file(out);
