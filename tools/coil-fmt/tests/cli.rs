@@ -279,18 +279,6 @@ fn stdin_is_formatted_to_stdout() {
     assert!(err.contains("<stdin>"), "{err}");
 }
 
-#[test]
-fn suggest_lists_rewrites_with_their_ranges() {
-    let (code, out, _) = with_stdin(&["--suggest"], LONGHAND);
-    assert_eq!(code, Some(0));
-    let found: serde_json::Value = serde_json::from_str(&out).expect("json");
-    let one = found.as_array().unwrap().iter().find(|r| r["rule"] == "compound_assign").expect("compound_assign");
-    let range = one["start"].as_u64().unwrap() as usize..one["end"].as_u64().unwrap() as usize;
-    assert!(LONGHAND[range.clone()].starts_with("n = n + xs[i]"), "{one}");
-    assert!(one["replacement"].as_str().unwrap().starts_with("n += xs[i]"), "{one}");
-    assert_eq!(with_stdin(&["--suggest"], "fn main( {\n").1, "[]\n");
-}
-
 const LONGHAND: &str = "fn sum(Vec<int> xs) -> int {
     let n = 0;
     let i = 0;

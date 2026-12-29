@@ -16,6 +16,8 @@ parser = { workspace = true }
 reporting = { workspace = true }
 clap = { workspace = true }
 chumsky = { version = "0.13", default-features = false }
+
+[dev-dependencies]
 serde_json = { workspace = true }
 
 # musl's own allocator makes the static Linux build several times slower.

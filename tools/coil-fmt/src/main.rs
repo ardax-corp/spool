@@ -3,9 +3,8 @@
 //! Preserves `//` comments and `///` docs attached to declarations. Default
 //! rewrites in place; `--check` exits non-zero when reformatting would change a file.
 //! `--fix` first rewrites longhand code into the construct the language has for
-//! it ([`parser::idiom`]).
-//! `-` formats stdin to stdout and `--suggest` lists its rewrites as JSON; the
-//! language server uses both.
+//! it ([`idiom`]).
+//! `-` formats stdin to stdout.
 //! A legacy `.hy` source is written to its `.coil` name and the `.hy` removed.
 
 use std::fs;
@@ -50,11 +49,8 @@ struct FmtArgs {
     /// (syntax newer than this formatter)
     #[arg(long, requires = "check")]
     skip_unparsed: bool,
-    /// Print the rewrites --fix would make to stdin as JSON
-    #[arg(long, hide = true, conflicts_with_all = ["check", "fix", "paths"])]
-    suggest: bool,
     /// Files or directories to format; `-` is stdin
-    #[arg(required_unless_present = "suggest", value_name = "PATH")]
+    #[arg(required = true, value_name = "PATH")]
     paths: Vec<PathBuf>,
 }
 
@@ -168,26 +164,6 @@ fn format_stdin(check: bool, fix: bool) -> Result<bool, String> {
     Ok(formatted != src)
 }
 
-/// `coil-fmt --suggest`: each rewrite `--fix` would make to stdin, with its
-/// byte range; none when it does not parse.
-fn suggest_stdin() -> Result<(), String> {
-    let rewrites: Vec<_> = idiom::suggestions(&read_stdin()?)
-        .unwrap_or_default()
-        .iter()
-        .map(|r| {
-            serde_json::json!({
-                "start": r.range.start,
-                "end": r.range.end,
-                "rule": r.rule.name(),
-                "advice": r.rule.advice(),
-                "replacement": r.replacement,
-            })
-        })
-        .collect();
-    println!("{}", serde_json::Value::from(rewrites));
-    Ok(())
-}
-
 /// Format `path`; a legacy `.hy` file is written to its `.coil` name and the
 /// old file removed. With `fix`, idiomatic rewrites come first. Returns whether
 /// anything changed (or would, with `check`).
@@ -268,8 +244,8 @@ fn main() {
         }
     };
 
-    if args.suggest || args.paths == [Path::new("-")] {
-        let done = if args.suggest { suggest_stdin().map(|()| false) } else { format_stdin(args.check, args.fix) };
+    if args.paths == [Path::new("-")] {
+        let done = format_stdin(args.check, args.fix);
         match done {
             Ok(changed) => exit(i32::from(args.check && changed)),
             Err(e) => {
