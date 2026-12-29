@@ -49,7 +49,7 @@ EXTRA_LIBS="cli:coil-cli tui:coil-tui http:coil-http tls:coil-tls gzip:coil-gzip
 # Where libtls.a comes from when no checkout has one: coil-tls's edge release.
 COIL_TLS_RELEASE_URL="${COIL_TLS_RELEASE_URL:-https://github.com/ardax-corp/coil-tls/releases/download/edge}"
 # Binaries next to coil that it re-execs, plus the packaging runner.
-COIL_TOOLS="coil-embed coil-test coil-fmt coil-lsp coil-debug coil-dissect"
+COIL_TOOLS="coil-embed coil-test coil-lsp coil-debug coil-dissect"
 COIL_RELEASES_URL="${COIL_RELEASES_URL:-https://api.github.com/repos/ardax-corp/coil-lang/releases}"
 # Where a downloaded coil comes from: `stable` (the latest tagged release),
 # `edge` (the rolling pre-release rebuilt from coil-lang main after every green

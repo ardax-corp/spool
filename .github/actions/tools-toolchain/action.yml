@@ -1,0 +1,35 @@
+name: Toolchain for tools/
+description: Rust with the targets scripts/build_tools.sh needs for TRIPLES, a C compiler for them, and a cargo cache.
+
+inputs:
+  triples:
+    description: Space-separated release triples, or empty for this host only.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Rust targets
+      shell: bash
+      env:
+        TRIPLES: ${{ inputs.triples }}
+      run: |
+        rustup toolchain install stable --profile minimal --component clippy --no-self-update
+        rustup default stable
+        for triple in $TRIPLES; do
+          rustup target add "${triple/-unknown-linux-gnu/-unknown-linux-musl}"
+        done
+
+    # Static Linux builds: the parser's stack switching and the allocator
+    # have some C and assembly.
+    - name: musl C compiler
+      if: runner.os == 'Linux' && inputs.triples != ''
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y musl-tools
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: tools
+        key: ${{ inputs.triples }}
