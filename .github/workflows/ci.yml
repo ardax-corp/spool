@@ -16,6 +16,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # coil-fmt, coil-doc, coil-lsp and coil-verify: Rust, on coil-lang's parser
+  # and compiler.
+  tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/tools-toolchain
+
+      - name: Clippy
+        working-directory: tools
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      # The round trip over coil-lang's sources included. A language server
+      # test builds a program with coil.
+      - name: Tests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          # The solver coil-verify's tests prove with.
+          sudo apt-get update
+          sudo apt-get install -y z3
+          COIL="$(./bootstrap.sh --channel edge --coil-only)"
+          export COIL
+          cd tools
+          cargo test --locked
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -60,6 +87,10 @@ jobs:
 
       - name: Doctor
         run: ./target/spool doctor
+
+      # The published ones, for `spool fmt` in the smoke tests.
+      - name: coil-fmt, coil-doc, coil-lsp and coil-verify
+        run: ./target/spool setup --channel edge --tools-only || echo "::warning::no published coil-fmt; using the one beside coil"
 
       - name: Unit tests
         run: |

@@ -1,0 +1,19 @@
+[package]
+name = "coil-verify"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "coil-verify"
+path = "src/main.rs"
+
+[dependencies]
+coil-args = { workspace = true }
+compiler = { workspace = true }
+comptime = { workspace = true }
+reporting = { workspace = true }
+clap = { workspace = true }
+
+# musl's own allocator makes the static Linux build several times slower.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }

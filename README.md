@@ -8,7 +8,8 @@ executable.
 - **Dependencies**: git (semver tags or a pinned `rev`) and path deps, a
   `coil.lock`, transitive resolution, `add`/`remove`/`update`, `tree`, `outdated`
 - **Natives**: `download` fetches `[[ffi.native]]` shared libraries
-- **Tooling**: `doctor`, `cache`
+- **Tooling**: `doctor`, `cache`, and the sources of `coil fmt`,
+  `coil doc` and `coil lsp` ([`tools/`](tools))
 
 coil does not read `[module].roots` from `coil.toml`, so module roots come
 from `--root` flags. spool builds those flags from the manifest, the linked
@@ -49,7 +50,13 @@ That is the whole install. `spool setup`:
   sha256 against the release's `SHA256SUMS` while it arrives (a release
   without one, or a mismatch, is refused);
 - unpacks the toolkit into `~/.coil/bin` (`coil` and its helpers,
-  `coil-fmt`, `coil-test`, `coil-lsp`, …), swapped in only once complete;
+  `coil-test`, `coil-debug`, …), swapped in only once complete;
+- installs the formatter, the documentation generator, the language server
+  and the contract prover (`coil-fmt`, `coil-doc`, `coil-lsp` and
+  `coil-verify`, which `coil fmt`, `coil doc`, `coil lsp` and `coil verify`
+  run) beside coil, from spool's own release on the same channel; they are
+  built from [`tools/`](tools). A
+  failure only warns. `--tools-only` installs just these;
 - copies itself to `~/.coil/bin/spool` (`--bin-dir DIR` puts it elsewhere,
   `--coil-only` skips it);
 - installs [wire](https://github.com/ardax-corp/wire), the build tool, as
@@ -100,7 +107,8 @@ old `~/.coil/stdlib` is unused and can be deleted).
 **Updating.** `spool self-update` brings coil and spool to the newest build
 of the channel setup used (kept in `~/.coil/install.toml`; `--channel`
 switches it). It checks the release's `SHA256SUMS` first and downloads only
-what changed; `--coil-only` / `--spool-only` / `--wire-only` limit it,
+what changed; `--coil-only` (coil with `coil-fmt`,
+`coil-doc`, `coil-lsp` and `coil-verify`) / `--spool-only` / `--tools-only` / `--wire-only` limit it,
 `--no-wire` leaves wire alone, `--force` reinstalls. wire is updated with
 the rest once setup installed it.
 spool replaces its own executable in place.

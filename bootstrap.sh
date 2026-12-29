@@ -49,7 +49,7 @@ EXTRA_LIBS="cli:coil-cli tui:coil-tui http:coil-http tls:coil-tls gzip:coil-gzip
 # Where libtls.a comes from when no checkout has one: coil-tls's edge release.
 COIL_TLS_RELEASE_URL="${COIL_TLS_RELEASE_URL:-https://github.com/ardax-corp/coil-tls/releases/download/edge}"
 # Binaries next to coil that it re-execs, plus the packaging runner.
-COIL_TOOLS="coil-embed coil-test coil-fmt coil-lsp coil-debug coil-dissect"
+COIL_TOOLS="coil-embed coil-test coil-debug coil-dissect"
 COIL_RELEASES_URL="${COIL_RELEASES_URL:-https://api.github.com/repos/ardax-corp/coil-lang/releases}"
 # Where a downloaded coil comes from: `stable` (the latest tagged release),
 # `edge` (the rolling pre-release rebuilt from coil-lang main after every green
@@ -454,8 +454,8 @@ build_coil_from_source() {
   mkdir -p "$BOOT"
   sync_checkout "$COIL_LANG_REPO" "$COIL_LANG_REF" "$src"
   say "building coil ($(git -C "$src" rev-parse --short HEAD)); this takes a few minutes"
-  # Default members: coil plus the tools it re-execs (coil-test, coil-fmt,
-  # coil-lsp, coil-debug, coil-dissect) and the coil-embed packaging runner.
+  # Default members: coil plus the tools it re-execs (coil-test, coil-debug,
+  # coil-dissect) and the coil-embed packaging runner.
   ( cd "$src" && cargo build --release ) >&2 \
     || die "cargo build failed in $src"
   local bin="$src/target/release/coil$EXE"
@@ -620,7 +620,7 @@ if [[ -n "$INSTALL_DIR" ]]; then
     "$BOOT"/*)
       mkdir -p "$COIL_HOME/bin"
       install -m 0755 "$COIL_BIN" "$COIL_HOME/bin/coil$EXE"
-      # `coil test/fmt/lsp/debug/dissect` re-exec these from coil's directory.
+      # `coil test/debug/dissect` re-exec these from coil's directory.
       for tool in $COIL_TOOLS; do
         bin="$(dirname "$COIL_BIN")/$tool$EXE"
         [[ -x "$bin" ]] && install -m 0755 "$bin" "$COIL_HOME/bin/$tool$EXE"

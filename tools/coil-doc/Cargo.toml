@@ -1,0 +1,24 @@
+[package]
+name = "coil-doc"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "coil-doc"
+path = "src/main.rs"
+
+[dependencies]
+parser = { workspace = true }
+clap = { workspace = true }
+minijinja = { version = "2", default-features = false, features = ["builtins", "serde", "debug", "deserialization", "macros", "multi_template", "adjacent_loop_items", "std_collections", "json", "loop_controls", "urlencode", "loader"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
+
+# musl's own allocator makes the static Linux build several times slower.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }

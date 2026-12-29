@@ -4,6 +4,10 @@ name: Edge
 # rebuilt after every green CI run on main: the `edge` tag moves to that
 # commit and every asset is replaced. A pushed v* tag builds the same
 # archives for a release of its own.
+#
+# The release also holds coil-fmt, coil-doc, coil-lsp and coil-verify (tools/), which are built with
+# the parser and compiler of coil-lang's main: the daily run brings them syntax that landed
+# there since.
 
 on:
   workflow_run:
@@ -12,6 +16,8 @@ on:
     branches: [main]
   push:
     tags: ["v*"]
+  schedule:
+    - cron: "41 4 * * *"
   workflow_dispatch:
 
 # A newer main build supersedes one still running; each tag builds once.
@@ -140,8 +146,54 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # coil-fmt, coil-doc, coil-lsp and coil-verify, for the triples spool setup asks for.
+  tools:
+    name: coil-tools (${{ matrix.triples }})
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            triples: x86_64-unknown-linux-gnu x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            triples: aarch64-unknown-linux-gnu aarch64-unknown-linux-musl
+          - os: macos-latest
+            triples: aarch64-apple-darwin x86_64-apple-darwin
+          - os: windows-latest
+            triples: x86_64-pc-windows-gnu
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.EDGE_SHA }}
+
+      - uses: ./.github/actions/tools-toolchain
+        with:
+          triples: ${{ matrix.triples }}
+
+      - name: Build and pack
+        shell: bash
+        run: |
+          for triple in ${{ matrix.triples }}; do
+            scripts/build_tools.sh ${{ github.ref_type == 'tag' && '--locked' || '' }} "$triple" dist
+          done
+          sum() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+          cd dist
+          for f in *.tar.gz; do sum "$f" > "$f.sha256"; done
+          cat ./*.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: edge-tools-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+
   publish:
-    needs: build
+    needs: [build, tools]
     # A dispatch on another branch only builds (to try a change to this file).
     if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -180,7 +232,8 @@ jobs:
 
           Not a stable release: the binaries and this tag are replaced on every build.
           \`spool-<triple>\` (\`.exe\` on Windows) is the spool executable itself; each archive holds the same
-          executable (what \`spool self-update\` takes); \`SHA256SUMS\` lists their checksums.
+          executable (what \`spool self-update\` takes); \`coil-tools-<triple>.tar.gz\` holds \`coil-fmt\`,
+          \`coil-doc\`, \`coil-lsp\` and \`coil-verify\`, which \`coil fmt\`, \`coil doc\`, \`coil lsp\` and \`coil verify\` run; \`SHA256SUMS\` lists their checksums.
 
           Install: download \`spool-<triple>\` for your machine, then
           \`chmod +x spool-<triple> && ./spool-<triple> setup --channel edge --path\`:

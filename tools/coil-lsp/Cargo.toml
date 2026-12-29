@@ -1,0 +1,25 @@
+[package]
+name = "coil-lsp"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "coil-lsp"
+path = "src/main.rs"
+
+[dependencies]
+coil-args = { workspace = true }
+coil-fmt = { path = "../coil-fmt" }
+common = { workspace = true }
+compiler = { workspace = true }
+comptime = { workspace = true }
+parser = { workspace = true }
+reporting = { workspace = true }
+clap = { workspace = true }
+lsp-server = "0.7"
+lsp-types = "0.97"
+serde_json = { workspace = true }
+
+# musl's own allocator makes the static Linux build several times slower.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }

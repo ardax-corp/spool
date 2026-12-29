@@ -98,13 +98,15 @@ Dependencies:
 
 Tooling:
   setup [--channel stable|edge|TAG] [--path] [--completions] [--shell SHELL]
-        [--bin-dir DIR] [--coil-only | --wire-only] [--no-wire]
-                                    install coil, this spool and wire into ~/.coil/bin
+        [--bin-dir DIR] [--coil-only | --tools-only | --wire-only] [--no-wire]
+                                    install coil, coil-fmt, coil-doc, coil-lsp,
+                                    coil-verify, this spool and wire into
+                                    ~/.coil/bin
                                     (--path: add it to PATH in your shell's start-up
                                     file; --completions: load coil and spool tab
                                     completion there; --shell: not $SHELL's)
-  self-update [--channel C] [--coil-only | --spool-only | --wire-only]
-        [--no-wire] [--force]       update coil, spool and wire to their newest build
+  self-update [--channel C] [--coil-only | --spool-only | --tools-only | --wire-only]
+        [--no-wire] [--force]       update what setup installed to its newest build
   target add TRIPLE... [--channel C] [--force]
                                     install link kits for cross builds into
                                     ~/.coil/targets (from coil's release, sha256
