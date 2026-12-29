@@ -1,9 +1,10 @@
 # The formatter (`coil fmt`), the documentation generator (`coil doc`) and the
-# language server (`coil lsp`), which `spool setup` installs beside coil. The
-# first two need only coil-lang's parser, the server its compiler too.
+# language server (`coil lsp`) and the contract prover (`coil verify`), which
+# `spool setup` installs beside coil. The first two need only coil-lang's
+# parser, the others its compiler too.
 [workspace]
 resolver = "3"
-members = ["coil-doc", "coil-fmt", "coil-lsp"]
+members = ["coil-doc", "coil-fmt", "coil-lsp", "coil-verify"]
 
 [workspace.dependencies]
 # The revision is in Cargo.lock; `cargo update -p parser` moves it to main.

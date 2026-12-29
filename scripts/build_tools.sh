@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Build coil-fmt, coil-doc and coil-lsp (tools/) for release and pack them as
+# Build coil-fmt, coil-doc, coil-lsp and coil-verify (tools/) for release and pack them as
 # OUT/coil-tools-TRIPLE.tar.gz.
 #
 # The parser and compiler they read Coil with are coil-lang's main, so that
 # they know its newest syntax. What does not build with that (a change they
 # were not updated for) is built with the revision tools/Cargo.lock has, with
-# a warning; coil-lsp, which uses much more of the compiler, apart from the
-# other two. --locked always takes that revision.
+# a warning; coil-lsp and coil-verify, which use much more of the compiler,
+# each apart from the others. --locked always takes that revision.
 #
 #   scripts/build_tools.sh [--locked] TRIPLE OUT
 set -euo pipefail
@@ -40,7 +40,7 @@ build() {
   for p in "$@"; do cp "$bin/$p$exe" "$stage/bin/"; done
 }
 
-groups=("coil-fmt coil-doc" "coil-lsp")
+groups=("coil-fmt coil-doc" "coil-lsp" "coil-verify")
 if [[ "$locked" == 0 ]]; then
   cargo update -p parser
   cp Cargo.lock "$stage/newest"
@@ -57,7 +57,7 @@ for group in "${groups[@]}"; do
 done
 
 names=()
-for p in coil-fmt coil-doc coil-lsp; do
+for p in coil-fmt coil-doc coil-lsp coil-verify; do
   "$stage/bin/$p$exe" --version
   names+=("$p$exe")
 done

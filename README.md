@@ -51,10 +51,11 @@ That is the whole install. `spool setup`:
   without one, or a mismatch, is refused);
 - unpacks the toolkit into `~/.coil/bin` (`coil` and its helpers,
   `coil-test`, `coil-debug`, …), swapped in only once complete;
-- installs the formatter, the documentation generator and the language
-  server (`coil-fmt`, `coil-doc` and `coil-lsp`, which `coil fmt`, `coil doc`
-  and `coil lsp` run) beside coil, from spool's
-  own release on the same channel; they are built from [`tools/`](tools). A
+- installs the formatter, the documentation generator, the language server
+  and the contract prover (`coil-fmt`, `coil-doc`, `coil-lsp` and
+  `coil-verify`, which `coil fmt`, `coil doc`, `coil lsp` and `coil verify`
+  run) beside coil, from spool's own release on the same channel; they are
+  built from [`tools/`](tools). A
   failure only warns. `--tools-only` installs just these;
 - copies itself to `~/.coil/bin/spool` (`--bin-dir DIR` puts it elsewhere,
   `--coil-only` skips it);
@@ -107,7 +108,7 @@ old `~/.coil/stdlib` is unused and can be deleted).
 of the channel setup used (kept in `~/.coil/install.toml`; `--channel`
 switches it). It checks the release's `SHA256SUMS` first and downloads only
 what changed; `--coil-only` (coil with `coil-fmt`,
-`coil-doc` and `coil-lsp`) / `--spool-only` / `--tools-only` / `--wire-only` limit it,
+`coil-doc`, `coil-lsp` and `coil-verify`) / `--spool-only` / `--tools-only` / `--wire-only` limit it,
 `--no-wire` leaves wire alone, `--force` reinstalls. wire is updated with
 the rest once setup installed it.
 spool replaces its own executable in place.

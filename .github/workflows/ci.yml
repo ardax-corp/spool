@@ -16,7 +16,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # coil-fmt, coil-doc and coil-lsp: Rust, on coil-lang's parser
+  # coil-fmt, coil-doc, coil-lsp and coil-verify: Rust, on coil-lang's parser
   # and compiler.
   tools:
     runs-on: ubuntu-latest
@@ -35,6 +35,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
+          # The solver coil-verify's tests prove with.
+          sudo apt-get update
+          sudo apt-get install -y z3
           COIL="$(./bootstrap.sh --channel edge --coil-only)"
           export COIL
           cd tools
@@ -86,7 +89,7 @@ jobs:
         run: ./target/spool doctor
 
       # The published ones, for `spool fmt` in the smoke tests.
-      - name: coil-fmt, coil-doc and coil-lsp
+      - name: coil-fmt, coil-doc, coil-lsp and coil-verify
         run: ./target/spool setup --channel edge --tools-only || echo "::warning::no published coil-fmt; using the one beside coil"
 
       - name: Unit tests

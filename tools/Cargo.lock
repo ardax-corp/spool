@@ -306,6 +306,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "coil-verify"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "coil-args",
+ "compiler",
+ "comptime",
+ "mimalloc",
+ "reporting",
+]
+
+[[package]]
 name = "coil-wasm"
 version = "0.1.0"
 source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#eb39f45b939765d9aeb5f178b00cb413727eb996"

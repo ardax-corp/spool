@@ -5,7 +5,7 @@ name: Edge
 # commit and every asset is replaced. A pushed v* tag builds the same
 # archives for a release of its own.
 #
-# The release also holds coil-fmt, coil-doc and coil-lsp (tools/), which are built with
+# The release also holds coil-fmt, coil-doc, coil-lsp and coil-verify (tools/), which are built with
 # the parser and compiler of coil-lang's main: the daily run brings them syntax that landed
 # there since.
 
@@ -146,7 +146,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # coil-fmt, coil-doc and coil-lsp, for the triples spool setup asks for.
+  # coil-fmt, coil-doc, coil-lsp and coil-verify, for the triples spool setup asks for.
   tools:
     name: coil-tools (${{ matrix.triples }})
     if: >-
@@ -233,7 +233,7 @@ jobs:
           Not a stable release: the binaries and this tag are replaced on every build.
           \`spool-<triple>\` (\`.exe\` on Windows) is the spool executable itself; each archive holds the same
           executable (what \`spool self-update\` takes); \`coil-tools-<triple>.tar.gz\` holds \`coil-fmt\`,
-          \`coil-doc\` and \`coil-lsp\`, which \`coil fmt\`, \`coil doc\` and \`coil lsp\` run; \`SHA256SUMS\` lists their checksums.
+          \`coil-doc\`, \`coil-lsp\` and \`coil-verify\`, which \`coil fmt\`, \`coil doc\`, \`coil lsp\` and \`coil verify\` run; \`SHA256SUMS\` lists their checksums.
 
           Install: download \`spool-<triple>\` for your machine, then
           \`chmod +x spool-<triple> && ./spool-<triple> setup --channel edge --path\`:

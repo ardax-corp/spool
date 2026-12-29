@@ -533,15 +533,16 @@ fn update_spool(string target, string channel, string have_sha, bool force) -> R
     return (want, true);
 }
 
-// --- coil-fmt, coil-doc and coil-lsp -------------------------------------------------------
+// --- coil-fmt, coil-doc, coil-lsp and coil-verify ------------------------------------------
 
-/// The formatter, beside coil: `coil fmt` runs it, as `coil doc` runs the
-/// coil-doc and `coil lsp` the coil-lsp that come with it (from tools/ in the spool repository).
+/// The formatter, beside coil: `coil fmt` runs it, as `coil doc`, `coil lsp`
+/// and `coil verify` run the tools that come with it (from tools/ in the
+/// spool repository).
 fn formatter_path(string home) -> string {
     return join2(join2(home, "bin"), exe_name("coil-fmt"));
 }
 
-/// Installs coil-fmt, coil-doc and coil-lsp from the spool release for `channel` into
+/// Installs coil-fmt, coil-doc, coil-lsp and coil-verify from the spool release for `channel` into
 /// `home/bin` unless they are already that build (`force` reinstalls).
 /// Returns the archive's sha256.
 fn install_tools(string home, string channel, string have_sha, bool force) -> Result<string, string> {
@@ -557,21 +558,22 @@ fn install_tools(string home, string channel, string have_sha, bool force) -> Re
         raise format("the %s spool release has no %s", tc, asset);
     }
     let bin = join2(home, "bin");
-    let names = strs3(exe_name("coil-fmt"), exe_name("coil-doc"), exe_name("coil-lsp"));
+    let names = strs4(exe_name("coil-fmt"), exe_name("coil-doc"), exe_name("coil-lsp"), exe_name("coil-verify"));
     if !force &&
        want == have_sha &&
        path_exists(join2(bin, names[0])) &&
        path_exists(join2(bin, names[1])) &&
-       path_exists(join2(bin, names[2])) {
-        say(format("coil-fmt, coil-doc and coil-lsp are up to date (%s)", tc));
+       path_exists(join2(bin, names[2])) &&
+       path_exists(join2(bin, names[3])) {
+        say(format("coil-fmt, coil-doc, coil-lsp and coil-verify are up to date (%s)", tc));
         return want;
     }
-    let got = fetch_unpack(base, asset, want, format("coil-fmt, coil-doc and coil-lsp (%s, %s)", tc, triple), 0)?;
+    let got = fetch_unpack(base, asset, want, format("coil-fmt, coil-doc, coil-lsp and coil-verify (%s, %s)", tc, triple), 0)?;
     let (tmp, _) = got;
     let done = place_tools(join2(tmp, "out"), bin, names);
     remove_tree(tmp);
     done?;
-    say(format("installed coil-fmt, coil-doc and coil-lsp in %s", bin));
+    say(format("installed coil-fmt, coil-doc, coil-lsp and coil-verify in %s", bin));
     return want;
 }
 
@@ -590,14 +592,14 @@ fn place_tools(string fresh, string bin, Vec<string> names) -> Result<int, strin
 }
 
 /// install_tools for setup and self-update: a failure only warns, since
-/// everything but `fmt`, `doc` and `lsp` works without them. Updates `rec`.
+/// everything but `fmt`, `doc`, `lsp` and `verify` works without them. Updates `rec`.
 fn try_install_tools(string home, string channel, Install rec, bool force) -> Install {
     match install_tools(home, channel, rec.tools_sha256, force) {
         Result::Ok(sha) => {
             rec.tools_sha256 = sha;
         },
         Result::Err(e) => {
-            say("warning: coil-fmt, coil-doc and coil-lsp not installed: " + e);
+            say("warning: coil-fmt, coil-doc, coil-lsp and coil-verify not installed: " + e);
         },
     }
     return rec;
@@ -1085,9 +1087,9 @@ fn install_section(bool online) -> Result<Section, string> {
     s.ok("channel", rec.channel);
     let fp = formatter_path(home);
     if path_exists(fp) {
-        s.ok("fmt, doc, lsp", version_of(fp) + " (" + path_dirname(fp) + ")");
+        s.ok("fmt, doc, lsp, verify", version_of(fp) + " (" + path_dirname(fp) + ")");
     } else {
-        s.warn("fmt, doc, lsp", "not installed (`spool setup --tools-only` installs them)");
+        s.warn("fmt, doc, lsp, verify", "not installed (`spool setup --tools-only` installs them)");
     }
     let wp = wire_path(home);
     if path_exists(wp) {
@@ -1111,7 +1113,7 @@ fn install_section(bool online) -> Result<Section, string> {
     s.want("spool update", st, ss == 0);
     if rec.tools_sha256.len() > 0 {
         let (ts, tt) = update_status(spool_repo(), rec.channel, "coil-tools-" + triple + ".tar.gz", rec.tools_sha256);
-        s.want("fmt, doc, lsp update", tt, ts == 0);
+        s.want("fmt, doc, lsp, verify update", tt, ts == 0);
     }
     if rec.wire_channel.len() > 0 {
         let (ws, wt) = update_status(wire_repo(), rec.wire_channel, "wire-" + triple + ".tar.gz", rec.wire_sha256);
