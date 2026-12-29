@@ -2,7 +2,8 @@ name: Edge
 
 # One rolling pre-release, `edge`, with a spool binary per host. It is
 # rebuilt after every green CI run on main: the `edge` tag moves to that
-# commit and every asset is replaced. A pushed v* tag builds the same
+# commit and every asset is replaced, except those of a platform this run
+# could not build (no macOS runner, say), which stay. A pushed v* tag builds the same
 # archives for a release of its own.
 #
 # The release also holds coil-fmt, coil-doc, coil-lsp and coil-verify (tools/), which are built with
@@ -195,7 +196,12 @@ jobs:
   publish:
     needs: [build, tools]
     # A dispatch on another branch only builds (to try a change to this file).
-    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    # Edge is published with what was built, a tag only with everything.
+    if: >-
+      !cancelled() &&
+      needs.build.result != 'skipped' &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
+      (github.ref_type != 'tag' || (needs.build.result == 'success' && needs.tools.result == 'success'))
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -215,6 +221,19 @@ jobs:
           cat dist/*.sha256 > dist/SHA256SUMS
           rm dist/*.sha256
           cat dist/SHA256SUMS
+
+      - name: Keep what this run did not build
+        if: github.ref_type != 'tag'
+        run: |
+          mkdir -p "$RUNNER_TEMP/old"
+          gh release download edge --pattern SHA256SUMS --dir "$RUNNER_TEMP/old" || touch "$RUNNER_TEMP/old/SHA256SUMS"
+          scripts/keep_edge_assets.sh dist "$RUNNER_TEMP/old/SHA256SUMS" \
+            x86_64-unknown-linux-gnu x86_64-unknown-linux-musl \
+            aarch64-unknown-linux-gnu aarch64-unknown-linux-musl \
+            aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-gnu > "$RUNNER_TEMP/kept"
+          if [[ -s "$RUNNER_TEMP/kept" ]]; then
+            echo "::warning::from an earlier build: $(tr '\n' ' ' < "$RUNNER_TEMP/kept")"
+          fi
 
       - name: Move the edge tag
         if: github.ref_type != 'tag'
@@ -238,15 +257,20 @@ jobs:
           Install: download \`spool-<triple>\` for your machine, then
           \`chmod +x spool-<triple> && ./spool-<triple> setup --channel edge --path\`:
           it installs coil and itself into ~/.coil/bin and puts that on PATH."
+          if [[ -s "$RUNNER_TEMP/kept" ]]; then
+            notes+="
+
+          From an earlier build: $(paste -sd' ' "$RUNNER_TEMP/kept")"
+          fi
           if gh release view edge >/dev/null 2>&1; then
             gh release edit edge --prerelease --title "edge" --notes "$notes"
           else
             gh release create edge --prerelease --verify-tag --title "edge" --notes "$notes"
           fi
           gh release upload edge dist/* --clobber
-          # Drop assets this build did not produce (e.g. a removed target).
+          # Drop assets neither built nor kept (e.g. a removed target).
           gh release view edge --json assets -q '.assets[].name' | while read -r name; do
-            if [[ ! -e "dist/$name" ]]; then
+            if [[ ! -e "dist/$name" ]] && ! grep -qxF "$name" "$RUNNER_TEMP/kept"; then
               gh release delete-asset edge "$name" --yes
             fi
           done
