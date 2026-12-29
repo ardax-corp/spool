@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-# `spool setup` / `self-update` / `doctor` and wire, the build tool: a local
-# https server plays the coil-lang and wire releases (SHA256SUMS and
+# `spool setup` / `self-update` / `doctor` and what they put beside coil: wire,
+# the build tool, and coil-fmt and coil-doc. A local https server plays the
+# coil-lang, wire and spool releases (SHA256SUMS and
 # archives holding stand-in executables), so this runs offline.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SPOOL="${SPOOL_BIN:-$ROOT/target/spool}"
-S="$ROOT/scratch/wire_install"
+S="$ROOT/scratch/setup_extras"
 
 fail() {
-  echo "smoke_wire_install: $*" >&2
+  echo "smoke_setup_extras: $*" >&2
   exit 1
 }
 
 if ! command -v openssl >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
-  echo "smoke_wire_install: skipped (no openssl or python3)"
+  echo "smoke_setup_extras: skipped (no openssl or python3)"
   exit 0
 fi
 sha_of() {
@@ -35,12 +36,20 @@ release() { # repo channel
 }
 COIL_REL="$(release coil edge)"
 WIRE_REL="$(release wire edge)"
+SPOOL_REL="$(release spool edge)"
 for t in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu aarch64-unknown-linux-musl; do
   mkdir -p "$S/pkg/coil/coil-$t"
   printf '#!/bin/sh\necho "coil 0.0.0-smoke"\n' > "$S/pkg/coil/coil-$t/coil"
   chmod +x "$S/pkg/coil/coil-$t/coil"
   tar -C "$S/pkg/coil" -czf "$COIL_REL/coil-$t.tar.gz" "coil-$t"
   echo "$(sha_of "$COIL_REL/coil-$t.tar.gz")  coil-$t.tar.gz" >> "$COIL_REL/SHA256SUMS"
+  mkdir -p "$S/pkg/tools"
+  for tool in coil-fmt coil-doc; do
+    printf '#!/bin/sh\necho "%s 0.0.0-smoke"\n' "$tool" > "$S/pkg/tools/$tool"
+    chmod +x "$S/pkg/tools/$tool"
+  done
+  tar -C "$S/pkg/tools" -czf "$SPOOL_REL/coil-tools-$t.tar.gz" coil-fmt coil-doc
+  echo "$(sha_of "$SPOOL_REL/coil-tools-$t.tar.gz")  coil-tools-$t.tar.gz" >> "$SPOOL_REL/SHA256SUMS"
   mkdir -p "$S/pkg/wire"
   cat > "$S/pkg/wire/wire" <<'EOF'
 #!/bin/sh
@@ -84,6 +93,7 @@ export NO_PROXY="localhost,127.0.0.1${NO_PROXY:+,$NO_PROXY}"
 export no_proxy="$NO_PROXY"
 export COIL_LANG_URL="https://localhost:$PORT/coil"
 export WIRE_URL="https://localhost:$PORT/wire"
+export SPOOL_URL="https://localhost:$PORT/spool"
 export SPOOL_PROGRESS=0
 BIN="$COIL_HOME/bin"
 
@@ -123,8 +133,33 @@ out="$("$SPOOL" setup --channel edge 2>&1)" || fail "setup failed over wire: $ou
 grep -q "warning: wire not installed" <<<"$out" || fail "no warning: $out"
 cp "$S/sums.ok" "$WIRE_REL/SHA256SUMS"
 
-# 6. Flags that exclude each other.
+# 6. coil-fmt and coil-doc came with coil, and doctor names them.
+[[ -x "$BIN/coil-fmt" && -x "$BIN/coil-doc" ]] || fail "setup did not install coil-fmt and coil-doc"
+grep -q 'tools_sha256 = "[0-9a-f]\{64\}"' "$COIL_HOME/install.toml" || fail "no tools_sha256 in install.toml"
+out="$("$SPOOL" doctor --plain 2>&1 || true)"
+grep -q "coil-fmt 0.0.0-smoke" <<<"$out" || fail "doctor has no coil-fmt row: $out"
+out="$("$SPOOL" setup --channel edge --tools-only 2>&1)" || fail "setup --tools-only: $out"
+grep -q "are up to date" <<<"$out" || fail "second --tools-only downloaded: $out"
+#    A coil archive that still holds its own coil-fmt does not replace ours.
+for t in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu aarch64-unknown-linux-musl; do
+  printf '#!/bin/sh\necho "coil-fmt old"\n' > "$S/pkg/coil/coil-$t/coil-fmt"
+  chmod +x "$S/pkg/coil/coil-$t/coil-fmt"
+  tar -C "$S/pkg/coil" -czf "$COIL_REL/coil-$t.tar.gz" "coil-$t"
+done
+(cd "$COIL_REL" && for f in coil-*.tar.gz; do echo "$(sha_of "$f")  $f"; done > SHA256SUMS)
+out="$("$SPOOL" self-update --coil-only 2>&1)" || fail "self-update --coil-only: $out"
+[[ "$("$BIN/coil-fmt")" == "coil-fmt 0.0.0-smoke" ]] || fail "coil's own coil-fmt replaced spool's: $out"
+#    Without the asset the rest of setup goes on, with a warning.
+mv "$SPOOL_REL/SHA256SUMS" "$S/tools.ok"
+: > "$SPOOL_REL/SHA256SUMS"
+rm "$BIN/coil-fmt"
+out="$("$SPOOL" setup --channel edge --no-wire 2>&1)" || fail "setup failed over coil-fmt: $out"
+grep -q "warning: coil-fmt and coil-doc not installed" <<<"$out" || fail "no warning: $out"
+mv "$S/tools.ok" "$SPOOL_REL/SHA256SUMS"
+
+# 7. Flags that exclude each other.
 if "$SPOOL" setup --wire-only --no-wire >/dev/null 2>&1; then fail "took --wire-only --no-wire"; fi
 if "$SPOOL" self-update --wire-only --coil-only >/dev/null 2>&1; then fail "took --wire-only --coil-only"; fi
+if "$SPOOL" setup --wire-only --tools-only >/dev/null 2>&1; then fail "took --wire-only --tools-only"; fi
 
-echo "smoke_wire_install: ok"
+echo "smoke_setup_extras: ok"
