@@ -8,8 +8,8 @@ executable.
 - **Dependencies**: git (semver tags or a pinned `rev`) and path deps, a
   `coil.lock`, transitive resolution, `add`/`remove`/`update`, `tree`, `outdated`
 - **Natives**: `download` fetches `[[ffi.native]]` shared libraries
-- **Tooling**: `doctor`, `cache`, and the sources of `coil fmt` and `coil doc`
-  ([`tools/`](tools))
+- **Tooling**: `doctor`, `cache`, and the sources of `coil fmt`,
+  `coil doc` and `coil lsp` ([`tools/`](tools))
 
 coil does not read `[module].roots` from `coil.toml`, so module roots come
 from `--root` flags. spool builds those flags from the manifest, the linked
@@ -50,9 +50,10 @@ That is the whole install. `spool setup`:
   sha256 against the release's `SHA256SUMS` while it arrives (a release
   without one, or a mismatch, is refused);
 - unpacks the toolkit into `~/.coil/bin` (`coil` and its helpers,
-  `coil-test`, `coil-lsp`, …), swapped in only once complete;
-- installs the formatter and the documentation generator (`coil-fmt` and
-  `coil-doc`, which `coil fmt` and `coil doc` run) beside coil, from spool's
+  `coil-test`, `coil-debug`, …), swapped in only once complete;
+- installs the formatter, the documentation generator and the language
+  server (`coil-fmt`, `coil-doc` and `coil-lsp`, which `coil fmt`, `coil doc`
+  and `coil lsp` run) beside coil, from spool's
   own release on the same channel; they are built from [`tools/`](tools). A
   failure only warns. `--tools-only` installs just these;
 - copies itself to `~/.coil/bin/spool` (`--bin-dir DIR` puts it elsewhere,
@@ -105,8 +106,8 @@ old `~/.coil/stdlib` is unused and can be deleted).
 **Updating.** `spool self-update` brings coil and spool to the newest build
 of the channel setup used (kept in `~/.coil/install.toml`; `--channel`
 switches it). It checks the release's `SHA256SUMS` first and downloads only
-what changed; `--coil-only` (coil with `coil-fmt` and
-`coil-doc`) / `--spool-only` / `--tools-only` / `--wire-only` limit it,
+what changed; `--coil-only` (coil with `coil-fmt`,
+`coil-doc` and `coil-lsp`) / `--spool-only` / `--tools-only` / `--wire-only` limit it,
 `--no-wire` leaves wire alone, `--force` reinstalls. wire is updated with
 the rest once setup installed it.
 spool replaces its own executable in place.

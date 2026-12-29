@@ -1,8 +1,8 @@
 // `spool setup` and `spool self-update`: one downloaded `spool` binary
 // installs the rest. setup fetches a coil toolkit into ~/.coil/bin (or
 // $COIL_HOME), copies spool itself next to it and says how to put that on
-// PATH, and installs coil-fmt, coil-doc and wire (the build tool) beside
-// coil; self-update brings them all to the newest build of their channel. Archives come
+// PATH, and installs coil-fmt, coil-doc, coil-lsp and wire (the build
+// tool) beside coil; self-update brings them all to the newest build of their channel. Archives come
 // from the coil-lang, spool and wire GitHub releases
 // (`stable`, `edge` or a tag), must match the release's SHA256SUMS, and are
 // downloaded, checked and unpacked by spool itself (src/fetch.coil,
@@ -533,15 +533,15 @@ fn update_spool(string target, string channel, string have_sha, bool force) -> R
     return (want, true);
 }
 
-// --- coil-fmt and coil-doc -------------------------------------------------------
+// --- coil-fmt, coil-doc and coil-lsp -------------------------------------------------------
 
 /// The formatter, beside coil: `coil fmt` runs it, as `coil doc` runs the
-/// coil-doc that comes with it (both from tools/ in the spool repository).
+/// coil-doc and `coil lsp` the coil-lsp that come with it (from tools/ in the spool repository).
 fn formatter_path(string home) -> string {
     return join2(join2(home, "bin"), exe_name("coil-fmt"));
 }
 
-/// Installs coil-fmt and coil-doc from the spool release for `channel` into
+/// Installs coil-fmt, coil-doc and coil-lsp from the spool release for `channel` into
 /// `home/bin` unless they are already that build (`force` reinstalls).
 /// Returns the archive's sha256.
 fn install_tools(string home, string channel, string have_sha, bool force) -> Result<string, string> {
@@ -557,20 +557,21 @@ fn install_tools(string home, string channel, string have_sha, bool force) -> Re
         raise format("the %s spool release has no %s", tc, asset);
     }
     let bin = join2(home, "bin");
-    let names = strs2(exe_name("coil-fmt"), exe_name("coil-doc"));
+    let names = strs3(exe_name("coil-fmt"), exe_name("coil-doc"), exe_name("coil-lsp"));
     if !force &&
        want == have_sha &&
        path_exists(join2(bin, names[0])) &&
-       path_exists(join2(bin, names[1])) {
-        say(format("coil-fmt and coil-doc are up to date (%s)", tc));
+       path_exists(join2(bin, names[1])) &&
+       path_exists(join2(bin, names[2])) {
+        say(format("coil-fmt, coil-doc and coil-lsp are up to date (%s)", tc));
         return want;
     }
-    let got = fetch_unpack(base, asset, want, format("coil-fmt and coil-doc (%s, %s)", tc, triple), 0)?;
+    let got = fetch_unpack(base, asset, want, format("coil-fmt, coil-doc and coil-lsp (%s, %s)", tc, triple), 0)?;
     let (tmp, _) = got;
     let done = place_tools(join2(tmp, "out"), bin, names);
     remove_tree(tmp);
     done?;
-    say(format("installed coil-fmt and coil-doc in %s", bin));
+    say(format("installed coil-fmt, coil-doc and coil-lsp in %s", bin));
     return want;
 }
 
@@ -589,14 +590,14 @@ fn place_tools(string fresh, string bin, Vec<string> names) -> Result<int, strin
 }
 
 /// install_tools for setup and self-update: a failure only warns, since
-/// everything but `fmt` and `doc` works without them. Updates `rec`.
+/// everything but `fmt`, `doc` and `lsp` works without them. Updates `rec`.
 fn try_install_tools(string home, string channel, Install rec, bool force) -> Install {
     match install_tools(home, channel, rec.tools_sha256, force) {
         Result::Ok(sha) => {
             rec.tools_sha256 = sha;
         },
         Result::Err(e) => {
-            say("warning: coil-fmt and coil-doc not installed: " + e);
+            say("warning: coil-fmt, coil-doc and coil-lsp not installed: " + e);
         },
     }
     return rec;
@@ -1084,9 +1085,9 @@ fn install_section(bool online) -> Result<Section, string> {
     s.ok("channel", rec.channel);
     let fp = formatter_path(home);
     if path_exists(fp) {
-        s.ok("fmt, doc", version_of(fp) + " (" + path_dirname(fp) + ")");
+        s.ok("fmt, doc, lsp", version_of(fp) + " (" + path_dirname(fp) + ")");
     } else {
-        s.warn("fmt, doc", "not installed (`spool setup --tools-only` installs them)");
+        s.warn("fmt, doc, lsp", "not installed (`spool setup --tools-only` installs them)");
     }
     let wp = wire_path(home);
     if path_exists(wp) {
@@ -1110,7 +1111,7 @@ fn install_section(bool online) -> Result<Section, string> {
     s.want("spool update", st, ss == 0);
     if rec.tools_sha256.len() > 0 {
         let (ts, tt) = update_status(spool_repo(), rec.channel, "coil-tools-" + triple + ".tar.gz", rec.tools_sha256);
-        s.want("fmt, doc update", tt, ts == 0);
+        s.want("fmt, doc, lsp update", tt, ts == 0);
     }
     if rec.wire_channel.len() > 0 {
         let (ws, wt) = update_status(wire_repo(), rec.wire_channel, "wire-" + triple + ".tar.gz", rec.wire_sha256);

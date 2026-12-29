@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Build coil-fmt and coil-doc (tools/) for release and pack them as
+# Build coil-fmt, coil-doc and coil-lsp (tools/) for release and pack them as
 # OUT/coil-tools-TRIPLE.tar.gz.
 #
-# The parser they read Coil with is coil-lang's main, so that they know its
-# newest syntax. When they do not build with that (a change of the syntax
-# tree they were not updated for), they are built with the revision
-# tools/Cargo.lock has, with a warning. --locked always takes that one.
+# The parser and compiler they read Coil with are coil-lang's main, so that
+# they know its newest syntax. What does not build with that (a change they
+# were not updated for) is built with the revision tools/Cargo.lock has, with
+# a warning; coil-lsp, which uses much more of the compiler, apart from the
+# other two. --locked always takes that revision.
 #
 #   scripts/build_tools.sh [--locked] TRIPLE OUT
 set -euo pipefail
@@ -25,22 +26,40 @@ case "$triple" in *-windows-*) exe=".exe" ;; esac
 target="${triple/-unknown-linux-gnu/-unknown-linux-musl}"
 
 cd "$root/tools"
-build() { cargo build --release --locked --target "$target"; }
-if [[ "$locked" == 0 ]]; then
-  cp Cargo.lock "$out/Cargo.lock.pinned"
-  if ! { cargo update -p parser && build; }; then
-    echo "::warning::coil-fmt and coil-doc do not build with coil-lang's main; using the revision in tools/Cargo.lock"
-    cp "$out/Cargo.lock.pinned" Cargo.lock
-    build
-  fi
-  cp "$out/Cargo.lock.pinned" Cargo.lock
-  rm "$out/Cargo.lock.pinned"
-else
-  build
-fi
-
 bin="target/$target/release"
-"$bin/coil-fmt$exe" --version
-"$bin/coil-doc$exe" --version
-tar -C "$bin" -czf "$out/coil-tools-$triple.tar.gz" "coil-fmt$exe" "coil-doc$exe"
+stage="$(mktemp -d)"
+cp Cargo.lock "$stage/pinned"
+trap 'cp "$stage/pinned" "$root/tools/Cargo.lock"; rm -rf "$stage"' EXIT
+mkdir "$stage/bin"
+
+# build PACKAGE...: with the Cargo.lock in place, into $stage/bin.
+build() {
+  local p args=()
+  for p in "$@"; do args+=(-p "$p"); done
+  cargo build --release --locked --target "$target" "${args[@]}" || return 1
+  for p in "$@"; do cp "$bin/$p$exe" "$stage/bin/"; done
+}
+
+groups=("coil-fmt coil-doc" "coil-lsp")
+if [[ "$locked" == 0 ]]; then
+  cargo update -p parser
+  cp Cargo.lock "$stage/newest"
+fi
+for group in "${groups[@]}"; do
+  read -ra packages <<<"$group"
+  if [[ "$locked" == 0 ]]; then
+    cp "$stage/newest" Cargo.lock
+    if build "${packages[@]}"; then continue; fi
+    echo "::warning::$group: no build with coil-lang's main; using the revision in tools/Cargo.lock"
+  fi
+  cp "$stage/pinned" Cargo.lock
+  build "${packages[@]}"
+done
+
+names=()
+for p in coil-fmt coil-doc coil-lsp; do
+  "$stage/bin/$p$exe" --version
+  names+=("$p$exe")
+done
+tar -C "$stage/bin" -czf "$out/coil-tools-$triple.tar.gz" "${names[@]}"
 echo "build_tools: $out/coil-tools-$triple.tar.gz"

@@ -209,7 +209,7 @@ fn spool_spec() -> string {
     s.switch("setup", "path", "", "Add the bin directory to PATH in your shell's start-up file");
     s.switch("setup", "completions", "", "Load coil and spool completions in your shell's start-up file");
     s.switch("setup", "coil-only", "", "Install coil (with fmt and doc) only");
-    s.switch("setup", "tools-only", "", "Install or update coil-fmt and coil-doc only");
+    s.switch("setup", "tools-only", "", "Install or update coil-fmt, coil-doc and coil-lsp only");
     s.switch("setup", "wire-only", "", "Install or update wire, the build tool, only");
     s.switch("setup", "no-wire", "", "Do not install wire");
     s.switch("setup", "force", "", "Reinstall even when up to date");
@@ -217,7 +217,7 @@ fn spool_spec() -> string {
     s.valued("self-update", "channel", "", "CHANNEL", "values:stable,edge", "Release channel or tag");
     s.switch("self-update", "coil-only", "", "Update coil (with fmt and doc) only");
     s.switch("self-update", "spool-only", "", "Update spool only");
-    s.switch("self-update", "tools-only", "", "Install or update coil-fmt and coil-doc only");
+    s.switch("self-update", "tools-only", "", "Install or update coil-fmt, coil-doc and coil-lsp only");
     s.switch("self-update", "wire-only", "", "Install or update wire only");
     s.switch("self-update", "no-wire", "", "Leave wire as it is");
     s.switch("self-update", "force", "", "Reinstall even when up to date");

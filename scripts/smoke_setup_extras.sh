@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # `spool setup` / `self-update` / `doctor` and what they put beside coil: wire,
-# the build tool, and coil-fmt and coil-doc. A local https server plays the
+# the build tool, and coil-fmt, coil-doc and coil-lsp. A local https server plays the
 # coil-lang, wire and spool releases (SHA256SUMS and
 # archives holding stand-in executables), so this runs offline.
 set -euo pipefail
@@ -44,11 +44,11 @@ for t in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linu
   tar -C "$S/pkg/coil" -czf "$COIL_REL/coil-$t.tar.gz" "coil-$t"
   echo "$(sha_of "$COIL_REL/coil-$t.tar.gz")  coil-$t.tar.gz" >> "$COIL_REL/SHA256SUMS"
   mkdir -p "$S/pkg/tools"
-  for tool in coil-fmt coil-doc; do
+  for tool in coil-fmt coil-doc coil-lsp; do
     printf '#!/bin/sh\necho "%s 0.0.0-smoke"\n' "$tool" > "$S/pkg/tools/$tool"
     chmod +x "$S/pkg/tools/$tool"
   done
-  tar -C "$S/pkg/tools" -czf "$SPOOL_REL/coil-tools-$t.tar.gz" coil-fmt coil-doc
+  tar -C "$S/pkg/tools" -czf "$SPOOL_REL/coil-tools-$t.tar.gz" coil-fmt coil-doc coil-lsp
   echo "$(sha_of "$SPOOL_REL/coil-tools-$t.tar.gz")  coil-tools-$t.tar.gz" >> "$SPOOL_REL/SHA256SUMS"
   mkdir -p "$S/pkg/wire"
   cat > "$S/pkg/wire/wire" <<'EOF'
@@ -133,8 +133,8 @@ out="$("$SPOOL" setup --channel edge 2>&1)" || fail "setup failed over wire: $ou
 grep -q "warning: wire not installed" <<<"$out" || fail "no warning: $out"
 cp "$S/sums.ok" "$WIRE_REL/SHA256SUMS"
 
-# 6. coil-fmt and coil-doc came with coil, and doctor names them.
-[[ -x "$BIN/coil-fmt" && -x "$BIN/coil-doc" ]] || fail "setup did not install coil-fmt and coil-doc"
+# 6. coil-fmt, coil-doc and coil-lsp came with coil, and doctor names them.
+[[ -x "$BIN/coil-fmt" && -x "$BIN/coil-doc" && -x "$BIN/coil-lsp" ]] || fail "setup did not install coil-fmt, coil-doc and coil-lsp"
 grep -q 'tools_sha256 = "[0-9a-f]\{64\}"' "$COIL_HOME/install.toml" || fail "no tools_sha256 in install.toml"
 out="$("$SPOOL" doctor --plain 2>&1 || true)"
 grep -q "coil-fmt 0.0.0-smoke" <<<"$out" || fail "doctor has no coil-fmt row: $out"
@@ -154,7 +154,7 @@ mv "$SPOOL_REL/SHA256SUMS" "$S/tools.ok"
 : > "$SPOOL_REL/SHA256SUMS"
 rm "$BIN/coil-fmt"
 out="$("$SPOOL" setup --channel edge --no-wire 2>&1)" || fail "setup failed over coil-fmt: $out"
-grep -q "warning: coil-fmt and coil-doc not installed" <<<"$out" || fail "no warning: $out"
+grep -q "warning: coil-fmt, coil-doc and coil-lsp not installed" <<<"$out" || fail "no warning: $out"
 mv "$S/tools.ok" "$SPOOL_REL/SHA256SUMS"
 
 # 7. Flags that exclude each other.

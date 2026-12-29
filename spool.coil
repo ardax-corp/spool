@@ -99,8 +99,8 @@ Dependencies:
 Tooling:
   setup [--channel stable|edge|TAG] [--path] [--completions] [--shell SHELL]
         [--bin-dir DIR] [--coil-only | --tools-only | --wire-only] [--no-wire]
-                                    install coil, coil-fmt and coil-doc, this spool
-                                    and wire into ~/.coil/bin
+                                    install coil, coil-fmt, coil-doc, coil-lsp,
+                                    this spool and wire into ~/.coil/bin
                                     (--path: add it to PATH in your shell's start-up
                                     file; --completions: load coil and spool tab
                                     completion there; --shell: not $SHELL's)
