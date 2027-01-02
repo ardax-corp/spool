@@ -7,7 +7,7 @@ use clock::{wall_nanos};
 use string::{format};
 use text::{Searchable};
 use util::{join2, ensure_dir, home_dir, trim_or, path_exists};
-use sha256::{sha256_file};
+use hash::{Sha256};
 use env::{var};
 use task::{sleep};
 use conv::{parse_int};
@@ -120,10 +120,13 @@ fn which(string program) -> string {
     };
 }
 
-/// sha256 (lowercase hex) of `file`, computed in spool (src/sha256.coil):
+/// sha256 (lowercase hex) of `file`, computed in spool (stdlib `hash`):
 /// no sha256sum / shasum needed.
 fn sha256_of(string file) -> Result<string, string> {
-    return sha256_file(file)?;
+    return match Sha256::of_file(file) {
+        Result::Ok(h) => h.hex(),
+        Result::Err(e) => raise "cannot read " + file + ": " + e.show(),
+    };
 }
 
 /// Whether to draw spinners and bars: stderr is a terminal and
