@@ -1,0 +1,11 @@
+// `coil-verify`: the contract prover.
+use env::{args, exit};
+use prover::command::run;
+
+fn main() {
+    let words = args().unwrap_or(Vec::new());
+    if words.len() > 0 {
+        words.remove(0);
+    }
+    exit(run(words));
+}

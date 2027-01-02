@@ -1,0 +1,498 @@
+// The command line of `coil-verify`; `coil verify` runs it.
+use compiler::compile::Inside;
+use compiler::compile::examine;
+use compiler::compile::look_inside;
+use compiler::expand::no_macros;
+use compiler::load::Module;
+use compiler::program::Found;
+use compiler::target::Target;
+use compiler::target::machine_of;
+use conv::parse_int;
+use io::file::write_text;
+use io::fs::remove_file;
+use io::stderr;
+use io::sync::eprintln;
+use io::sync::print;
+use io::sync::println;
+use io::sync::write_all;
+use io::tty::is_tty;
+use options::{CommandLine, Given, Opt, Positional, Times};
+use prover::encode::BOUNDS;
+use prover::encode::Check;
+use prover::encode::Goal;
+use prover::encode::checks_of;
+use prover::proof::Outcome;
+use prover::proof::proof_of;
+use prover::solver::Answer;
+use prover::solver::Asked;
+use prover::solver::Solver;
+use prover::solver::in_coil;
+use prover::values::Shown;
+use server::files::absolute;
+use server::files::here;
+use server::files::roots_of;
+use server::files::text_of;
+use server::flags::Package;
+use server::flags::flag;
+use server::flags::one;
+use server::flags::packages;
+use server::flags::places;
+use server::flags::plain;
+use server::flags::program_options;
+use string::{format, to_bytes};
+use syntax::diagnostic::{Severity, render};
+use text::{Joined, Searchable, Text};
+
+const VERSION: string = "0.2.0";
+
+const NOTES: string = "Needs an SMT-LIB solver: `z3` on PATH, or --solver PATH.
+Exit status 1 when a contract has a counterexample (or, with --strict, is not proved).";
+
+/// So many questions are worked on at once.
+const AT_ONCE: int = 4;
+
+fn line() -> CommandLine {
+    let all: Vec<Opt> = [
+        one("fn", "PAT", "", "Only functions whose name contains PAT"),
+        one("solver", "PATH", "file", "The solver binary (default `z3` on PATH)"),
+        one("timeout", "SECS", "", "Seconds the solver may spend on one check (default 10)"),
+        flag("strict", "Fail when a check is not proved, not only when it has a counterexample"),
+        flag("smt", "Also print each SMT-LIB query"),
+        flag("bounds", "Also list each index's bounds check"),
+        flag("no-proof", "Do not write FILE.proof"),
+        new Opt(
+            "verbose",
+            "v",
+            "",
+            Times::Flag,
+            "",
+            "Also list proved checks (default: only failed and not proved)",
+        ),
+        one("entry", "FILE", "file", "Entry `.coil` file, as the argument"),
+    ];
+    for o in program_options(
+        "Let compile-time code write files under PATH (repeatable)",
+        "Let compile-time code connect to HOST (repeatable)",
+    ) {
+        all.push(o);
+    }
+    return new CommandLine(
+        "coil-verify",
+        "Prove contracts (requires / ensures / invariant / decreases) with an SMT solver",
+        [new Positional("FILE", Times::Once, false, "file", "Entry `.coil` file")],
+        all,
+        Vec::new(),
+        NOTES,
+    );
+}
+
+/// What the words behind the name ask for.
+class Wanted {
+    pub file: string,
+    /// Of the functions whose names have it in them.
+    pub only: string,
+    pub solver: Solver,
+    pub strict: bool,
+    pub smt: bool,
+    pub bounds: bool,
+    pub proof: bool,
+    pub verbose: bool,
+    pub target: Target,
+    pub roots: Vec<string>,
+    pub packages: Vec<Package>,
+}
+
+fn wanted(Vec<string> words) -> Result<Wanted, string> {
+    let given = line().parse(words)?;
+    let file = given.get("entry").unwrap_or("");
+    if given.words.len() > 0 {
+        if file != "" && file != given.words[0] {
+            raise "the entry file is given twice: `" + file + "` and `" + given.words[0] + "`";
+        }
+        file = given.words[0];
+    }
+    if file == "" {
+        raise "verify requires an entry .coil file";
+    }
+    let seconds = parse_int(given.get("timeout").unwrap_or("10")).unwrap_or(0);
+    if seconds < 1 {
+        raise "`--timeout` is not a number of seconds";
+    }
+    let base = here();
+    let roots: Vec<string> = [];
+    for r in given.all("root") {
+        roots.push(absolute(r, base));
+    }
+    if roots.len() == 0 {
+        roots = roots_of(base, [absolute(file + "/..", base)]);
+    }
+    return new Wanted(
+        file,
+        given.get("fn").unwrap_or(""),
+        new Solver(given.get("solver").unwrap_or("z3"), seconds),
+        given.has("strict"),
+        given.has("smt"),
+        given.has("bounds"),
+        !given.has("no-proof"),
+        given.has("verbose"),
+        machine_of(plain(given), ""),
+        roots,
+        packages(given, base)?,
+    );
+}
+
+/// What is asked of the functions of the file, none where the compiler finds a mistake,
+/// which is printed.
+fn asked_of(Wanted w, string source) -> Option<Vec<Check>> {
+    let find = fn (string module) use (w) => found_in(module, w);
+    let x = examine(source, find, no_macros(w.target), false);
+    let found = x.found;
+    let inside: Option<Inside> = Option::None;
+    if let Option::Some(c) = x.checked {
+        if !is_wrong(found) {
+            inside = look_inside(c, x.modules, found, w.target.grants);
+        }
+    }
+    report(x.modules.modules, found, w.file);
+    if is_wrong(found) {
+        return Option::None;
+    }
+    let all = inside?;
+    return Option::Some(checks_of(x.checked?, all));
+}
+
+fn found_in(string module, Wanted w) -> Option<string> {
+    for path in places(module, w.roots, w.packages) {
+        if let Option::Some(text) = text_of(path) {
+            return Option::Some(text);
+        }
+    }
+    return Option::None;
+}
+
+fn is_wrong(Vec<Found> found) -> bool {
+    for f in found {
+        for d in f.diagnostics {
+            if let Severity::Error = d.severity {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn report(Vec<Module> modules, Vec<Found> found, string file) {
+    for i in 0..found.len() {
+        let name = if i == 0 {
+            file
+        } else {
+            modules[i].path
+        };
+        if found[i].diagnostics.len() > 0 && !modules[i].native {
+            err(render(found[i].diagnostics, modules[i].source, name, 0));
+        }
+    }
+}
+
+/// How many came out each way.
+class Tally {
+    pub proved: int,
+    pub failed: int,
+    pub unknown: int,
+}
+
+impl Tally {
+    pub fn add(Outcome o) {
+        match o {
+            Outcome::Proved => {
+                self.proved += 1;
+            },
+            Outcome::Failed => {
+                self.failed += 1;
+            },
+            Outcome::Unknown => {
+                self.unknown += 1;
+            },
+        }
+    }
+}
+
+/// `file:line:column` of the byte `at`.
+fn location(string source, string file, int at) -> string {
+    if at > source.len() {
+        return file;
+    }
+    let (line, start) = (1, 0);
+    for i in 0..at {
+        if source[i] == 10 {
+            line += 1;
+            start = i + 1;
+        }
+    }
+    return format("%s:%i:%i", file, line, at - start + 1);
+}
+
+/// `x = 3, len(v) = 0`: the input that a model shows.
+fn inputs(Vec<Shown> shown, Vec<(string, string)> model) -> string {
+    let out: Vec<string> = [];
+    for s in shown {
+        let v = value_of(s.term, model);
+        if v == "" || s.tag != "" && value_of(s.tag, model) != s.only.show() {
+            continue;
+        }
+        if s.cases.len() > 0 {
+            let at = parse_int(v).unwrap_or(-1);
+            out.push(
+                s.label + " is " + if at >= 0 && at < s.cases.len() {
+                    s.cases[at]
+                } else {
+                    v
+                },
+            );
+        } else {
+            out.push(s.label + " = " + v);
+        }
+    }
+    return if out.len() == 0 {
+        "any input"
+    } else {
+        out.join(", ")
+    };
+}
+
+fn value_of(string term, Vec<(string, string)> model) -> string {
+    for x in model {
+        if x[0] == term {
+            return in_coil(x[1]);
+        }
+    }
+    return "";
+}
+
+fn what_of(Check c, Goal g) -> string {
+    return if g.callee == "" {
+        c.name + ": " + g.clause
+    } else {
+        c.name + ": call to " + g.callee + ": " + g.clause
+    };
+}
+
+/// What came of a goal, and the line that says it.
+fn judged(Check c, Goal g, Vec<Answer> answers, string at) -> (Outcome, string) {
+    let what = what_of(c, g) + "  [" + at + "]";
+    let why = "";
+    for i in 0..g.queries.len() {
+        match answers[i] {
+            Answer::No => {},
+            Answer::Yes(model) => {
+                let shown = inputs(c.shown, model);
+                if g.queries[i].exact {
+                    return (
+                        Outcome::Failed,
+                        "FAILED   " + what + "\n         counterexample: " + shown,
+                    );
+                }
+                if why == "" {
+                    why = "possible counterexample " + shown;
+                }
+            },
+            Answer::Unknown(said) => {
+                if why == "" {
+                    why = "solver: " + said;
+                }
+            },
+        }
+    }
+    return if why == "" {
+        (Outcome::Proved, "proved   " + what)
+    } else {
+        (Outcome::Unknown, "unknown  " + what + " (" + why + ")")
+    };
+}
+
+/// A goal that the solver works on.
+class Open {
+    pub check: int,
+    pub goal: int,
+    pub asked: Asked,
+}
+
+fn err(string text) {
+    let _ = write_all(stderr(), to_bytes(text));
+}
+
+/// Shows how far it is where that is a terminal.
+fn progress(bool shown, int done, int all, string name) {
+    if shown {
+        err(format("\r\x1b[Kverify %i/%i %s", done, all, name));
+    }
+}
+
+/// The exit code. What it reports goes to `say` by lines.
+fn verify(Wanted w, string -> unit say) -> int {
+    if let Option::Some(why) = w.solver.refusal() {
+        let _ = eprintln(
+            "coil verify: " + why +
+            "\n  install z3 (https://github.com/Z3Prover/z3) or pass --solver PATH",
+        );
+        return 1;
+    }
+    let source = match text_of(w.file) {
+        Option::Some(s) => s,
+        Option::None => {
+            let _ = eprintln("error: cannot read `" + w.file + "`");
+            return 1;
+        },
+    };
+    return prove(w, source, say);
+}
+
+/// `verify` of a file with this text.
+fn prove(Wanted w, string source, string -> unit say) -> int {
+    let checks = match asked_of(w, source) {
+        Option::Some(c) => c,
+        Option::None => {
+            return 1;
+        },
+    };
+    let work: Vec<(int, int)> = [];
+    let outcomes: Vec<Vec<Outcome>> = [];
+    for i in 0..checks.len() {
+        let own: Vec<Outcome> = [];
+        for j in 0..checks[i].goals.len() {
+            own.push(Outcome::Unknown);
+            if checks[i].name.contains(w.only) {
+                work.push((i, j));
+            }
+        }
+        outcomes.push(own);
+    }
+    let clauses = new Tally(0, 0, 0);
+    let indexes = new Tally(0, 0, 0);
+    let bar = is_tty(stderr()) && !w.smt;
+    // What is not proved, for the list behind the report.
+    let open: Vec<string> = [];
+    let runs: Vec<Open> = [];
+    let next = 0;
+    let done = 0;
+    while done < work.len() {
+        while next < work.len() && runs.len() < AT_ONCE {
+            let (i, j) = work[next];
+            next += 1;
+            let texts: Vec<string> = [];
+            for q in checks[i].goals[j].queries {
+                texts.push(q.text);
+                if w.smt {
+                    say("; " + what_of(checks[i], checks[i].goals[j]) + "\n" + q.text);
+                }
+            }
+            runs.push(new Open(i, j, w.solver.ask(texts)));
+        }
+        let run = runs[0];
+        let _ = runs.remove(0);
+        let c = checks[run.check];
+        let g = c.goals[run.goal];
+        progress(bar, done, work.len(), c.name);
+        let answers = w.solver.answers(run.asked, g.queries.len());
+        let (outcome, text) = judged(c, g, answers, location(source, w.file, g.start));
+        done += 1;
+        outcomes[run.check][run.goal] = outcome;
+        let bounds = g.keyword == BOUNDS;
+        if bounds {
+            indexes.add(outcome);
+        } else {
+            clauses.add(outcome);
+        }
+        if bounds && !w.bounds {
+            continue;
+        }
+        let proved = outcome == Outcome::Proved;
+        if !proved || w.verbose {
+            if bar {
+                err("\r\x1b[K");
+            }
+            say(text);
+        }
+        if !proved {
+            open.push(text.split("\n")[0]);
+        }
+    }
+    if bar {
+        err("\r\x1b[K");
+    }
+    if w.verbose && open.len() > 0 {
+        say("\nnot proved:\n    " + open.join("\n    "));
+    }
+    say(
+        format(
+            "\n%i proved, %i failed, %i not proved",
+            clauses.proved,
+            clauses.failed,
+            clauses.unknown,
+        ),
+    );
+    let all = indexes.proved + indexes.failed + indexes.unknown;
+    if all > 0 {
+        say(format("%i of %i index bounds checks proved", indexes.proved, all));
+    }
+    if w.proof && w.only == "" {
+        say(write_proof(w.file, checks, outcomes, source));
+    }
+    return if clauses.failed > 0 || w.strict && clauses.unknown > 0 {
+        1
+    } else {
+        0
+    };
+}
+
+/// Writes `FILE.proof`, or removes an old one where nothing was proved.
+fn write_proof(
+    string file,
+    Vec<Check> checks,
+    Vec<Vec<Outcome>> outcomes,
+    string source,
+) -> string {
+    let path = file + ".proof";
+    return match proof_of(checks, outcomes, source) {
+        Option::Some(p) => match write_text(path, p.text) {
+            Result::Ok(_) => format(
+                "wrote %s: builds drop %i proved checks and %i index bounds checks",
+                path,
+                p.checks,
+                p.bounds,
+            ),
+            Result::Err(e) => "cannot write " + path + ": " + e.show(),
+        },
+        Option::None => {
+            let _ = remove_file(path);
+            "nothing for builds to drop"
+        },
+    };
+}
+
+/// The exit code.
+fn run(Vec<string> words) -> int {
+    if words.len() > 0 && words[0] == "--completion-spec" {
+        let _ = print(line().completions());
+        return 0;
+    }
+    for w in words {
+        if w == "--version" || w == "-V" {
+            let _ = println("coil-verify " + VERSION);
+            return 0;
+        }
+        if w == "--help" || w == "-h" {
+            let _ = print(line().help("coil verify"));
+            return 0;
+        }
+    }
+    return match wanted(words) {
+        Result::Ok(w) => verify(w, fn (string text) {
+            let _ = println(text);
+        }),
+        Result::Err(why) => {
+            let _ = eprintln("error: " + why + "\n\n" + line().usage("coil verify"));
+            1
+        },
+    };
+}

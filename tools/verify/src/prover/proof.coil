@@ -1,0 +1,90 @@
+// `FILE.proof`: what was proved of `FILE`, for builds to leave out the checks of it.
+//
+// It names the compiler and has a hash of the source, and a build uses it only while
+// both are the same. A proved `ensures` or `invariant` is left out: its proof relies on
+// the `requires` of the function and what those it calls `ensure`, which are checked or
+// proved themselves. An index that was proved is not checked only where every clause of
+// the file was proved, as `--contracts=requires` checks none of what its proof relies on.
+//
+//     coil-proof 1
+//     compiler 0.1.0+1
+//     source 9f3a…
+//     complete true
+//     check clamp␉120␉160␉ensures result >= lo
+//     bounds last␉210␉222
+use arith::Wrapping;
+use collections::sort;
+use prover::encode::BOUNDS;
+use prover::encode::Check;
+use prover::terms::number;
+use text::Text;
+
+enum Outcome {
+    Proved,
+    Failed,
+    Unknown,
+}
+
+class Proof {
+    /// The lines of the file.
+    pub text: string,
+    pub checks: int,
+    pub bounds: int,
+}
+
+/// The version of the compiler that reads the file, and of what a proof says.
+const COMPILER: string = "0.1.0+1";
+
+/// The hash of a text that is the same everywhere: FNV-1a.
+fn hash(string text) -> int {
+    let h = -3750763034362895579;
+    for i in 0..text.len() {
+        h = (h ^ text[i] as int).wrapping_mul(1099511628211);
+    }
+    return h;
+}
+
+/// What a build of `source` may leave out, where `outcomes` has what came of each goal.
+/// None where that is nothing.
+fn proof_of(Vec<Check> checks, Vec<Vec<Outcome>> outcomes, string source) -> Option<Proof> {
+    let complete = true;
+    let clauses: Vec<string> = Vec::new();
+    let indexes: Vec<string> = Vec::new();
+    for i in 0..checks.len() {
+        complete = complete && !checks[i].leans;
+        for j in 0..checks[i].goals.len() {
+            let g = checks[i].goals[j];
+            let proved = outcomes[i][j] == Outcome::Proved;
+            let at = checks[i].name + "\t" + g.start.show() + "\t" + g.end.show();
+            if g.keyword == BOUNDS {
+                if proved {
+                    indexes.push("bounds " + at);
+                }
+                continue;
+            }
+            // Nothing relies on the end of a loop.
+            complete = complete && (proved || g.keyword == "decreases");
+            if proved && g.callee == "" && (g.keyword == "ensures" || g.keyword == "invariant") {
+                clauses.push("check " + at + "\t" + g.clause);
+            }
+        }
+    }
+    let used = if complete {
+        indexes.len()
+    } else {
+        0
+    };
+    if clauses.len() + used == 0 {
+        return Option::None;
+    }
+    let out = "coil-proof 1\ncompiler " + COMPILER + "\nsource " +
+              number(hash(source)).slice(2, 18).unwrap_or("") + "\ncomplete " + complete.show() +
+              "\n";
+    for x in sort(clauses) {
+        out += x + "\n";
+    }
+    for x in sort(indexes) {
+        out += x + "\n";
+    }
+    return Option::Some(new Proof(out, clauses.len(), used));
+}
