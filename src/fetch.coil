@@ -19,9 +19,9 @@ use http::stream::{BodyStream, zeroed};
 use http::url::HttpError;
 use cli::progress::{Bar, bytes_bar};
 use cli::term::{columns};
-use sha256::{Sha256, sha256_file};
+use hash::{Sha256};
 use toolchain::env_or;
-use proc::{sh_run, sh_capture, progress_on};
+use proc::{sh_run, sh_capture, sha256_of, progress_on};
 use task::{sleep};
 use argv::{strs, strs2};
 
@@ -192,7 +192,7 @@ fn pump(BodyStream body, Stream out, Sha256 h, bool hash, Meter m, Count done, s
             return got;
         }
         if hash {
-            h.update(buf, n);
+            h.update_range(buf, 0, n);
         }
         write_n(out, buf, n)?;
         got = got + n;
@@ -266,7 +266,7 @@ fn append_file(string src, Stream out, Sha256 h) -> Result<int, string> {
             let _ = close(s);
             return total;
         }
-        h.update(buf, n);
+        h.update_range(buf, 0, n);
         match write_n(out, buf, n) {
             Result::Ok(_) => 0,
             Result::Err(e) => {
@@ -400,7 +400,7 @@ fn download_with(Fetch f, string url, string dest, string sha) -> Result<string,
 fn fetch_to(Fetch f, string url, string part) -> Result<string, string> {
     if use_curl() {
         curl_fetch(part, url)?;
-        return sha256_file(part)?;
+        return sha256_of(part)?;
     }
     let c = client();
     let body = match c.open(get_request(url, "")) {
