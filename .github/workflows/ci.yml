@@ -17,7 +17,7 @@ env:
 
 jobs:
   # coil-fmt, coil-doc, coil-lsp and coil-verify in Rust, on coil-lang's parser
-  # and compiler. coil-fmt in Coil is in the job `test`.
+  # and compiler. coil-fmt and coil-doc in Coil are in the job `test`.
   tools:
     runs-on: ubuntu-latest
     steps:
@@ -121,6 +121,22 @@ jobs:
             pids+=($!)
           done
           for pid in "${pids[@]}"; do wait "$pid"; done
+
+      # coil-doc in Coil, with the themes of the Rust one. It documents the
+      # built-ins, the standard library and its own parser with each theme.
+      - name: coil-doc in Coil
+        run: |
+          diff -r tools/coil-doc/themes tools/doc/themes
+          cd tools/doc
+          ../../target/spool install --locked
+          ../../target/spool test
+          ../../target/spool build
+          ../fmt/target/coil-fmt --fix --check main.coil src tests
+          for theme in default markdown man; do
+            target/coil-doc --builtins --all --theme "$theme" -o "target/docs/$theme" \
+              ../.coil-lang/self-hosted/syntax/src --name syntax
+          done
+          target/coil-doc show Vec::push --no-pager
 
   # The musl build edge.yml publishes, inside Alpine (JavaScript actions
   # cannot run in an Alpine job container): coil from its musl archive.

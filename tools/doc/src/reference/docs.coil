@@ -1,0 +1,400 @@
+// The text of `///` lines: a summary, a body and `# Sections`; examples, by
+// the rules `coil test` runs doc-tests by; and inline `code` made into links.
+use markdown::text::indent_of;
+use reference::model::{Docs, Example, Section};
+use text::{Joined, Text, find_at};
+use texts::{cut, is_space, lines_of, split_at_all, starts_at, tail};
+
+fn is_fence(string line) -> bool {
+    return starts_at(line, indent_of(line), "```");
+}
+
+// ---- parts ----
+class Parts {
+    pub summary: string,
+    pub body: string,
+    /// Each with its title.
+    pub sections: Vec<(string, string)>,
+}
+
+fn split(string raw) -> Parts {
+    let sections: Vec<(string, string)> = Vec::new();
+    let body = "";
+    // The title and the lines read for it; the first part has no title.
+    let title = "";
+    let lines: Vec<string> = Vec::new();
+    let fence = false;
+    for line in lines_of(raw) {
+        if is_fence(line) {
+            fence = !fence;
+        }
+        let next = if fence {
+            ""
+        } else {
+            heading(line)
+        };
+        if next == "" {
+            lines.push(line);
+            continue;
+        }
+        if title == "" {
+            body = lines.join("\n").trim();
+        } else {
+            sections.push((title, lines.join("\n").trim()));
+        }
+        title = next;
+        lines = Vec::new();
+    }
+    if title == "" {
+        body = lines.join("\n").trim();
+    } else {
+        sections.push((title, lines.join("\n").trim()));
+    }
+    let paragraphs = paragraphs_of(body);
+    let summary = "";
+    let rest = "";
+    for i in 0..paragraphs.len() {
+        if i == 0 {
+            // Spaces inside a line stay: they may be part of `code`.
+            let words: Vec<string> = Vec::new();
+            for l in lines_of(paragraphs[0]) {
+                words.push(l.trim());
+            }
+            summary = words.join(" ").trim();
+        } else {
+            rest = rest + if i > 1 {
+                "\n\n"
+            } else {
+                ""
+            } + paragraphs[i];
+        }
+    }
+    return new Parts(summary, rest.trim(), sections);
+}
+
+/// The title in `# Title`, or nothing.
+fn heading(string line) -> string {
+    return if line.len() > 1 && line[0] == 35 && is_space(line[1]) {
+        tail(line, 1).trim()
+    } else {
+        ""
+    };
+}
+
+/// The paragraphs; a blank line inside a fence ends none.
+fn paragraphs_of(string text) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    let now = "";
+    let fence = false;
+    let blank = false;
+    for line in lines_of(text) {
+        if line.trim() == "" {
+            blank = true;
+            continue;
+        }
+        if blank && now != "" {
+            if fence {
+                now += "\n\n";
+            } else {
+                out.push(now);
+                now = "";
+            }
+        } else if now != "" {
+            now += "\n";
+        }
+        blank = false;
+        now += line;
+        if is_fence(line) {
+            fence = !fence;
+        }
+    }
+    if now != "" {
+        out.push(now);
+    }
+    return out;
+}
+
+// ---- examples ----
+fn examples(string raw) -> Vec<Example> {
+    let out: Vec<Example> = Vec::new();
+    let inside = false;
+    // The mode of the fence that is open; nothing if it holds no Coil.
+    let mode = "";
+    let lines: Vec<string> = Vec::new();
+    for line in lines_of(raw) {
+        if is_fence(line) {
+            if inside && mode != "" {
+                out.push(example(mode, lines));
+            }
+            inside = !inside;
+            mode = if inside {
+                fence_mode(tail(line, indent_of(line) + 3))
+            } else {
+                ""
+            };
+            lines = Vec::new();
+        } else if inside {
+            lines.push(line);
+        }
+    }
+    if inside && mode != "" {
+        out.push(example(mode, lines));
+    }
+    return out;
+}
+
+/// How the words after a fence say to treat an example; nothing if they name
+/// another language.
+fn fence_mode(string info) -> string {
+    let mode = "run";
+    for part in split_at_all(info, ",") {
+        for word in split_at_all(part, " ") {
+            let tag = word.trim();
+            if tag == "" || tag == "coil" {
+                continue;
+            }
+            if tag == "ignore" {
+                mode = tag;
+            } else if tag == "no_run" || tag == "compile_fail" {
+                if mode != "ignore" {
+                    mode = tag;
+                }
+            } else if tag == "should_panic" {
+                if mode == "run" {
+                    mode = tag;
+                }
+            } else {
+                return "";
+            }
+        }
+    }
+    return mode;
+}
+
+/// A line that is part of the program but not shown: `# …` or `#`.
+fn is_hidden(string line) -> bool {
+    let rest = tail(line, indent_of(line));
+    return rest == "#" || starts_at(rest, 0, "# ");
+}
+
+fn example(string mode, Vec<string> lines) -> Example {
+    let shown: Vec<string> = Vec::new();
+    let all: Vec<string> = Vec::new();
+    for line in lines {
+        if is_hidden(line) {
+            let n = indent_of(line);
+            all.push(
+                cut(line, 0, n) + tail(
+                    line,
+                    n + if line.len() > n + 1 {
+                        2
+                    } else {
+                        1
+                    },
+                ),
+            );
+        } else {
+            shown.push(line);
+            all.push(line);
+        }
+    }
+    return new Example(mode, shown.join("\n"), program(all));
+}
+
+/// The program of an example: its `use` lines, then the rest in `main`,
+/// unless it has its own.
+fn program(Vec<string> lines) -> string {
+    for line in lines {
+        if declares_main(line) {
+            return lines.join("\n") + "\n";
+        }
+    }
+    let uses = "";
+    let body = "";
+    let inside = false;
+    for line in lines {
+        let rest = tail(line, indent_of(line));
+        if inside || starts_at(rest, 0, "use ") || starts_at(rest, 0, "pub use ") {
+            let end = rest.trim_end();
+            inside = end == "" || end[end.len() - 1] != 59;
+            uses = uses + rest + "\n";
+        } else {
+            body = body + if line.trim() == "" {
+                ""
+            } else {
+                "    " + line
+            } + "\n";
+        }
+    }
+    return uses + "fn main() {\n" + body + "}\n";
+}
+
+fn skip(string s, int i) -> int {
+    while i < s.len() && is_space(s[i]) {
+        i += 1;
+    }
+    return i;
+}
+
+/// `fn main(` at the start of the line, or `pub fn main(`.
+fn declares_main(string line) -> bool {
+    let i = skip(line, 0);
+    if starts_at(line, i, "pub ") {
+        i = skip(line, i + 4);
+    }
+    if !starts_at(line, i, "fn") {
+        return false;
+    }
+    let name = skip(line, i + 2);
+    if name == i + 2 || !starts_at(line, name, "main") {
+        return false;
+    }
+    let after = skip(line, name + 4);
+    return starts_at(line, after, "(") || starts_at(line, after, "<");
+}
+
+// ---- links ----
+/// A text with its links, and the ids they go to.
+class Linked {
+    pub text: string,
+    pub ids: Vec<string>,
+}
+
+/// Make each `code` that `names` knows a link to `item:<id>`, outside fences
+/// and links.
+fn link(string md, fn(string) -> Option<string> names) -> Linked {
+    let out: Vec<string> = Vec::new();
+    let ids: Vec<string> = Vec::new();
+    let fence = false;
+    for line in split_at_all(md, "\n") {
+        if is_fence(line) {
+            fence = !fence;
+            out.push(line);
+        } else if fence || find_at(line, "`", 0) < 0 {
+            out.push(line);
+        } else {
+            let x = link_line(line, names);
+            out.push(x.text);
+            for id in x.ids {
+                ids.push(id);
+            }
+        }
+    }
+    return new Linked(out.join("\n"), ids);
+}
+
+fn link_line(string line, fn(string) -> Option<string> names) -> Linked {
+    let out = "";
+    let ids: Vec<string> = Vec::new();
+    // What is before `start` is in `out`.
+    let start = 0;
+    let i = 0;
+    while i < line.len() {
+        if line[i] == 91 {
+            let end = link_end(line, i);
+            i = if end > 0 {
+                end
+            } else {
+                i + 1
+            };
+            continue;
+        }
+        let end = if line[i] == 96 {
+            find_at(line, "`", i + 1)
+        } else {
+            -1
+        };
+        if end < 0 {
+            i += 1;
+            continue;
+        }
+        if end > i + 1 {
+            if let Option::Some(id) = names(cut(line, i + 1, end)) {
+                out = out + cut(line, start, i) + "[" + cut(line, i, end + 1) + "](item:" + id +
+                      ")";
+                start = end + 1;
+                ids.push(id);
+            }
+        }
+        i = end + 1;
+    }
+    return new Linked(out + tail(line, start), ids);
+}
+
+/// Where a `[text](url)` ends, if one starts at `i` and holds no other `[`.
+fn link_end(string line, int i) -> int {
+    let close = find_at(line, "](", i);
+    if close < 0 {
+        return -1;
+    }
+    let inner = find_at(line, "[", i + 1);
+    if inner >= 0 && inner < close {
+        return -1;
+    }
+    let end = find_at(line, ")", close);
+    return if end < 0 {
+        -1
+    } else {
+        end + 1
+    };
+}
+
+/// The docs in `raw`, with links to what `names` knows.
+fn docs(string raw, fn(string) -> Option<string> names) -> Docs {
+    if raw == "" {
+        return Docs::none();
+    }
+    let parts = split(raw);
+    let summary = link(parts.summary, names);
+    let body = link(parts.body, names);
+    let ids = summary.ids;
+    for id in body.ids {
+        ids.push(id);
+    }
+    let sections: Vec<Section> = Vec::new();
+    for (title, text) in parts.sections {
+        let x = link(text, names);
+        sections.push(new Section(title, text, x.text));
+        for id in x.ids {
+            ids.push(id);
+        }
+    }
+    return new Docs(
+        raw,
+        link(raw, names).text,
+        parts.summary,
+        summary.text,
+        parts.body,
+        body.text,
+        sections,
+        examples(raw),
+        ids,
+    );
+}
+
+/// The `//!` lines before the first declaration.
+fn module_docs(string source) -> string {
+    let out: Vec<string> = Vec::new();
+    for line in lines_of(source) {
+        let t = tail(line, indent_of(line));
+        if starts_at(t, 0, "//!") {
+            out.push(
+                tail(
+                    t,
+                    if starts_at(t, 3, " ") {
+                        4
+                    } else {
+                        3
+                    },
+                ),
+            );
+        } else if t == "" {
+            if out.len() > 0 {
+                out.push("");
+            }
+        } else if !starts_at(t, 0, "//") || starts_at(t, 0, "///") {
+            break;
+        }
+    }
+    return out.join("\n").trim();
+}

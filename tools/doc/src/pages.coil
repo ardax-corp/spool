@@ -1,0 +1,783 @@
+// A documentation set through the templates of a theme into files.
+use collections::map::HashMap;
+use collections::sort;
+use files::{join_path, name_of, read_data, write, write_data};
+use markdown::code::highlight;
+use markdown::html::to_html;
+use markdown::roff::to_roff;
+use markdown::text::anchor;
+use markdown::text::first_sentence;
+use markdown::text::plain;
+use markdown::text::prepare;
+use markdown::text::unlink;
+use reference::assemble::Resolver;
+use reference::assemble::Scope;
+use reference::assemble::is_type;
+use reference::docs::link;
+use reference::model::DocSet;
+use reference::model::Entry;
+use reference::model::Library;
+use reference::model::Module;
+use string::{format, to_bytes};
+use template::engine::Engine;
+use template::engine::Host;
+use template::fault::Fault;
+use template::fault::invalid;
+use template::value::Args;
+use template::value::Object;
+use template::value::Value;
+use template::value::json_text;
+use template::value::text_value;
+use template::value::texts;
+use text::{Joined, Searchable, Text, find_at};
+use texts::{cut, lines_of, split_at_all, split_words, squash, starts_at, swap, tail};
+use theme::{Meta, Theme};
+
+// ---- links ----
+/// Where something is in a set, as indices. -1 for what it has none of.
+class Spot {
+    pub library: int,
+    pub module: int,
+    pub item: int,
+    pub member: int,
+}
+
+/// What a link goes to.
+class Target {
+    pub at: Spot,
+    /// From the output directory.
+    pub file: string,
+    /// What stands behind `base_url` in an absolute link.
+    pub page: string,
+    pub anchor: string,
+    pub label: string,
+    /// The id of the page it is on: its own, or that of its type.
+    pub page_id: string,
+}
+
+shared class Links {
+    pub targets: HashMap<string, Target>,
+    libraries: Vec<Library>,
+    absolute: bool,
+}
+
+/// The parts of a name, with `!` behind a macro.
+fn display(Entry it) -> string {
+    return if it.kind == "macro" {
+        it.name + "!"
+    } else {
+        it.name
+    };
+}
+
+/// How an item is called where its module is not clear.
+fn label_of(Module m, Entry it) -> string {
+    return if m.auto {
+        display(it)
+    } else {
+        m.path + "::" + display(it)
+    };
+}
+
+/// Whether a member may have a page of its own.
+fn is_method(string kind) -> bool {
+    return kind == "method" || kind == "static method";
+}
+
+/// The path of a library's file from a pattern of the theme.
+fn file_at(
+    Library l,
+    Meta meta,
+    string pattern,
+    string page,
+    string qualified,
+    string module,
+) -> string {
+    let name = swap(
+        swap(swap(pattern, "{page}", page), "{qualified}", qualified),
+        "{module}",
+        module,
+    );
+    return join_path(without_slash(l.out), name + "." + meta.extension);
+}
+
+fn without_slash(string s) -> string {
+    let end = s.len();
+    while end > 0 && s[end - 1] == 47 {
+        end -= 1;
+    }
+    return cut(s, 0, end);
+}
+
+/// From the directory of file `from` to file `to`; both are named from the
+/// same directory.
+fn relative(string from, string to) -> string {
+    let a = split_at_all(from, "/");
+    let b = split_at_all(to, "/");
+    let same = 0;
+    while same < a.len() - 1 && same < b.len() - 1 && a[same] == b[same] {
+        same += 1;
+    }
+    let out = "";
+    for _ in same..a.len() - 1 {
+        out += "../";
+    }
+    for i in same..b.len() {
+        out += if i + 1 < b.len() {
+            b[i] + "/"
+        } else {
+            b[i]
+        };
+    }
+    return out;
+}
+
+/// The way from a file to the output directory: `../../`.
+fn root_of(string file) -> string {
+    let out = "";
+    for i in 0..file.len() {
+        if file[i] == 47 {
+            out += "../";
+        }
+    }
+    return out;
+}
+
+fn links_of(DocSet set, Meta meta, bool member_pages) -> Links {
+    let out: HashMap<string, Target> = HashMap::new();
+    for l in 0..set.libraries.len() {
+        let lib = set.libraries[l];
+        for m in 0..lib.modules.len() {
+            let module = lib.modules[m];
+            let path = module.path;
+            if module.has_page {
+                let id = lib.key + "/" + path;
+                out.insert(
+                    id,
+                    new Target(
+                        new Spot(l, m, -1, -1),
+                        file_at(lib, meta, meta.module_file, module.page, path, path),
+                        module.page + "/index",
+                        "",
+                        path,
+                        id,
+                    ),
+                );
+            }
+            for i in 0..module.items.len() {
+                let it = module.items[i];
+                let qualified = path + "::" + it.name;
+                let file = file_at(lib, meta, meta.item_file, it.page, qualified, path);
+                out.insert(
+                    it.id,
+                    new Target(
+                        new Spot(l, m, i, -1),
+                        file,
+                        it.page,
+                        "",
+                        label_of(module, it),
+                        it.id,
+                    ),
+                );
+                for k in 0..it.members.len() {
+                    let x = it.members[k];
+                    let at = new Spot(l, m, i, k);
+                    let label = it.name + "::" + x.name;
+                    out.insert(
+                        x.id,
+                        if member_pages && is_method(x.kind) {
+                            let own = file_at(
+                                lib,
+                                meta,
+                                meta.member_file,
+                                x.page,
+                                qualified + "::" + x.name,
+                                path,
+                            );
+                            new Target(at, own, x.page, "", label, x.id)
+                        } else {
+                            let place = x.anchor ??
+                                        swap(x.kind, " ", "-") + "-" + x.name.to_lower();
+                            new Target(at, file, it.page, place, label, it.id)
+                        },
+                    );
+                }
+            }
+        }
+    }
+    return new Links(out, set.libraries, meta.absolute);
+}
+
+impl Links {
+    /// A link on a page to what has that id.
+    pub fn url(string from, string id) -> Option<string> {
+        let t = self.targets.get(id)?;
+        let place = if t.anchor == "" {
+            ""
+        } else {
+            "#" + t.anchor
+        };
+        let lib = self.libraries[t.at.library];
+        if self.absolute || lib.external {
+            let page = if t.page.ends_with("/index") {
+                cut(t.page, 0, t.page.len() - 6)
+            } else {
+                t.page
+            };
+            return Option::Some(without_slash(lib.base_url) + "/" + page + place);
+        }
+        if t.file != from {
+            return Option::Some(relative(from, t.file) + place);
+        }
+        return if place == "" {
+            Option::None
+        } else {
+            Option::Some(place)
+        };
+    }
+
+    /// The place of each `item:` link of docs on a page.
+    pub fn urls(string from) -> fn(string) -> Option<string> {
+        let all = self;
+        return fn (string id) use (all, from) => all.url(from, id);
+    }
+}
+
+// ---- pages ----
+/// A file to write.
+class Page {
+    pub template: string,
+    pub file: string,
+    /// Its place in a list of its kind: a module among those of its library
+    /// with pages, an item in its module, a method among those of its type,
+    /// the ones without `self` first.
+    pub order: int,
+    pub at: Spot,
+}
+
+/// What a run may say about the pages.
+class PageOptions {
+    pub vars: Object,
+    /// Stylesheets that go beside the theme's.
+    pub css: Vec<string>,
+    pub title: Option<string>,
+}
+
+/// The filters and functions of the templates.
+shared class Tools {
+    format: string,
+    set: Value,
+    links: Links,
+    resolver: Resolver,
+    scopes: HashMap<string, Scope>,
+}
+
+const FILTERS = "docs inline link_in markdown roff plain squash unlink first_sentence highlight split anchor cell json roff_text";
+
+const FUNCTIONS = "mentions url label page_of lookup asset";
+
+/// Argument `i` of a call as text.
+fn text_at(Args a, int i) -> Result<string, Fault> {
+    return match a.at(i, "") {
+        Option::Some(v) => v.show(),
+        Option::None => raise invalid("missing argument"),
+    };
+}
+
+fn found(Option<string> s) -> Value {
+    return match s {
+        Option::Some(x) => Value::Str(x),
+        Option::None => Value::Undefined,
+    };
+}
+
+impl Tools {
+    pub fn filter(string name, Args a, string page) -> Result<Value, Fault> {
+        if name == "json" {
+            return text_value(json_text(a.at(0, "") ?? Value::None));
+        }
+        let s = text_at(a, 0)?;
+        if name == "docs" {
+            // Docs for the format of the theme.
+            let md = prepare(s, self.links.urls(page));
+            return if self.format == "html" {
+                Value::Safe(to_html(md))
+            } else if self.format == "man" {
+                Value::Str(to_roff(md))
+            } else {
+                Value::Str(md)
+            };
+        }
+        if name == "inline" {
+            // One line of docs, a summary, without a paragraph around it.
+            let md = prepare(s, self.links.urls(page));
+            return if self.format == "html" {
+                let h = to_html(md).trim();
+                Value::Safe(
+                    if h.starts_with("<p>") && h.ends_with("</p>") {
+                        cut(h, 3, h.len() - 4)
+                    } else {
+                        h
+                    },
+                )
+            } else if self.format == "man" {
+                let out: Vec<string> = Vec::new();
+                for line in lines_of(to_roff(md)) {
+                    if line != ".PP" {
+                        out.push(line);
+                    }
+                }
+                Value::Str(out.join("\n"))
+            } else {
+                Value::Str(swap(md, "\n", " "))
+            };
+        }
+        if name == "link_in" {
+            return Value::Str(self.link_in(s, text_at(a, 1)?, a.at(2, "") ?? Value::None)?);
+        }
+        if name == "markdown" {
+            return Value::Safe(to_html(s));
+        }
+        if name == "highlight" {
+            return Value::Safe(highlight(s));
+        }
+        if name == "split" {
+            return texts(split_at_all(s, text_at(a, 1)?));
+        }
+        return Value::Str(
+            if name == "roff" {
+                to_roff(s)
+            } else if name == "plain" {
+                plain(s)
+            } else if name == "squash" {
+                // Runs of spaces and line ends as one space.
+                split_words(s).join(" ")
+            } else if name == "unlink" {
+                unlink(s)
+            } else if name == "first_sentence" {
+                first_sentence(s)
+            } else if name == "anchor" {
+                anchor(s)
+            } else if name == "cell" {
+                // In a Markdown table.
+                swap(swap(s, "|", "\\|"), "\n", " ")
+            } else {
+                // roff_text: one line of roff.
+                swap(swap(s, "\\", "\\e"), "-", "\\-")
+            },
+        );
+    }
+
+    /// Docs with links where their code names an item, as if they stood in
+    /// the docs of `id`. The parameters of `other`, if given, are not linked
+    /// in place of those of `id`.
+    fn link_in(string md, string id, Value other) -> Result<string, Fault> {
+        let scope = match self.scopes.get(id) {
+            Option::Some(x) => x,
+            Option::None => raise invalid("link_in: no item or module `" + id + "`"),
+        };
+        if let Option::Some(name) = other.text() {
+            scope.params = match self.scopes.get(name) {
+                Option::Some(x) => x.params,
+                Option::None => Vec::new(),
+            };
+        }
+        let r = self.resolver;
+        return link(md, fn (string code) use (r, scope) => r.resolve(code, scope)).text;
+    }
+
+    pub fn function(string name, Args a, string page) -> Result<Value, Fault> {
+        if name == "mentions" {
+            return texts(mentions(a.at(0, "") ?? Value::Undefined)?);
+        }
+        let s = text_at(a, 0)?;
+        if name == "url" {
+            return found(self.links.url(page, s));
+        }
+        if name == "asset" {
+            return Value::Str(root_of(page) + s);
+        }
+        return match self.links.targets.get(s) {
+            Option::Some(t) => if name == "lookup" {
+                value_at(self.set, t.at)
+            } else if name == "page_of" {
+                Value::Str(t.page_id)
+            } else if t.anchor == "" {
+                Value::Str(t.label)
+            } else {
+                Value::Undefined
+            },
+            Option::None => Value::Undefined,
+        };
+    }
+}
+
+/// The ids that linked docs link to, each once.
+fn mentions(Value list) -> Result<Vec<string>, Fault> {
+    let out: Vec<string> = Vec::new();
+    let known: HashMap<string, bool> = HashMap::new();
+    for v in list.iterate()? {
+        let s = v.show();
+        let at = find_at(s, "](item:", 0);
+        while at >= 0 {
+            let end = find_at(s, ")", at);
+            if end < 0 {
+                end = s.len();
+            }
+            let id = cut(s, at + 7, end);
+            if !known.contains(id) {
+                known.insert(id, true);
+                out.push(id);
+            }
+            at = find_at(s, "](item:", end);
+        }
+    }
+    return out;
+}
+
+fn nth(Value v, string list, int i) -> Value {
+    return v.attr(list).item(Value::Int(i));
+}
+
+/// The part of a set at a spot.
+fn value_at(Value set, Spot at) -> Value {
+    let m = nth(nth(set, "libraries", at.library), "modules", at.module);
+    if at.item < 0 {
+        return m;
+    }
+    let it = nth(m, "items", at.item);
+    return if at.member < 0 {
+        it
+    } else {
+        nth(it, "members", at.member)
+    };
+}
+
+/// Where the names in the docs of each item and module mean something.
+fn scopes_of(DocSet set) -> HashMap<string, Scope> {
+    let out: HashMap<string, Scope> = HashMap::new();
+    for l in set.libraries {
+        for m in l.modules {
+            let id = l.key + "/" + m.path;
+            out.insert(id, new Scope(l.key, m.path, Option::None, id, Vec::new()));
+            for it in m.items {
+                let ty = if is_type(it.kind) {
+                    Option::Some(it.name)
+                } else {
+                    Option::None
+                };
+                out.insert(it.id, new Scope(l.key, m.path, ty, it.id, names_of(it)));
+                for x in it.members {
+                    out.insert(
+                        x.id,
+                        new Scope(l.key, m.path, Option::Some(it.name), x.id, names_of(x)),
+                    );
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn names_of(Entry it) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    for p in it.params {
+        out.push(p.name);
+    }
+    return out;
+}
+
+/// Writes the pages of one set with one theme.
+shared class Renderer {
+    set: DocSet,
+    value: Value,
+    theme: Theme,
+    links: Links,
+    engine: Engine,
+    options: PageOptions,
+    /// What every template sees.
+    globals: Object,
+}
+
+impl Renderer {
+    pub static fn new(DocSet set, Theme theme, PageOptions options) -> Renderer {
+        let links = links_of(set, theme.meta, theme.has("member.j2"));
+        let value = set.value();
+        let tools = new Tools(theme.meta.format, value, links, Resolver::of(set), scopes_of(set));
+        let engine = Engine::new(
+            new Host(
+                fn (string name) use (theme) => theme.template(name),
+                theme.meta.format == "html",
+                split_at_all(FILTERS, " "),
+                fn (string name, Args a, string page) use (tools) => tools.filter(name, a, page),
+                split_at_all(FUNCTIONS, " "),
+                fn (string name, Args a, string page) use (tools) => tools.function(name, a, page),
+            ),
+        );
+        let vars = theme.meta.vars;
+        for i in 0..options.vars.len() {
+            vars.set(options.vars.name_at(i), options.vars.value_at(i));
+        }
+        let sorted = Object::new();
+        for i in vars.sorted() {
+            sorted.add(vars.name_at(i), vars.value_at(i));
+        }
+        let css: Vec<string> = Vec::new();
+        for c in options.css {
+            css.push("static/extra/" + name_of(c));
+        }
+        let first = if set.libraries.len() > 0 {
+            set.libraries[0].name
+        } else {
+            ""
+        };
+        let globals = Object::new();
+        globals.add("vars", Value::Map(sorted));
+        globals.add("css", texts(css));
+        globals.add("title", text_value(options.title ?? first));
+        globals.add("format", text_value(theme.meta.format));
+        globals.add("docset", value);
+        return new Renderer(set, value, theme, links, engine, options, globals);
+    }
+
+    /// The pages of the set.
+    pub fn pages() -> Vec<Page> {
+        let out: Vec<Page> = Vec::new();
+        let meta = self.theme.meta;
+        if self.theme.has("index.j2") {
+            out.push(
+                new Page(
+                    "index.j2",
+                    meta.index_file + "." + meta.extension,
+                    0,
+                    new Spot(-1, -1, -1, -1),
+                ),
+            );
+        }
+        let member_pages = self.theme.has("member.j2");
+        for l in 0..self.set.libraries.len() {
+            let lib = self.set.libraries[l];
+            if lib.external {
+                continue;
+            }
+            let order = 0;
+            for m in 0..lib.modules.len() {
+                let module = lib.modules[m];
+                if !module.has_page {
+                    continue;
+                }
+                out.push(self.page("module.j2", lib.key + "/" + module.path, order));
+                order += 1;
+                for i in 0..module.items.len() {
+                    let it = module.items[i];
+                    out.push(self.page("item.j2", it.id, i));
+                    if !member_pages {
+                        continue;
+                    }
+                    let n = 0;
+                    for kind in ["static method", "method"] {
+                        for x in it.members {
+                            if x.kind == kind {
+                                out.push(self.page("member.j2", x.id, n));
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    fn page(string template, string id, int order) -> Page {
+        return match self.links.targets.get(id) {
+            Option::Some(t) => new Page(template, t.file, order, t.at),
+            Option::None => panic "no page for " + id,
+        };
+    }
+
+    /// The page that shows what has that id.
+    pub fn page_of(string id) -> Option<Page> {
+        if let Option::Some(t) = self.links.targets.get(id) {
+            for p in self.pages() {
+                if p.file == t.file {
+                    return Option::Some(p);
+                }
+            }
+        }
+        return Option::None;
+    }
+
+    pub fn render(Page page) -> Result<string, string> {
+        let o = self.vars_for(page.file);
+        let at = page.at;
+        o.add(
+            "library",
+            if at.library < 0 {
+                Value::Undefined
+            } else {
+                nth(self.value, "libraries", at.library)
+            },
+        );
+        o.add(
+            "module",
+            if at.library < 0 {
+                Value::Undefined
+            } else {
+                value_at(self.value, new Spot(at.library, at.module, -1, -1))
+            },
+        );
+        o.add(
+            "item",
+            if at.item < 0 {
+                Value::Undefined
+            } else {
+                value_at(self.value, new Spot(at.library, at.module, at.item, -1))
+            },
+        );
+        o.add(
+            "member",
+            if at.member < 0 {
+                Value::Undefined
+            } else {
+                value_at(self.value, at)
+            },
+        );
+        o.add("page_kind", text_value(cut(page.template, 0, page.template.len() - 3)));
+        o.add("order", Value::Int(page.order));
+        return tidy(self.theme.meta.format, self.run(page.template, page.file, o)?);
+    }
+
+    fn vars_for(string file) -> Object {
+        let o = self.globals;
+        o.add("file", text_value(file));
+        o.add("root", text_value(root_of(file)));
+        return o;
+    }
+
+    fn run(string template, string file, Object vars) -> Result<string, string> {
+        return match self.engine.render(template, vars) {
+            Result::Ok(s) => s,
+            Result::Err(e) => raise file + ": " + e.describe(),
+        };
+    }
+
+    /// Write the pages, the static files, the search index and what else the
+    /// theme has into a directory; how many pages.
+    pub fn write_all(string dir) -> Result<int, string> {
+        let seen: HashMap<string, bool> = HashMap::new();
+        let n = 0;
+        for p in self.pages() {
+            if seen.contains(p.file) {
+                raise "two pages write " + p.file;
+            }
+            seen.insert(p.file, true);
+            write(join_path(dir, p.file), self.render(p)?)?;
+            n += 1;
+        }
+        for (name, data) in self.theme.statics()? {
+            write_data(join_path(dir, "static/" + name), data)?;
+        }
+        for c in self.options.css {
+            write_data(join_path(dir, "static/extra/" + name_of(c)), read_data(c)?)?;
+        }
+        if self.theme.meta.search {
+            write(
+                join_path(dir, "static/search-index.js"),
+                "window.COIL_DOC_INDEX = " + json_text(self.search_index()) + ";\n",
+            )?;
+        }
+        for (template, file) in self.theme.meta.extra {
+            write(join_path(dir, file), self.run(template, file, self.vars_for(file))?)?;
+            if file.ends_with("." + self.theme.meta.extension) {
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    /// What the search box of a page finds: name, link, kind and summary.
+    fn search_index() -> Value {
+        let out: Vec<Value> = Vec::new();
+        for l in self.set.libraries {
+            for m in l.modules {
+                if m.has_page {
+                    out.push(self.entry_of(l.key + "/" + m.path, "module", m.description ?? ""));
+                }
+                for it in m.items {
+                    out.push(self.entry_of(it.id, it.kind, summary_of(it)));
+                    for x in it.members {
+                        if x.kind != "field" {
+                            out.push(self.entry_of(x.id, x.kind, summary_of(x)));
+                        }
+                    }
+                }
+            }
+        }
+        return Value::List(out);
+    }
+
+    fn entry_of(string id, string kind, string summary) -> Value {
+        let o = Object::new();
+        o.add("k", text_value(kind));
+        o.add(
+            "l",
+            text_value(
+                match self.links.targets.get(id) {
+                    Option::Some(t) => t.label,
+                    Option::None => id,
+                },
+            ),
+        );
+        o.add("s", text_value(summary));
+        o.add("u", text_value(self.links.url("index.html", id) ?? ""));
+        return Value::Map(o);
+    }
+}
+
+/// The first sentence of an item's docs, without Markdown.
+fn summary_of(Entry it) -> string {
+    return plain(first_sentence(it.docs.summary));
+}
+
+/// Markdown with one empty line at most between lines, and one line end
+/// last. A man page without empty lines, which roff shows, but in examples.
+fn tidy(string format, string text) -> string {
+    if format == "html" {
+        return text;
+    }
+    let man = format == "man";
+    let out: Vec<string> = Vec::new();
+    let blank = false;
+    let example = false;
+    for line in lines_of(if man {
+        text
+    } else {
+        text.trim()
+    }) {
+        let word = line.trim();
+        if man {
+            if word == ".EX" {
+                example = true;
+            } else if word == ".EE" {
+                example = false;
+            }
+            if word != "" || example {
+                out.push(line);
+            }
+        } else if word == "" {
+            blank = true;
+        } else {
+            if blank {
+                out.push("");
+                blank = false;
+            }
+            out.push(line.trim_end());
+        }
+    }
+    return if out.len() == 0 {
+        ""
+    } else {
+        out.join("\n") + "\n"
+    };
+}

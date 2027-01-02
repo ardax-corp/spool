@@ -1,0 +1,1302 @@
+// Templates to text: the tree of a file is run with the values it is given.
+use collections::map::HashMap;
+use template::ast::Arg;
+use template::ast::Assign;
+use template::ast::BinOp;
+use template::ast::Block;
+use template::ast::Expr;
+use template::ast::ExprKind;
+use template::ast::ForLoop;
+use template::ast::MacroDecl;
+use template::ast::Stmt;
+use template::ast::StmtKind;
+use template::ast::Template;
+use template::fault::Fault;
+use template::fault::fault;
+use template::fault::invalid;
+use template::filters::builtin_filter;
+use template::filters::builtin_test;
+use template::filters::holds;
+use template::filters::is_filter;
+use template::filters::is_test;
+use template::filters::pretty;
+use template::filters::want_int;
+use template::filters::want_text;
+use template::filters::written;
+use template::parser::parse_template;
+use template::value::Args;
+use template::value::Frame;
+use template::value::LoopState;
+use template::value::Macro;
+use template::value::Namespace;
+use template::value::Object;
+use template::value::Value;
+use text::Text;
+
+/// How deep blocks, macros and files may stand in each other.
+const MAX_FRAMES: int = 250;
+
+/// What a program gives its templates.
+class Host {
+    /// The source of a template, if there is one of that name.
+    pub load: fn(string) -> Option<string>,
+    /// Text goes into the output with its HTML signs escaped.
+    pub html: bool,
+    /// Filters of the program, in front of the built-in ones: the name, the
+    /// arguments with the value first, and the page the call is on.
+    pub filters: Vec<string>,
+    pub filter: fn(string, Args, string) -> Result<Value, Fault>,
+    pub functions: Vec<string>,
+    pub function: fn(string, Args, string) -> Result<Value, Fault>,
+}
+
+enum Flow {
+    Next,
+    Break,
+    Continue,
+}
+
+/// The versions of one block, that of the last file first.
+shared class BlockStack {
+    pub versions: Vec<Block>,
+    pub level: int,
+}
+
+shared class Engine {
+    host: Host,
+    cache: HashMap<string, Template>,
+    frames: Vec<Frame>,
+    out: string,
+    escape: bool,
+    /// The file that is run.
+    file: string,
+    blocks: HashMap<string, BlockStack>,
+    /// The block that is run.
+    block: string,
+    /// What the file extends.
+    parent: Option<Template>,
+    /// The output is thrown away.
+    discard: int,
+    /// Files in the chain of `extends`.
+    chain: Vec<string>,
+}
+
+fn has(Vec<string> list, string name) -> bool {
+    for x in list {
+        if x == name {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn frame() -> Frame {
+    return new Frame(Object::new());
+}
+
+fn one(Value v) -> Vec<Value> {
+    return [v];
+}
+
+fn two(Value a, Value b) -> Vec<Value> {
+    return [a, b];
+}
+
+/// A number of a slice, unless it is left out.
+fn constant(Option<Expr> e, Engine engine) -> Result<Option<int>, Fault> {
+    let v = match e {
+        Option::Some(x) => engine.eval(x)?,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    return match v {
+        Value::None => Option::None,
+        default => match v.whole() {
+            Option::Some(n) => Option::Some(n),
+            Option::None => raise invalid("cannot convert " + v.kind() + " to an index"),
+        },
+    };
+}
+
+impl Engine {
+    pub static fn new(Host host) -> Engine {
+        return new Engine(
+            host,
+            HashMap::new(),
+            Vec::new(),
+            "",
+            host.html,
+            "",
+            HashMap::new(),
+            "",
+            Option::None,
+            0,
+            Vec::new(),
+        );
+    }
+
+    pub fn has_template(string name) -> bool {
+        return (self.host.load)(name).is_some();
+    }
+
+    fn template(string name) -> Result<Template, Fault> {
+        if let Option::Some(t) = self.cache.get(name) {
+            return t;
+        }
+        return match (self.host.load)(name) {
+            Option::Some(source) => {
+                let t = parse_template(source, name)?;
+                self.cache.insert(name, t);
+                t
+            },
+            Option::None => raise fault(
+                "template not found: template \"" + name + "\" does not exist",
+            ),
+        };
+    }
+
+    /// A template with the values it starts with.
+    pub fn render(string name, Object vars) -> Result<string, Fault> {
+        let t = self.template(name)?;
+        self.frames = Vec::new();
+        self.frames.push(new Frame(vars));
+        // `set` in the file writes here.
+        self.frames.push(frame());
+        self.out = "";
+        self.escape = self.host.html;
+        self.discard = 0;
+        self.block = "";
+        self.run(t)?;
+        return self.out;
+    }
+
+    /// A file with its blocks, then the file it extends.
+    fn run(Template t) -> Result<(), Fault> {
+        let old_file = self.file;
+        let old_blocks = self.blocks;
+        let old_parent = self.parent;
+        let old_chain = self.chain;
+        self.blocks = HashMap::new();
+        self.chain = Vec::new();
+        self.parent = Option::None;
+        self.file = t.name;
+        self.add_blocks(t);
+        self.stmts(t.body)?;
+        while let Option::Some(p) = self.parent {
+            self.parent = Option::None;
+            self.discard -= 1;
+            self.file = p.name;
+            self.stmts(p.body)?;
+        }
+        self.file = old_file;
+        self.blocks = old_blocks;
+        self.parent = old_parent;
+        self.chain = old_chain;
+        return;
+    }
+
+    fn add_blocks(Template t) {
+        for b in t.blocks {
+            match self.blocks.get(b.name) {
+                Option::Some(stack) => stack.versions.push(b),
+                Option::None => {
+                    let versions: Vec<Block> = Vec::new();
+                    versions.push(b);
+                    self.blocks.insert(b.name, new BlockStack(versions, 0));
+                },
+            }
+        }
+    }
+
+    fn write(string s) {
+        if self.discard == 0 {
+            self.out += s;
+        }
+    }
+
+    fn lookup(string name) -> Option<Value> {
+        let i = self.frames.len() - 1;
+        while i >= 0 {
+            if let Option::Some(v) = self.frames[i].vars.get(name) {
+                return Option::Some(v);
+            }
+            i -= 1;
+        }
+        for f in ["range", "dict", "namespace", "debug"] {
+            if f == name {
+                return Option::Some(Value::Function(name));
+            }
+        }
+        if has(self.host.functions, name) {
+            return Option::Some(Value::Function(name));
+        }
+        return Option::None;
+    }
+
+    fn push_frame() -> Result<(), Fault> {
+        if self.frames.len() > MAX_FRAMES {
+            raise invalid("recursion limit exceeded");
+        }
+        self.frames.push(frame());
+        return;
+    }
+
+    /// The page that is written: what relative links start from.
+    fn page() -> string {
+        return self.lookup("file").unwrap_or(Value::Undefined).show();
+    }
+
+    // Statements
+
+    fn stmts(Vec<Stmt> body) -> Result<Flow, Fault> {
+        // An error leaves `self.file` as it was deep inside.
+        let file = self.file;
+        for s in body {
+            let flow = match s.kind {
+                StmtKind::Text(t) => {
+                    self.write(t);
+                    Flow::Next
+                },
+                default => match self.stmt(s) {
+                    Result::Ok(f) => f,
+                    Result::Err(e) => raise e.at(file, s.line),
+                },
+            };
+            match flow {
+                Flow::Next => (),
+                default => {
+                    return flow;
+                },
+            }
+        }
+        return Flow::Next;
+    }
+
+    fn stmt(Stmt s) -> Result<Flow, Fault> {
+        match s.kind {
+            StmtKind::Text(t) => self.write(t),
+            StmtKind::Emit(e) => self.emit(e)?,
+            StmtKind::If(test, yes, no) => {
+                return if (self.eval(test)?).truthy() {
+                    self.stmts(yes)?
+                } else {
+                    self.stmts(no)?
+                };
+            },
+            StmtKind::For(f) => {
+                let items = self.eval(f.iter)?;
+                self.for_loop(f, items, 0)?;
+            },
+            StmtKind::Set(a) => {
+                let v = self.eval(a.value)?;
+                self.assign(a.target, v)?;
+            },
+            StmtKind::SetBlock(target, filter, body) => {
+                let text = self.captured(body)?;
+                if let Option::Some(f) = filter {
+                    text = self.filtered(f, text)?;
+                }
+                self.assign(target, text)?;
+            },
+            StmtKind::With(list, body) => {
+                self.push_frame()?;
+                for a in list {
+                    let v = self.eval(a.value)?;
+                    self.assign(a.target, v)?;
+                }
+                let flow = self.stmts(body)?;
+                self.frames.pop();
+                return flow;
+            },
+            StmtKind::AutoEscape(on, body) => {
+                let old = self.escape;
+                let v = self.eval(on)?;
+                self.escape = v.truthy() && v.show() != "none";
+                let flow = self.stmts(body)?;
+                self.escape = old;
+                return flow;
+            },
+            StmtKind::FilterBlock(f, body) => {
+                let text = self.captured(body)?;
+                self.write(written(self.filtered(f, text)?, self.escape));
+            },
+            StmtKind::Block(b) => if self.parent.is_none() && self.discard == 0 {
+                self.call_block(b.name)?;
+            } else {
+                ();
+            },
+            StmtKind::Extends(name) => self.extend(self.eval(name)?)?,
+            StmtKind::Include(name, missing) => self.include(self.eval(name)?, missing)?,
+            StmtKind::Import(file, target) => {
+                let name = self.eval(file)?;
+                let old = self.start_capture();
+                self.push_frame()?;
+                self.include(name, false)?;
+                self.out = old;
+                let vars = self.frames[self.frames.len() - 1].vars;
+                self.frames.pop();
+                self.assign(target, Value::Map(vars))?;
+            },
+            StmtKind::FromImport(file, names) => self.from_import(file, names)?,
+            StmtKind::Macro(m) => self.store(m.name, self.macro_value(m)),
+            StmtKind::CallBlock(call, caller) => {
+                let v = self.call_with(call, Option::Some(caller))?;
+                self.write(written(v, self.escape));
+            },
+            StmtKind::Do(e) => {
+                let _ = self.eval(e)?;
+            },
+            StmtKind::Break => {
+                return Flow::Break;
+            },
+            StmtKind::Continue => {
+                return Flow::Continue;
+            },
+        }
+        return Flow::Next;
+    }
+
+    fn emit(Expr e) -> Result<(), Fault> {
+        let v = self.eval(e)?;
+        self.write(written(v, self.escape));
+        return;
+    }
+
+    /// The output starts anew; what it was is for the caller to put back.
+    fn start_capture() -> string {
+        let old = self.out;
+        self.out = "";
+        return old;
+    }
+
+    fn captured(Vec<Stmt> body) -> Result<Value, Fault> {
+        let old = self.start_capture();
+        let discard = self.discard;
+        self.discard = 0;
+        self.stmts(body)?;
+        self.discard = discard;
+        return self.end_capture(old);
+    }
+
+    fn end_capture(string old) -> Value {
+        let text = self.out;
+        self.out = old;
+        return if self.escape {
+            Value::Safe(text)
+        } else {
+            Value::Str(text)
+        };
+    }
+
+    fn store(string name, Value v) {
+        self.frames[self.frames.len() - 1].vars.set(name, v);
+    }
+
+    fn assign(Expr target, Value v) -> Result<(), Fault> {
+        match target.kind {
+            ExprKind::Var(name) => self.store(name, v),
+            ExprKind::Attr(on, name) => {
+                let ns = self.eval(on)?;
+                match ns {
+                    Value::Space(space) => space.object.set(name, v),
+                    default => raise invalid("can only assign to namespaces, not " + ns.kind()),
+                }
+            },
+            ExprKind::List(targets) => {
+                let items = match v {
+                    Value::List(l) => l,
+                    // A group of `groupby` is a pair.
+                    Value::Map(o) => if o.len() == 2 && o.has("grouper") {
+                        two(o.value_at(0), o.value_at(1))
+                    } else {
+                        v.iterate()?
+                    },
+                    default => raise fault("cannot unpack: value is not iterable"),
+                };
+                if items.len() != targets.len() {
+                    raise fault(
+                        "cannot unpack: sequence of wrong length (expected " + targets.len().show() +
+                        ", got " + items.len().show() + ")",
+                    );
+                }
+                for i in 0..items.len() {
+                    self.assign(targets[i], items[i])?;
+                }
+            },
+            default => raise invalid("cannot assign to this expression"),
+        }
+        return;
+    }
+
+    fn for_loop(ForLoop f, Value over, int depth) -> Result<(), Fault> {
+        let items = over.iterate()?;
+        if let Option::Some(test) = f.filter {
+            let kept: Vec<Value> = Vec::new();
+            self.push_frame()?;
+            let scope = self.frames[self.frames.len() - 1];
+            for v in items {
+                scope.vars.clear();
+                self.assign(f.target, v)?;
+                if (self.eval(test)?).truthy() {
+                    kept.push(v);
+                }
+            }
+            self.frames.pop();
+            items = kept;
+        }
+        let state = new LoopState(f, items, 0, depth, Option::None);
+        self.push_frame()?;
+        let top = self.frames.len();
+        for i in 0..items.len() {
+            state.index = i;
+            // A new scope each time: a macro may have kept the last one.
+            let scope = frame();
+            scope.vars.add("loop", Value::Loop(state));
+            self.frames[top - 1] = scope;
+            self.assign(f.target, items[i])?;
+            let over = match self.stmts(f.body)? {
+                Flow::Break => true,
+                default => false,
+            };
+            if over {
+                break;
+            }
+        }
+        self.frames.pop();
+        if items.len() == 0 && f.otherwise.len() > 0 {
+            self.stmts(f.otherwise)?;
+        }
+        return;
+    }
+
+    // Files and blocks
+
+    fn call_block(string name) -> Result<(), Fault> {
+        let stack = match self.blocks.get(name) {
+            Option::Some(s) => s,
+            Option::None => raise fault("unknown block: block '" + name + "' not found"),
+        };
+        if stack.versions.len() == 1 && stack.versions[0].required {
+            raise invalid("Required block '" + name + "' not found");
+        }
+        return self.run_block(name, stack, 0)?;
+    }
+
+    fn run_block(string name, BlockStack stack, int level) -> Result<(), Fault> {
+        let old_block = self.block;
+        let old_level = stack.level;
+        let old_file = self.file;
+        self.file = stack.versions[level].file;
+        self.block = name;
+        stack.level = level;
+        self.push_frame()?;
+        self.stmts(stack.versions[level].body)?;
+        self.frames.pop();
+        stack.level = old_level;
+        self.file = old_file;
+        self.block = old_block;
+        return;
+    }
+
+    /// The same block of the file this one extends.
+    fn super_block() -> Result<Value, Fault> {
+        let stack = match self.blocks.get(self.block) {
+            Option::Some(s) => s,
+            Option::None => raise invalid("cannot super outside of block"),
+        };
+        if stack.level + 1 >= stack.versions.len() {
+            raise invalid("no parent block exists");
+        }
+        let old = self.start_capture();
+        self.run_block(self.block, stack, stack.level + 1)?;
+        return self.end_capture(old);
+    }
+
+    fn extend(Value name) -> Result<(), Fault> {
+        let file = match name.text() {
+            Option::Some(s) => s,
+            Option::None => raise invalid("template name was not a string"),
+        };
+        if self.parent.is_some() {
+            raise invalid("tried to extend a second time in a template");
+        }
+        if has(self.chain, file) {
+            raise invalid(
+                "cycle in template inheritance. \"" + file + "\" was referenced more than once",
+            );
+        }
+        self.chain.push(file);
+        let t = self.template(file)?;
+        self.add_blocks(t);
+        self.parent = Option::Some(t);
+        self.discard += 1;
+        return;
+    }
+
+    fn include(Value name, bool missing) -> Result<(), Fault> {
+        let names = match name {
+            Value::List(l) => l,
+            default => one(name),
+        };
+        for n in names {
+            let file = match n.text() {
+                Option::Some(s) => s,
+                Option::None => raise invalid("template name was not a string"),
+            };
+            if !self.has_template(file) {
+                continue;
+            }
+            let t = self.template(file)?;
+            let old = self.escape;
+            self.escape = self.host.html;
+            if self.frames.len() > MAX_FRAMES {
+                raise invalid("recursion limit exceeded");
+            }
+            // Counts for the limit.
+            self.frames.push(self.frames[self.frames.len() - 1]);
+            match self.run(t) {
+                Result::Ok(_) => (),
+                Result::Err(e) => raise e.because(
+                    "could not render include: error in \"" + file + "\"",
+                ),
+            }
+            self.frames.pop();
+            self.escape = old;
+            return;
+        }
+        if missing || names.len() == 0 {
+            return;
+        }
+        raise fault(
+            if names.len() == 1 {
+                "template not found: tried to include non-existing template " + names[0].debug()
+            } else {
+                "template not found: tried to include one of multiple templates, none of which existed " +
+                name.debug()
+            },
+        );
+    }
+
+    fn from_import(Expr file, Vec<Assign> names) -> Result<(), Fault> {
+        let name = self.eval(file)?;
+        let old = self.start_capture();
+        self.push_frame()?;
+        self.include(name, false)?;
+        self.out = old;
+        let values: Vec<Value> = Vec::new();
+        for n in names {
+            values.push(self.eval(n.value)?);
+        }
+        self.frames.pop();
+        for i in 0..names.len() {
+            self.assign(names[i].target, values[i])?;
+        }
+        return;
+    }
+
+    // Calls
+
+    fn macro_value(MacroDecl m) -> Value {
+        return Value::Macro(new Macro(m, self.frames, self.file));
+    }
+
+    fn arguments(Vec<Arg> list, Args into) -> Result<Args, Fault> {
+        for a in list {
+            match a {
+                Arg::Pos(e) => into.pos.push(self.eval(e)?),
+                Arg::Named(name, e) => into.named.set(name, self.eval(e)?),
+                Arg::Splat(e) => {
+                    for v in (self.eval(e)?).iterate()? {
+                        into.pos.push(v);
+                    }
+                },
+                Arg::NamedSplat(e) => {
+                    let v = self.eval(e)?;
+                    match v.object() {
+                        Option::Some(o) => {
+                            for i in 0..o.len() {
+                                into.named.set(o.name_at(i), o.value_at(i));
+                            }
+                        },
+                        Option::None => if v.is_undefined() {
+                            ();
+                        } else {
+                            raise invalid(
+                                "attempted to apply keyword arguments from non map (got " + v.kind() +
+                                ")",
+                            );
+                        },
+                    }
+                },
+            }
+        }
+        return into;
+    }
+
+    fn call_with(Expr call, Option<MacroDecl> caller) -> Result<Value, Fault> {
+        let (callee, list) = match call.kind {
+            ExprKind::Call(c, l) => (c, l),
+            default => raise invalid("not a call"),
+        };
+        if let ExprKind::Var(name) = callee.kind {
+            if name == "super" {
+                if list.len() > 0 {
+                    raise invalid("super() takes no arguments");
+                }
+                return self.super_block()?;
+            }
+        }
+        if let ExprKind::Attr(on, name) = callee.kind {
+            if let ExprKind::Var(base) = on.kind {
+                if base == "self" {
+                    let old = self.start_capture();
+                    self.call_block(name)?;
+                    return self.end_capture(old);
+                }
+            }
+        }
+        let f = match callee.kind {
+            ExprKind::Var(name) => match self.lookup(name) {
+                Option::Some(v) => v,
+                Option::None => raise fault("unknown function: " + name + " is unknown"),
+            },
+            ExprKind::Attr(on, name) => {
+                let object = self.eval(on)?;
+                let v = object.attr(name);
+                if let Value::Loop(l) = object {
+                    return self.loop_method(l, name, self.arguments(list, Args::none())?)?;
+                }
+                if v.is_undefined() {
+                    raise fault(
+                        "unknown method: " + object.kind() + " has no method named " + name,
+                    );
+                }
+                v
+            },
+            default => self.eval(callee)?,
+        };
+        let args = self.arguments(list, Args::none())?;
+        if let Option::Some(m) = caller {
+            args.named.set("caller", self.macro_value(m));
+        }
+        return self.call(f, args)?;
+    }
+
+    fn call(Value f, Args args) -> Result<Value, Fault> {
+        return match f {
+            Value::Macro(m) => self.call_macro(m, args)?,
+            Value::Function(name) => self.function(name, args)?,
+            Value::Loop(l) => {
+                if args.pos.len() != 1 {
+                    raise invalid("loop() takes one argument");
+                }
+                if !l.code.recursive {
+                    raise invalid("cannot recurse outside of recursive loop");
+                }
+                let old = self.start_capture();
+                self.for_loop(l.code, args.pos[0], l.depth + 1)?;
+                self.end_capture(old)
+            },
+            default => raise invalid(
+                if f.kind() == "number" || f.text().is_some() {
+                    "value of type " + f.kind() + " is not callable"
+                } else {
+                    "object is not callable"
+                },
+            ),
+        };
+    }
+
+    fn loop_method(LoopState l, string name, Args args) -> Result<Value, Fault> {
+        if name == "changed" {
+            let now = Value::List(args.pos);
+            let same = match l.changed {
+                Option::Some(old) => Value::List(old).equals(now),
+                Option::None => false,
+            };
+            l.changed = Option::Some(args.pos);
+            return Value::Bool(!same);
+        }
+        if name == "cycle" {
+            if args.pos.len() == 0 {
+                return Value::Undefined;
+            }
+            return args.pos[l.index % args.pos.len()];
+        }
+        raise fault("unknown method: loop has no method named " + name);
+    }
+
+    fn call_macro(Macro m, Args args) -> Result<Value, Fault> {
+        let decl = m.decl;
+        let n = decl.params.len();
+        if args.pos.len() > n {
+            raise fault("too many arguments");
+        }
+        for i in 0..args.named.len() {
+            let name = args.named.name_at(i);
+            let slot = -1;
+            for k in 0..n {
+                if decl.params[k] == name {
+                    slot = k;
+                }
+            }
+            if slot < 0 && name != "caller" {
+                raise fault("too many arguments: unknown keyword argument `" + name + "`");
+            }
+            if slot >= 0 && slot < args.pos.len() {
+                raise fault("too many arguments: duplicate argument `" + name + "`");
+            }
+        }
+        let old_frames = self.frames;
+        let old_file = self.file;
+        let old_block = self.block;
+        if old_frames.len() > MAX_FRAMES {
+            raise invalid("recursion limit exceeded");
+        }
+        let old = self.start_capture();
+        let discard = self.discard;
+        self.discard = 0;
+        // As many scopes as the caller has, for the limit.
+        self.frames = m.frames;
+        while self.frames.len() < old_frames.len() {
+            self.frames.insert(0, self.frames[0]);
+        }
+        let scope = frame();
+        self.frames.push(scope);
+        self.file = m.file;
+        self.block = "";
+        let first_default = n - decl.defaults.len();
+        for i in 0..n {
+            let name = decl.params[i];
+            let v = args.at(i, name).unwrap_or(Value::Undefined);
+            if v.is_undefined() && i >= first_default {
+                v = self.eval(decl.defaults[i - first_default])?;
+            }
+            scope.vars.set(name, v);
+        }
+        scope.vars.set("caller", args.named.get("caller").unwrap_or(Value::Undefined));
+        self.stmts(decl.body)?;
+        self.frames = old_frames;
+        self.file = old_file;
+        self.block = old_block;
+        self.discard = discard;
+        return self.end_capture(old);
+    }
+
+    fn function(string name, Args args) -> Result<Value, Fault> {
+        if has(self.host.functions, name) {
+            return (self.host.function)(name, args, self.page())?;
+        }
+        if name == "range" {
+            return range(args)?;
+        }
+        if name == "debug" {
+            return Value::Str(
+                if args.pos.len() == 1 {
+                    pretty(args.pos[0], "")
+                } else {
+                    pretty(Value::List(args.pos), "")
+                },
+            );
+        }
+        let object = Object::new();
+        if args.pos.len() > 0 && !args.pos[0].is_undefined() {
+            object = match args.pos[0].object() {
+                Option::Some(o) => o,
+                Option::None => raise invalid(
+                    "expected object or keyword arguments, got " + args.pos[0].kind(),
+                ),
+            };
+        }
+        for i in 0..args.named.len() {
+            object.set(args.named.name_at(i), args.named.value_at(i));
+        }
+        return if name == "dict" {
+            Value::Map(object)
+        } else {
+            Value::Space(new Namespace(object))
+        };
+    }
+
+    // Filters and tests
+
+    /// A chain of filters that starts from `text`.
+    fn filtered(Expr chain, Value text) -> Result<Value, Fault> {
+        return match chain.kind {
+            ExprKind::Filter(name, on, list) => {
+                let args = Args::none();
+                args
+                    .pos
+                    .push(
+                        match on {
+                            Option::Some(inner) => self.filtered(inner, text)?,
+                            Option::None => text,
+                        },
+                    );
+                self.apply_filter(name, self.arguments(list, args)?)?
+            },
+            default => raise invalid("expected a filter"),
+        };
+    }
+
+    fn apply_filter(string name, Args args) -> Result<Value, Fault> {
+        if has(self.host.filters, name) {
+            return (self.host.filter)(name, args, self.page())?;
+        }
+        if name == "map" {
+            return self.map_filter(args)?;
+        }
+        if name == "select" || name == "reject" {
+            return self.select(args, name == "select", false)?;
+        }
+        if name == "selectattr" || name == "rejectattr" {
+            return self.select(args, name == "selectattr", true)?;
+        }
+        return match builtin_filter(name, args, self.escape)? {
+            Option::Some(v) => v,
+            Option::None => raise fault("unknown filter: filter " + name + " is unknown"),
+        };
+    }
+
+    fn apply_test(string name, Args args) -> Result<bool, Fault> {
+        if name == "filter" {
+            let f = args.pos[0].show();
+            return is_filter(f) || has(self.host.filters, f);
+        }
+        if name == "test" {
+            return is_test(args.pos[0].show());
+        }
+        return match builtin_test(name, args)? {
+            Option::Some(b) => b,
+            Option::None => raise fault("unknown test: test " + name + " is unknown"),
+        };
+    }
+
+    fn map_filter(Args args) -> Result<Value, Fault> {
+        let out: Vec<Value> = Vec::new();
+        let items = args.pos[0].iterate()?;
+        if let Option::Some(attr) = args.named.get("attribute") {
+            if args.pos.len() > 1 {
+                raise fault("too many arguments");
+            }
+            let fallback = args.named.get("default").unwrap_or(Value::Undefined);
+            for v in items {
+                let x = match attr.text() {
+                    Option::Some(path) => (v.path(path) ??
+                                           (if fallback.is_undefined() {
+                        raise fault("undefined value");
+                    } else {
+                        fallback
+                    })),
+                    Option::None => v.item(attr),
+                };
+                out.push(
+                    if x.is_undefined() {
+                        fallback
+                    } else {
+                        x
+                    },
+                );
+            }
+            return Value::List(out);
+        }
+        if args.pos.len() < 2 {
+            raise invalid("filter name is required");
+        }
+        let name = want_text(Option::Some(args.pos[1]))?;
+        for v in items {
+            let each = new Args([v], args.named);
+            for i in 2..args.pos.len() {
+                each.pos.push(args.pos[i]);
+            }
+            out.push(self.apply_filter(name, each)?);
+        }
+        return Value::List(out);
+    }
+
+    fn select(Args args, bool keep, bool by_attr) -> Result<Value, Fault> {
+        let out: Vec<Value> = Vec::new();
+        let at = 1;
+        let path = "";
+        if by_attr {
+            path = want_text(args.at(1, "attribute"))?;
+            at = 2;
+        }
+        for v in args.pos[0].iterate()? {
+            let x = if by_attr {
+                match v.path(path) {
+                    Option::Some(x) => x,
+                    Option::None => raise fault("undefined value"),
+                }
+            } else {
+                v
+            };
+            let ok = if at < args.pos.len() {
+                let each = new Args([x], args.named);
+                for i in at + 1..args.pos.len() {
+                    each.pos.push(args.pos[i]);
+                }
+                self.apply_test(args.pos[at].show(), each)?
+            } else {
+                x.truthy()
+            };
+            if ok == keep {
+                out.push(v);
+            }
+        }
+        return Value::List(out);
+    }
+
+    // Expressions
+
+    pub fn eval(Expr e) -> Result<Value, Fault> {
+        return match e.kind {
+            ExprKind::None => Value::None,
+            ExprKind::Bool(b) => Value::Bool(b),
+            ExprKind::Int(n) => Value::Int(n),
+            ExprKind::Float(x) => Value::Float(x),
+            ExprKind::Str(s) => Value::Str(s),
+            ExprKind::Var(name) => self.lookup(name).unwrap_or(Value::Undefined),
+            ExprKind::Attr(on, name) => (self.eval(on)?).attr(name),
+            ExprKind::Item(on, key) => {
+                let v = self.eval(on)?;
+                v.item(self.eval(key)?)
+            },
+            ExprKind::List(items) => {
+                let out: Vec<Value> = Vec::new();
+                for x in items {
+                    out.push(self.eval(x)?);
+                }
+                Value::List(out)
+            },
+            ExprKind::Dict(entries) => {
+                let out = Object::new();
+                for x in entries {
+                    let key = (self.eval(x.key)?).show();
+                    out.set(key, self.eval(x.value)?);
+                }
+                Value::Map(out)
+            },
+            ExprKind::Not(x) => Value::Bool(!(self.eval(x)?).truthy()),
+            ExprKind::Neg(x) => match self.eval(x)? {
+                Value::Int(n) => Value::Int(-n),
+                Value::Float(f) => Value::Float(-f),
+                default => raise fault("invalid operation"),
+            },
+            ExprKind::And(a, b) => {
+                let left = self.eval(a)?;
+                if left.truthy() {
+                    self.eval(b)?
+                } else {
+                    left
+                }
+            },
+            ExprKind::Or(a, b) => {
+                let left = self.eval(a)?;
+                if left.truthy() {
+                    left
+                } else {
+                    self.eval(b)?
+                }
+            },
+            ExprKind::Binary(op, a, b) => {
+                let left = self.eval(a)?;
+                binary(op, left, self.eval(b)?)?
+            },
+            ExprKind::Compare(first, steps) => {
+                let left = self.eval(first)?;
+                let result = Value::Bool(true);
+                for s in steps {
+                    let right = self.eval(s.right)?;
+                    result = binary(s.op, left, right)?;
+                    if !result.truthy() {
+                        break;
+                    }
+                    left = right;
+                }
+                result
+            },
+            ExprKind::If(yes, test, no) => if (self.eval(test)?).truthy() {
+                self.eval(yes)?
+            } else {
+                match no {
+                    Option::Some(x) => self.eval(x)?,
+                    Option::None => Value::Undefined,
+                }
+            },
+            ExprKind::Filter(name, on, list) => {
+                let args = Args::none();
+                if let Option::Some(x) = on {
+                    args.pos.push(self.eval(x)?);
+                }
+                self.apply_filter(name, self.arguments(list, args)?)?
+            },
+            ExprKind::Test(name, x, list) => {
+                let args = Args::none();
+                args.pos.push(self.eval(x)?);
+                Value::Bool(self.apply_test(name, self.arguments(list, args)?)?)
+            },
+            ExprKind::Slice(on, start, stop, step) => {
+                let v = self.eval(on)?;
+                slice(v, constant(start, self)?, constant(stop, self)?, constant(step, self)?)?
+            },
+            ExprKind::Call(_, _) => self.call_with(e, Option::None)?,
+        };
+    }
+}
+
+/// The items a slice takes, of `n`.
+fn picked(int n, Option<int> start, Option<int> stop, int step) -> Vec<int> {
+    let out: Vec<int> = Vec::new();
+    if step > 0 {
+        let i = bound(start.unwrap_or(0), n);
+        let end = bound(stop.unwrap_or(n), n);
+        while i < end {
+            out.push(i);
+            i += step;
+        }
+        return out;
+    }
+    let i = match start {
+        Option::Some(s) => if s < 0 {
+            n + s
+        } else if s >= n {
+            n - 1
+        } else {
+            s
+        },
+        Option::None => n - 1,
+    };
+    let end = match stop {
+        Option::Some(s) => bound(s, n),
+        Option::None => -1,
+    };
+    while i > end && i >= 0 {
+        out.push(i);
+        i += step;
+    }
+    return out;
+}
+
+/// An index from the front, between 0 and `n`.
+fn bound(int i, int n) -> int {
+    let at = if i < 0 {
+        n + i
+    } else {
+        i
+    };
+    return if at < 0 {
+        0
+    } else if at > n {
+        n
+    } else {
+        at
+    };
+}
+
+fn slice(Value v, Option<int> start, Option<int> stop, Option<int> step) -> Result<Value, Fault> {
+    let by = step.unwrap_or(1);
+    if by == 0 {
+        raise invalid("cannot slice by step size of 0");
+    }
+    if let Option::Some(s) = v.text() {
+        let all = s.chars();
+        let out = "";
+        for i in picked(all.len(), start, stop, by) {
+            out += all[i];
+        }
+        return Value::Str(out);
+    }
+    let all = match v {
+        Value::List(l) => l,
+        Value::Undefined => Vec::new(),
+        Value::None => Vec::new(),
+        default => raise invalid("value of type " + v.kind() + " cannot be sliced"),
+    };
+    let out: Vec<Value> = Vec::new();
+    for i in picked(all.len(), start, stop, by) {
+        out.push(all[i]);
+    }
+    return Value::List(out);
+}
+
+fn range(Args args) -> Result<Value, Fault> {
+    let first = want_int(args.at(0, "lower"))?;
+    let lower = 0;
+    let upper = first;
+    if args.pos.len() > 1 {
+        lower = first;
+        upper = want_int(args.at(1, "upper"))?;
+    }
+    let step = args.at(2, "step").unwrap_or(Value::Int(1)).whole().unwrap_or(1);
+    if step == 0 {
+        raise invalid("cannot create range with step of 0");
+    }
+    let out: Vec<Value> = Vec::new();
+    let i = lower;
+    while (step > 0 && i < upper) || (step < 0 && i > upper) {
+        if out.len() >= 100000 {
+            raise invalid("range has too many elements");
+        }
+        out.push(Value::Int(i));
+        i += step;
+    }
+    return Value::List(out);
+}
+
+fn sign_of(BinOp op) -> string {
+    return match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::FloorDiv => "//",
+        BinOp::Rem => "%",
+        BinOp::Pow => "**",
+        default => "",
+    };
+}
+
+fn binary(BinOp op, Value a, Value b) -> Result<Value, Fault> {
+    return match op {
+        BinOp::Eq => Value::Bool(a.equals(b)),
+        BinOp::Ne => Value::Bool(!a.equals(b)),
+        BinOp::Lt => Value::Bool(a.compare(b) < 0),
+        BinOp::Lte => Value::Bool(a.compare(b) <= 0),
+        BinOp::Gt => Value::Bool(a.compare(b) > 0),
+        BinOp::Gte => Value::Bool(a.compare(b) >= 0),
+        BinOp::In => Value::Bool(holds(b, a)?),
+        BinOp::NotIn => Value::Bool(!holds(b, a)?),
+        BinOp::Concat => Value::Str(a.show() + b.show()),
+        default => arithmetic(op, a, b)?,
+    };
+}
+
+fn arithmetic(BinOp op, Value a, Value b) -> Result<Value, Fault> {
+    let sign = sign_of(op);
+    if let Option::Some(x) = a.text() {
+        if let Option::Some(y) = b.text() {
+            if sign == "+" {
+                return Value::Str(x + y);
+            }
+        }
+    }
+    if let Value::List(x) = a {
+        if sign == "+" {
+            if let Value::List(y) = b {
+                let out: Vec<Value> = Vec::new();
+                for v in x {
+                    out.push(v);
+                }
+                for v in y {
+                    out.push(v);
+                }
+                return Value::List(out);
+            }
+        }
+    }
+    if sign == "*" {
+        if let Option::Some(r) = repeated(a, b)? {
+            return r;
+        }
+        if let Option::Some(r) = repeated(b, a)? {
+            return r;
+        }
+    }
+    let wrong = invalid(
+        "tried to use " + sign + " operator on unsupported types " + a.kind() + " and " + b.kind(),
+    );
+    let x = match a.number() {
+        Option::Some(n) => n,
+        Option::None => raise wrong,
+    };
+    let y = match b.number() {
+        Option::Some(n) => n,
+        Option::None => raise wrong,
+    };
+    let whole = match a {
+        Value::Float(_) => false,
+        default => match b {
+            Value::Float(_) => false,
+            default => true,
+        },
+    };
+    if !whole || sign == "/" {
+        return Value::Float(
+            match op {
+                BinOp::Add => x + y,
+                BinOp::Sub => x - y,
+                BinOp::Mul => x * y,
+                BinOp::Div => x / y,
+                BinOp::Pow => x ** y,
+                BinOp::FloorDiv => floor(x / y),
+                default => x % y,
+            },
+        );
+    }
+    let n = a.whole().unwrap_or(0);
+    let m = b.whole().unwrap_or(0);
+    if m == 0 && (sign == "//" || sign == "%") || (sign == "**" && m < 0) {
+        raise invalid("unable to calculate " + n.show() + " " + sign + " " + m.show());
+    }
+    return Value::Int(
+        match op {
+            BinOp::Add => n + m,
+            BinOp::Sub => n - m,
+            BinOp::Mul => n * m,
+            BinOp::Pow => n ** m,
+            BinOp::FloorDiv => (n - remainder(n, m)) / m,
+            default => remainder(n, m),
+        },
+    );
+}
+
+/// What is left of a division, never less than 0.
+fn remainder(int n, int m) -> int {
+    let r = n % m;
+    return if r < 0 {
+        if m < 0 {
+            r - m
+        } else {
+            r + m
+        }
+    } else {
+        r
+    };
+}
+
+fn floor(float x) -> float {
+    let n = (x as int) as float;
+    return if n > x {
+        n - 1.0
+    } else {
+        n
+    };
+}
+
+/// A text or a list `n` times.
+fn repeated(Value v, Value n) -> Result<Option<Value>, Fault> {
+    let times = n.whole().unwrap_or(-1);
+    if let Option::Some(s) = v.text() {
+        if times < 0 {
+            raise invalid("strings can only be multiplied with integers");
+        }
+        return Option::Some(Value::Str(s.repeat(times)));
+    }
+    return match v {
+        Value::List(l) => {
+            if times < 0 {
+                raise invalid("sequences and iterables can only be multiplied with integers");
+            }
+            let out: Vec<Value> = Vec::new();
+            for i in 0..times {
+                for x in l {
+                    out.push(x);
+                }
+            }
+            Option::Some(Value::List(out))
+        },
+        default => Option::None,
+    };
+}

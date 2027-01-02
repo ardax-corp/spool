@@ -1,0 +1,157 @@
+// Doc Markdown as text: links rewritten or taken out, the first sentence,
+// the id of a heading.
+use markdown::code::is_coil;
+use markdown::code::language;
+use markdown::scan::char_at;
+use markdown::scan::is_sign;
+use markdown::scan::is_white;
+use text::{Joined, Text, find_at};
+use texts::{cut, is_space, split_at_all, squash, starts_at, swap, tail};
+
+/// Where the white space at the start of the line ends.
+fn indent_of(string line) -> int {
+    let i = 0;
+    while i < line.len() && is_space(line[i]) {
+        i += 1;
+    }
+    return i;
+}
+
+/// The Markdown with each `](item:ID)` pointing to `url(ID)` (the text alone
+/// where that has no URL), `coil` after the fence of each example, and the
+/// hidden `# ` lines of examples shown, so each can be copied and run.
+fn prepare(string md, fn(string) -> Option<string> url) -> string {
+    let out: Vec<string> = Vec::new();
+    let fence: Option<string> = Option::None;
+    for line in split_at_all(md, "\n") {
+        let n = indent_of(line);
+        let indent = cut(line, 0, n);
+        let rest = tail(line, n);
+        if starts_at(rest, 0, "```") {
+            if fence.is_some() {
+                fence = Option::None;
+                out.push(line);
+                continue;
+            }
+            let tag = language(tail(rest, 3).trim());
+            fence = Option::Some(tag);
+            out.push(
+                indent + "```" + if is_coil(tag) {
+                    "coil"
+                } else {
+                    tag
+                },
+            );
+            continue;
+        }
+        match fence {
+            Option::None => out.push(point_links(line, url)),
+            Option::Some(tag) => {
+                if is_coil(tag) && rest == "#" {
+                    out.push(indent);
+                } else if is_coil(tag) && starts_at(rest, 0, "# ") {
+                    out.push(indent + tail(rest, 2));
+                } else {
+                    out.push(line);
+                }
+            },
+        }
+    }
+    return out.join("\n");
+}
+
+fn point_links(string line, fn(string) -> Option<string> url) -> string {
+    let out = "";
+    let start = 0;
+    while true {
+        let at = find_at(line, "](item:", start);
+        if at < 0 {
+            break;
+        }
+        let end = find_at(line, ")", at);
+        if end < 0 {
+            break;
+        }
+        let open = at;
+        while open > start && line[open] != 91 {
+            open -= 1;
+        }
+        out += match url(cut(line, at + 7, end)) {
+            Option::Some(u) => cut(line, start, at) + "](" + u + ")",
+            Option::None => cut(line, start, open) + cut(line, open + 1, at),
+        };
+        start = end + 1;
+    }
+    return out + tail(line, start);
+}
+
+/// The Markdown with each link as its text.
+fn unlink(string md) -> string {
+    let out = "";
+    let start = 0;
+    while true {
+        let open = find_at(md, "[", start);
+        if open < 0 {
+            break;
+        }
+        let close = find_at(md, "](", open);
+        if close < 0 {
+            break;
+        }
+        let end = find_at(md, ")", close);
+        if end < 0 {
+            break;
+        }
+        out = out + cut(md, start, open) + cut(md, open + 1, close);
+        start = end + 1;
+    }
+    return out + tail(md, start);
+}
+
+/// The words alone: no links, no backticks, one space between words.
+fn plain(string md) -> string {
+    return squash(swap(unlink(md), "`", ""));
+}
+
+/// Up to the first `.`, `!` or `?` before a space or the end, outside `code`.
+fn first_sentence(string s) -> string {
+    let code = false;
+    for i in 0..s.len() {
+        let c = s[i] as int;
+        if c == 96 {
+            code = !code;
+        } else if !code &&
+                  (c == 46 || c == 33 || c == 63) &&
+                  (i + 1 == s.len() || is_space(s[i + 1])) {
+            return cut(s, 0, i + 1);
+        }
+    }
+    return s;
+}
+
+/// The text of a heading as an id: small letters, `-` between words.
+fn anchor(string text) -> string {
+    let out = "";
+    let s = text.to_lower();
+    let i = 0;
+    while i < s.len() {
+        let c = char_at(s, i);
+        let end = i + 1;
+        while end < s.len() && ((s[end] as int) & 192) == 128 {
+            end += 1;
+        }
+        if is_white(c) || c == 45 || c == 95 {
+            if out != "" && out[out.len() - 1] != 45 {
+                out += "-";
+            }
+        } else if !is_sign(c) && c > 32 {
+            out += cut(s, i, end);
+        }
+        i = end;
+    }
+    return if out != "" && out[out.len() - 1] == 45 {
+        cut(out, 0, out.len() - 1)
+    } else {
+        out
+    };
+}

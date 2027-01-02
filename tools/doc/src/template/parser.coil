@@ -1,0 +1,1000 @@
+// Tokens to the tree of a template.
+use template::ast::Arg;
+use template::ast::Assign;
+use template::ast::BinOp;
+use template::ast::Block;
+use template::ast::Entry;
+use template::ast::Expr;
+use template::ast::ExprKind;
+use template::ast::ForLoop;
+use template::ast::MacroDecl;
+use template::ast::Step;
+use template::ast::Stmt;
+use template::ast::StmtKind;
+use template::ast::Template;
+use template::fault::Fault;
+use template::lexer::Tok;
+use template::lexer::Token;
+use template::lexer::lex;
+use template::lexer::syntax;
+use texts::split_words;
+
+/// How deep expressions and blocks may stand in each other.
+const MAX_DEPTH: int = 150;
+
+class Parser {
+    file: string,
+    tokens: Vec<Token>,
+    at: int,
+    in_loop: bool,
+    in_macro: bool,
+    depth: int,
+    pub blocks: Vec<Block>,
+}
+
+fn parse_template(string source, string name) -> Result<Template, Fault> {
+    let tokens = lex(source, name)?;
+    let p = new Parser(name, tokens, 0, false, false, 0, Vec::new());
+    let body = p.body(Vec::new())?;
+    return new Template(name, body, p.blocks);
+}
+
+fn describe(Tok t) -> string {
+    return match t {
+        Tok::Text(_) => "template-data",
+        Tok::OpenVar => "start of variable block",
+        Tok::CloseVar => "end of variable block",
+        Tok::OpenBlock => "start of block",
+        Tok::CloseBlock => "end of block",
+        Tok::Word(_) => "identifier",
+        Tok::Str(_) => "string",
+        Tok::Int(_) => "integer",
+        Tok::Float(_) => "float",
+        Tok::Sign(s) => "`" + s + "`",
+        Tok::End => "end of input",
+    };
+}
+
+fn is_reserved(string name) -> bool {
+    for w in ["true", "True", "false", "False", "none", "None", "loop", "self"] {
+        if w == name {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn expr(int line, ExprKind kind) -> Expr {
+    return new Expr(line, kind);
+}
+
+impl Parser {
+    fn peek() -> Tok {
+        return self.tokens[self.at].tok;
+    }
+
+    /// The line of the token before this one.
+    fn line() -> int {
+        return if self.at > 0 {
+            self.tokens[self.at - 1].line
+        } else {
+            1
+        };
+    }
+
+    fn next() -> Tok {
+        let t = self.tokens[self.at].tok;
+        if self.at < self.tokens.len() - 1 {
+            self.at += 1;
+        }
+        return t;
+    }
+
+    fn fail(string message) -> Fault {
+        return syntax(message).at(self.file, self.line());
+    }
+
+    fn unexpected(Tok t, string wanted) -> Fault {
+        return self.fail("unexpected " + describe(t) + ", expected " + wanted);
+    }
+
+    fn at_sign(string s) -> bool {
+        return match self.peek() {
+            Tok::Sign(t) => t == s,
+            default => false,
+        };
+    }
+
+    fn at_word(string s) -> bool {
+        return match self.peek() {
+            Tok::Word(t) => t == s,
+            default => false,
+        };
+    }
+
+    fn at_block_end() -> bool {
+        return match self.peek() {
+            Tok::CloseBlock => true,
+            default => false,
+        };
+    }
+
+    fn eat_sign(string s) -> bool {
+        let here = self.at_sign(s);
+        if here {
+            self.at += 1;
+        }
+        return here;
+    }
+
+    fn eat_word(string s) -> bool {
+        let here = self.at_word(s);
+        if here {
+            self.at += 1;
+        }
+        return here;
+    }
+
+    fn want_sign(string s) -> Result<(), Fault> {
+        let t = self.next();
+        if let Tok::Sign(u) = t {
+            if u == s {
+                return;
+            }
+        }
+        raise self.unexpected(t, "`" + s + "`");
+    }
+
+    fn want_word(string s) -> Result<(), Fault> {
+        let t = self.next();
+        if let Tok::Word(u) = t {
+            if u == s {
+                return;
+            }
+        }
+        raise self.unexpected(t, s);
+    }
+
+    fn word() -> Result<string, Fault> {
+        let t = self.next();
+        return match t {
+            Tok::Word(s) => s,
+            default => raise self.unexpected(t, "identifier"),
+        };
+    }
+
+    fn block_end() -> Result<(), Fault> {
+        let t = self.next();
+        return match t {
+            Tok::CloseBlock => (),
+            default => raise self.unexpected(t, "end of block"),
+        };
+    }
+
+    fn deeper() -> Result<(), Fault> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            raise self.fail("template exceeds maximum recursion limits");
+        }
+        return;
+    }
+
+    // Statements
+
+    /// Statements up to a tag that starts with one of `ends`, which is next
+    /// then, or up to the end of the file.
+    pub fn body(Vec<string> ends) -> Result<Vec<Stmt>, Fault> {
+        let out: Vec<Stmt> = Vec::new();
+        while true {
+            let t = self.next();
+            let line = self.line();
+            match t {
+                Tok::Text(s) => out.push(new Stmt(line, StmtKind::Text(s))),
+                Tok::OpenVar => {
+                    let e = self.expr()?;
+                    out.push(new Stmt(line, StmtKind::Emit(e)));
+                    let close = self.next();
+                    match close {
+                        Tok::CloseVar => (),
+                        default => raise self.unexpected(close, "end of variable block"),
+                    }
+                },
+                Tok::OpenBlock => {
+                    for w in ends {
+                        if self.at_word(w) {
+                            return out;
+                        }
+                    }
+                    self.deeper()?;
+                    out.push(self.stmt()?);
+                    self.depth -= 1;
+                    self.block_end()?;
+                },
+                default => {
+                    return out;
+                },
+            }
+        }
+    }
+
+    fn stmt() -> Result<Stmt, Fault> {
+        let t = self.next();
+        let line = self.line();
+        let word = match t {
+            Tok::Word(s) => s,
+            default => raise self.fail("unknown " + describe(t) + ", expected statement"),
+        };
+        let kind = if word == "for" {
+            StmtKind::For(self.for_loop()?)
+        } else if word == "if" {
+            self.condition()?
+        } else if word == "set" {
+            self.set()?
+        } else if word == "with" {
+            self.with()?
+        } else if word == "macro" {
+            StmtKind::Macro(self.macro_decl()?)
+        } else if word == "include" {
+            self.include()?
+        } else if word == "import" {
+            let file = self.expr()?;
+            self.want_word("as")?;
+            let name = self.expr()?;
+            self.context_marker()?;
+            StmtKind::Import(file, name)
+        } else if word == "from" {
+            self.from_import()?
+        } else if word == "block" {
+            self.block()?
+        } else if word == "extends" {
+            StmtKind::Extends(self.expr()?)
+        } else if word == "call" {
+            self.call_block()?
+        } else if word == "filter" {
+            let chain = self.filter_chain()?;
+            self.block_end()?;
+            let body = self.body(["endfilter"])?;
+            self.next();
+            StmtKind::FilterBlock(chain, body)
+        } else if word == "autoescape" {
+            let on = self.expr()?;
+            self.block_end()?;
+            let body = self.body(["endautoescape"])?;
+            self.next();
+            StmtKind::AutoEscape(on, body)
+        } else if word == "do" {
+            StmtKind::Do(self.call_expr()?)
+        } else if word == "break" || word == "continue" {
+            if !self.in_loop {
+                raise self.fail("'" + word + "' must be placed inside a loop");
+            }
+            if word == "break" {
+                StmtKind::Break
+            } else {
+                StmtKind::Continue
+            }
+        } else {
+            raise self.fail("unknown statement " + word);
+        };
+        return new Stmt(line, kind);
+    }
+
+    fn call_expr() -> Result<Expr, Fault> {
+        let e = self.expr()?;
+        return match e.kind {
+            ExprKind::Call(_, _) => e,
+            default => raise self.fail("expected a call"),
+        };
+    }
+
+    fn name_target(bool dotted) -> Result<Expr, Fault> {
+        let name = self.word()?;
+        let line = self.line();
+        if is_reserved(name) {
+            raise self.fail("cannot assign to reserved variable name " + name);
+        }
+        let e = expr(line, ExprKind::Var(name));
+        while dotted && self.eat_sign(".") {
+            let attr = self.word()?;
+            e = expr(line, ExprKind::Attr(e, attr));
+        }
+        return e;
+    }
+
+    /// A name or several, also in brackets.
+    fn target(bool dotted) -> Result<Expr, Fault> {
+        let line = self.line();
+        let items: Vec<Expr> = Vec::new();
+        let several = false;
+        while true {
+            if items.len() > 0 {
+                self.want_sign(",")?;
+                let over = match self.peek() {
+                    Tok::CloseVar => true,
+                    Tok::CloseBlock => true,
+                    Tok::Sign(s) => s == ")",
+                    Tok::Word(s) => s == "in",
+                    default => false,
+                };
+                if over {
+                    break;
+                }
+            }
+            if self.eat_sign("(") {
+                items.push(self.target(dotted)?);
+                self.want_sign(")")?;
+            } else {
+                items.push(self.name_target(dotted)?);
+            }
+            if !self.at_sign(",") {
+                break;
+            }
+            several = true;
+        }
+        if !several {
+            return items[0];
+        }
+        return expr(line, ExprKind::List(items));
+    }
+
+    fn for_loop() -> Result<ForLoop, Fault> {
+        let outer = self.in_loop;
+        self.in_loop = true;
+        let target = self.target(false)?;
+        self.want_word("in")?;
+        let iter = self.or_expr()?;
+        let filter: Option<Expr> = Option::None;
+        if self.eat_word("if") {
+            filter = Option::Some(self.expr()?);
+        }
+        let recursive = self.eat_word("recursive");
+        self.block_end()?;
+        let body = self.body(["endfor", "else"])?;
+        let otherwise: Vec<Stmt> = Vec::new();
+        if self.eat_word("else") {
+            self.block_end()?;
+            otherwise = self.body(["endfor"])?;
+        }
+        self.next();
+        self.in_loop = outer;
+        return new ForLoop(target, iter, filter, recursive, body, otherwise);
+    }
+
+    fn condition() -> Result<StmtKind, Fault> {
+        let test = self.or_expr()?;
+        self.block_end()?;
+        let yes = self.body(["endif", "else", "elif"])?;
+        let no: Vec<Stmt> = Vec::new();
+        if self.eat_word("else") {
+            self.block_end()?;
+            no = self.body(["endif"])?;
+            self.next();
+        } else if self.eat_word("elif") {
+            let line = self.line();
+            no.push(new Stmt(line, self.condition()?));
+        } else {
+            self.next();
+        }
+        return StmtKind::If(test, yes, no);
+    }
+
+    fn with() -> Result<StmtKind, Fault> {
+        let list: Vec<Assign> = Vec::new();
+        while !self.at_block_end() {
+            if list.len() > 0 {
+                self.want_sign(",")?;
+            }
+            let target = if self.eat_sign("(") {
+                let t = self.target(false)?;
+                self.want_sign(")")?;
+                t
+            } else {
+                self.name_target(false)?
+            };
+            self.want_sign("=")?;
+            list.push(new Assign(target, self.expr()?));
+        }
+        self.block_end()?;
+        let body = self.body(["endwith"])?;
+        self.next();
+        return StmtKind::With(list, body);
+    }
+
+    fn set() -> Result<StmtKind, Fault> {
+        let target = self.target(true)?;
+        if self.at_block_end() || self.at_sign("|") {
+            let filter: Option<Expr> = Option::None;
+            if self.eat_sign("|") {
+                filter = Option::Some(self.filter_chain()?);
+            }
+            self.block_end()?;
+            let body = self.body(["endset"])?;
+            self.next();
+            return StmtKind::SetBlock(target, filter, body);
+        }
+        self.want_sign("=")?;
+        let value = self.expr()?;
+        if self.at_sign(",") {
+            let items: Vec<Expr> = Vec::new();
+            items.push(value);
+            while self.eat_sign(",") && !self.at_block_end() {
+                items.push(self.expr()?);
+            }
+            value = expr(value.line, ExprKind::List(items));
+        }
+        return StmtKind::Set(new Assign(target, value));
+    }
+
+    fn block() -> Result<StmtKind, Fault> {
+        if self.in_macro {
+            raise self.fail("block tags in macros are not allowed");
+        }
+        let outer = self.in_loop;
+        self.in_loop = false;
+        let name = self.word()?;
+        self.eat_word("scoped");
+        let required = self.eat_word("required");
+        for b in self.blocks {
+            if b.name == name {
+                raise self.fail("block '" + name + "' defined twice");
+            }
+        }
+        // Its place among the blocks, also for a second one inside it.
+        let slot = self.blocks.len();
+        self.blocks.push(new Block(name, self.file, required, Vec::new()));
+        self.block_end()?;
+        let body = self.body(["endblock"])?;
+        self.next();
+        if required {
+            for s in body {
+                let blank = match s.kind {
+                    StmtKind::Text(t) => split_words(t).len() == 0,
+                    default => false,
+                };
+                if !blank {
+                    raise self.fail("Required blocks can only contain comments or whitespace");
+                }
+            }
+        }
+        if let Tok::Word(end) = self.peek() {
+            if end != name {
+                raise self.fail(
+                    "mismatching name on block. Got `" + end + "`, expected `" + name + "`",
+                );
+            }
+            self.next();
+        }
+        self.in_loop = outer;
+        let b = new Block(name, self.file, required, body);
+        self.blocks[slot] = b;
+        return StmtKind::Block(b);
+    }
+
+    /// Filters behind each other, the first without an operand.
+    fn filter_chain() -> Result<Expr, Fault> {
+        let chain: Option<Expr> = Option::None;
+        while !self.at_block_end() {
+            if chain.is_some() {
+                self.want_sign("|")?;
+            }
+            let name = self.filter_name()?;
+            let line = self.line();
+            let args = self.optional_args()?;
+            chain = Option::Some(expr(line, ExprKind::Filter(name, chain, args)));
+        }
+        return match chain {
+            Option::Some(e) => e,
+            Option::None => raise self.fail("expected a filter"),
+        };
+    }
+
+    fn context_marker() -> Result<bool, Fault> {
+        if self.eat_word("with") || self.eat_word("without") {
+            self.want_word("context")?;
+            return true;
+        }
+        return false;
+    }
+
+    fn include() -> Result<StmtKind, Fault> {
+        let name = self.expr()?;
+        let marked = self.context_marker()?;
+        let missing = self.eat_word("ignore");
+        if missing {
+            self.want_word("missing")?;
+            if !marked {
+                self.context_marker()?;
+            }
+        }
+        return StmtKind::Include(name, missing);
+    }
+
+    fn from_import() -> Result<StmtKind, Fault> {
+        let file = self.expr()?;
+        self.want_word("import")?;
+        let names: Vec<Assign> = Vec::new();
+        while true {
+            if self.context_marker()? || self.at_block_end() {
+                break;
+            }
+            if names.len() > 0 {
+                self.want_sign(",")?;
+                if self.context_marker()? || self.at_block_end() {
+                    break;
+                }
+            }
+            let name = self.name_target(false)?;
+            let alias = if self.eat_word("as") {
+                self.name_target(false)?
+            } else {
+                name
+            };
+            names.push(new Assign(alias, name));
+        }
+        return StmtKind::FromImport(file, names);
+    }
+
+    fn macro_decl() -> Result<MacroDecl, Fault> {
+        let name = self.word()?;
+        self.want_sign("(")?;
+        return self.macro_rest(name, true, "endmacro");
+    }
+
+    /// The parameters behind `(`, if there are any, and the body.
+    fn macro_rest(string name, bool params, string end) -> Result<MacroDecl, Fault> {
+        let names: Vec<string> = Vec::new();
+        let defaults: Vec<Expr> = Vec::new();
+        while params && !self.eat_sign(")") {
+            if names.len() > 0 {
+                self.want_sign(",")?;
+                if self.eat_sign(")") {
+                    break;
+                }
+            }
+            let param = self.word()?;
+            if is_reserved(param) {
+                raise self.fail("cannot assign to reserved variable name " + param);
+            }
+            names.push(param);
+            if self.eat_sign("=") {
+                defaults.push(self.expr()?);
+            } else if defaults.len() > 0 {
+                raise self.fail("expected default");
+            }
+        }
+        return self.macro_body(name, names, defaults, end);
+    }
+
+    fn macro_body(
+        string name,
+        Vec<string> names,
+        Vec<Expr> defaults,
+        string end,
+    ) -> Result<MacroDecl, Fault> {
+        self.block_end()?;
+        let in_loop = self.in_loop;
+        let in_macro = self.in_macro;
+        self.in_loop = false;
+        self.in_macro = true;
+        let body = self.body([end])?;
+        self.in_loop = in_loop;
+        self.in_macro = in_macro;
+        self.next();
+        return new MacroDecl(name, names, defaults, body);
+    }
+
+    fn call_block() -> Result<StmtKind, Fault> {
+        if !self.eat_sign("(") {
+            let call = self.call_expr()?;
+            return StmtKind::CallBlock(
+                call,
+                self.macro_body("caller", Vec::new(), Vec::new(), "endcall")?,
+            );
+        }
+        // `{% call(a, b) f() %}`: the parameters, then the call.
+        let names: Vec<string> = Vec::new();
+        let defaults: Vec<Expr> = Vec::new();
+        while !self.eat_sign(")") {
+            if names.len() > 0 {
+                self.want_sign(",")?;
+                if self.eat_sign(")") {
+                    break;
+                }
+            }
+            names.push(self.word()?);
+            if self.eat_sign("=") {
+                defaults.push(self.expr()?);
+            }
+        }
+        let call = self.call_expr()?;
+        return StmtKind::CallBlock(call, self.macro_body("caller", names, defaults, "endcall")?);
+    }
+
+    // Expressions
+
+    fn expr() -> Result<Expr, Fault> {
+        self.deeper()?;
+        let e = self.or_expr()?;
+        while self.eat_word("if") {
+            let test = self.or_expr()?;
+            let other: Option<Expr> = Option::None;
+            if self.eat_word("else") {
+                other = Option::Some(self.expr()?);
+            }
+            e = expr(e.line, ExprKind::If(e, test, other));
+        }
+        self.depth -= 1;
+        return e;
+    }
+
+    fn or_expr() -> Result<Expr, Fault> {
+        let left = self.and_expr()?;
+        while self.eat_word("or") {
+            left = expr(left.line, ExprKind::Or(left, self.and_expr()?));
+        }
+        return left;
+    }
+
+    fn and_expr() -> Result<Expr, Fault> {
+        let left = self.not_expr()?;
+        while self.eat_word("and") {
+            left = expr(left.line, ExprKind::And(left, self.not_expr()?));
+        }
+        return left;
+    }
+
+    fn not_expr() -> Result<Expr, Fault> {
+        if self.eat_word("not") {
+            let line = self.line();
+            return expr(line, ExprKind::Not(self.not_expr()?));
+        }
+        return self.comparison()?;
+    }
+
+    fn compare_op() -> Result<Option<BinOp>, Fault> {
+        let op = match self.peek() {
+            Tok::Sign(s) => if s == "==" {
+                Option::Some(BinOp::Eq)
+            } else if s == "!=" {
+                Option::Some(BinOp::Ne)
+            } else if s == "<" {
+                Option::Some(BinOp::Lt)
+            } else if s == "<=" {
+                Option::Some(BinOp::Lte)
+            } else if s == ">" {
+                Option::Some(BinOp::Gt)
+            } else if s == ">=" {
+                Option::Some(BinOp::Gte)
+            } else {
+                Option::None
+            },
+            Tok::Word(s) => if s == "in" {
+                Option::Some(BinOp::In)
+            } else if s == "not" {
+                Option::Some(BinOp::NotIn)
+            } else {
+                Option::None
+            },
+            default => Option::None,
+        };
+        if let Option::Some(o) = op {
+            self.next();
+            if let BinOp::NotIn = o {
+                self.want_word("in")?;
+            }
+        }
+        return op;
+    }
+
+    fn comparison() -> Result<Expr, Fault> {
+        let left = self.sum()?;
+        let steps: Vec<Step> = Vec::new();
+        while let Option::Some(op) = self.compare_op()? {
+            steps.push(new Step(op, self.sum()?));
+        }
+        if steps.len() == 0 {
+            return left;
+        }
+        if steps.len() == 1 {
+            return expr(left.line, ExprKind::Binary(steps[0].op, left, steps[0].right));
+        }
+        return expr(left.line, ExprKind::Compare(left, steps));
+    }
+
+    fn sum() -> Result<Expr, Fault> {
+        let left = self.concat()?;
+        while true {
+            let op = if self.eat_sign("+") {
+                BinOp::Add
+            } else if self.eat_sign("-") {
+                BinOp::Sub
+            } else {
+                return left;
+            };
+            left = expr(left.line, ExprKind::Binary(op, left, self.concat()?));
+        }
+    }
+
+    fn concat() -> Result<Expr, Fault> {
+        let left = self.product()?;
+        while self.eat_sign("~") {
+            left = expr(left.line, ExprKind::Binary(BinOp::Concat, left, self.product()?));
+        }
+        return left;
+    }
+
+    fn product() -> Result<Expr, Fault> {
+        let left = self.power()?;
+        while true {
+            let op = if self.eat_sign("*") {
+                BinOp::Mul
+            } else if self.eat_sign("/") {
+                BinOp::Div
+            } else if self.eat_sign("//") {
+                BinOp::FloorDiv
+            } else if self.eat_sign("%") {
+                BinOp::Rem
+            } else {
+                return left;
+            };
+            left = expr(left.line, ExprKind::Binary(op, left, self.power()?));
+        }
+    }
+
+    fn power() -> Result<Expr, Fault> {
+        let left = self.unary()?;
+        while self.eat_sign("**") {
+            left = expr(left.line, ExprKind::Binary(BinOp::Pow, left, self.unary()?));
+        }
+        return left;
+    }
+
+    fn unary() -> Result<Expr, Fault> {
+        let e = self.postfix(self.negated()?)?;
+        return self.filters(e)?;
+    }
+
+    fn negated() -> Result<Expr, Fault> {
+        if self.eat_sign("-") {
+            let line = self.line();
+            return expr(line, ExprKind::Neg(self.negated()?));
+        }
+        return self.primary()?;
+    }
+
+    fn postfix(Expr start) -> Result<Expr, Fault> {
+        let e = start;
+        while true {
+            if self.eat_sign(".") {
+                let t = self.next();
+                let line = self.line();
+                let kind = match t {
+                    Tok::Word(name) => ExprKind::Attr(e, name),
+                    Tok::Int(n) => ExprKind::Item(e, expr(line, ExprKind::Int(n))),
+                    default => raise self.unexpected(t, "identifier or integer"),
+                };
+                e = expr(line, kind);
+            } else if self.eat_sign("[") {
+                e = self.subscript(e)?;
+            } else if self.at_sign("(") {
+                let line = self.line();
+                e = expr(line, ExprKind::Call(e, self.args()?));
+            } else {
+                return e;
+            }
+        }
+    }
+
+    fn subscript(Expr e) -> Result<Expr, Fault> {
+        let line = self.line();
+        let start: Option<Expr> = Option::None;
+        let stop: Option<Expr> = Option::None;
+        let step: Option<Expr> = Option::None;
+        if !self.at_sign(":") {
+            start = Option::Some(self.expr()?);
+        }
+        let is_slice = self.eat_sign(":");
+        if is_slice {
+            if !self.at_sign("]") && !self.at_sign(":") {
+                stop = Option::Some(self.expr()?);
+            }
+            if self.eat_sign(":") && !self.at_sign("]") {
+                step = Option::Some(self.expr()?);
+            }
+        }
+        self.want_sign("]")?;
+        if is_slice {
+            return expr(line, ExprKind::Slice(e, start, stop, step));
+        }
+        return match start {
+            Option::Some(key) => expr(line, ExprKind::Item(e, key)),
+            Option::None => raise self.fail("empty subscript"),
+        };
+    }
+
+    /// A name with dots in it.
+    fn filter_name() -> Result<string, Fault> {
+        let name = self.word()?;
+        while self.eat_sign(".") {
+            name = name + "." + self.word()?;
+        }
+        return name;
+    }
+
+    fn optional_args() -> Result<Vec<Arg>, Fault> {
+        if self.at_sign("(") {
+            return self.args()?;
+        }
+        return Vec::new();
+    }
+
+    /// Whether the operand of a test without brackets is next.
+    fn at_test_operand() -> bool {
+        return match self.peek() {
+            Tok::Word(s) => s != "and" && s != "or" && s != "else" && s != "is",
+            Tok::Str(_) => true,
+            Tok::Int(_) => true,
+            Tok::Float(_) => true,
+            Tok::Sign(s) => s == "+" || s == "-" || s == "[" || s == "{",
+            default => false,
+        };
+    }
+
+    fn filters(Expr start) -> Result<Expr, Fault> {
+        let e = start;
+        while true {
+            if self.eat_sign("|") {
+                let name = self.filter_name()?;
+                let line = self.line();
+                e = expr(line, ExprKind::Filter(name, Option::Some(e), self.optional_args()?));
+            } else if self.eat_word("is") {
+                let no = self.eat_word("not");
+                let name = self.filter_name()?;
+                let line = self.line();
+                let args = self.optional_args()?;
+                if args.len() == 0 && !self.at_closed_call() && self.at_test_operand() {
+                    args.push(Arg::Pos(self.postfix(self.negated()?)?));
+                }
+                e = expr(line, ExprKind::Test(name, e, args));
+                if no {
+                    e = expr(line, ExprKind::Not(e));
+                }
+            } else {
+                return e;
+            }
+        }
+    }
+
+    /// Whether the token before this one closes a call: `is t() x`.
+    fn at_closed_call() -> bool {
+        return match self.tokens[self.at - 1].tok {
+            Tok::Sign(s) => s == ")",
+            default => false,
+        };
+    }
+
+    fn args() -> Result<Vec<Arg>, Fault> {
+        self.want_sign("(")?;
+        let out: Vec<Arg> = Vec::new();
+        let named = false;
+        while !self.eat_sign(")") {
+            if out.len() > 0 {
+                self.want_sign(",")?;
+                if self.eat_sign(")") {
+                    break;
+                }
+            }
+            if self.eat_sign("**") {
+                out.push(Arg::NamedSplat(self.expr()?));
+                named = true;
+                continue;
+            }
+            if self.eat_sign("*") {
+                out.push(Arg::Splat(self.expr()?));
+                continue;
+            }
+            let e = self.expr()?;
+            if let ExprKind::Var(name) = e.kind {
+                if self.eat_sign("=") {
+                    out.push(Arg::Named(name, self.expr()?));
+                    named = true;
+                    continue;
+                }
+            }
+            if named {
+                raise self.fail("non-keyword arg after keyword arg");
+            }
+            out.push(Arg::Pos(e));
+        }
+        return out;
+    }
+
+    fn primary() -> Result<Expr, Fault> {
+        self.deeper()?;
+        let t = self.next();
+        let line = self.line();
+        let kind = match t {
+            Tok::Word(w) => if w == "true" || w == "True" {
+                ExprKind::Bool(true)
+            } else if w == "false" || w == "False" {
+                ExprKind::Bool(false)
+            } else if w == "none" || w == "None" {
+                ExprKind::None
+            } else {
+                ExprKind::Var(w)
+            },
+            Tok::Str(s) => {
+                let text = s;
+                while let Tok::Str(more) = self.peek() {
+                    text += more;
+                    self.next();
+                }
+                ExprKind::Str(text)
+            },
+            Tok::Int(n) => ExprKind::Int(n),
+            Tok::Float(x) => ExprKind::Float(x),
+            Tok::Sign(s) => if s == "(" {
+                self.bracketed()?
+            } else if s == "[" {
+                ExprKind::List(self.items("]")?)
+            } else if s == "{" {
+                self.dict()?
+            } else {
+                raise self.fail("unexpected " + describe(t));
+            },
+            Tok::End => raise self.fail("unexpected end of input, expected expression"),
+            default => raise self.fail("unexpected " + describe(t)),
+        };
+        self.depth -= 1;
+        return expr(line, kind);
+    }
+
+    /// Expressions between commas up to `close`.
+    fn items(string close) -> Result<Vec<Expr>, Fault> {
+        let out: Vec<Expr> = Vec::new();
+        while !self.eat_sign(close) {
+            if out.len() > 0 {
+                self.want_sign(",")?;
+                if self.eat_sign(close) {
+                    break;
+                }
+            }
+            out.push(self.expr()?);
+        }
+        return out;
+    }
+
+    /// Behind `(`: a list, or one expression without a comma.
+    fn bracketed() -> Result<ExprKind, Fault> {
+        if self.eat_sign(")") {
+            return ExprKind::List(Vec::new());
+        }
+        let first = self.expr()?;
+        if self.eat_sign(")") {
+            return first.kind;
+        }
+        self.want_sign(",")?;
+        let list: Vec<Expr> = Vec::new();
+        list.push(first);
+        for e in self.items(")")? {
+            list.push(e);
+        }
+        return ExprKind::List(list);
+    }
+
+    fn dict() -> Result<ExprKind, Fault> {
+        let out: Vec<Entry> = Vec::new();
+        while !self.eat_sign("}") {
+            if out.len() > 0 {
+                self.want_sign(",")?;
+                if self.eat_sign("}") {
+                    break;
+                }
+            }
+            let key = self.expr()?;
+            self.want_sign(":")?;
+            out.push(new Entry(key, self.expr()?));
+        }
+        return ExprKind::Dict(out);
+    }
+}

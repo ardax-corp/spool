@@ -1,0 +1,46 @@
+// What goes wrong in a template, and where.
+use string::format;
+
+class Fault {
+    pub message: string,
+    /// Empty until it is known.
+    pub file: string,
+    pub line: int,
+    pub cause: Option<Fault>,
+}
+
+/// An error at a place yet to be told.
+fn fault(string message) -> Fault {
+    return new Fault(message, "", 0, Option::None);
+}
+
+/// An operation its operands do not allow.
+fn invalid(string message) -> Fault {
+    return fault("invalid operation: " + message);
+}
+
+impl Fault {
+    /// The same error at a place, unless it has one.
+    pub fn at(string file, int line) -> Fault {
+        if self.file != "" {
+            return self;
+        }
+        return new Fault(self.message, file, line, self.cause);
+    }
+
+    /// The same error as the reason for another.
+    pub fn because(string message) -> Fault {
+        return new Fault(message, "", 0, Option::Some(self));
+    }
+
+    pub fn describe() -> string {
+        let out = self.message;
+        if self.file != "" {
+            out += format(" (in %s:%i)", self.file, self.line);
+        }
+        if let Option::Some(c) = self.cause {
+            out = out + "\n  caused by: " + c.describe();
+        }
+        return out;
+    }
+}

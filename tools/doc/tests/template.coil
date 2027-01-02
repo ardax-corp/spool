@@ -1,0 +1,945 @@
+// What templates give: expressions, statements, files that extend and include
+// others, and errors with the place they are at.
+use json::{Json, JsonValue};
+use template::engine::Engine;
+use template::engine::Host;
+use template::fault::Fault;
+use template::fault::fault;
+use template::value::Args;
+use template::value::Object;
+use template::value::Value;
+use tests::assert;
+
+/// What the templates of the tests see.
+const NAMES = "{\"name\": \"Ann & <Bob>\", \"n\": 5, \"zero\": 0, \"f\": 2.5, \"yes\": true, \"no\": false, \"nil\": null, \"empty\": \"\", \"list\": [3, 1, 2], \"words\": [\"pear\", \"Apple\", \"fig\", \"apple\"], \"items\": [{\"name\": \"b\", \"kind\": \"x\", \"n\": 2, \"sub\": {\"k\": \"z\"}}, {\"name\": \"a\", \"kind\": \"y\", \"n\": 1, \"sub\": {\"k\": \"y\"}}, {\"name\": \"c\", \"kind\": \"x\", \"n\": 3, \"sub\": {\"k\": \"x\"}}, {\"name\": \"d\", \"n\": 4}], \"map\": {\"z\": 1, \"a\": \"two\", \"m\": [1, 2]}, \"tree\": [{\"t\": \"1\", \"c\": [{\"t\": \"1.1\", \"c\": []}, {\"t\": \"1.2\", \"c\": [{\"t\": \"1.2.1\", \"c\": []}]}]}, {\"t\": \"2\", \"c\": []}], \"html\": \"<b>\\\"it's\\\"/x</b>\", \"ml\": \"one\\n\\n  two\\nthree\\n\", \"uni\": \"Größe ñandú → x\", \"file\": \"a/b.html\"}";
+
+fn value_of(JsonValue j) -> Value {
+    if j.is_object() {
+        let out = Object::new();
+        for k in j.keys() {
+            out.set(k, value_of(j.get(k) ?? j));
+        }
+        return Value::Map(out);
+    }
+    if j.is_array() {
+        let out: Vec<Value> = Vec::new();
+        for x in j.items() {
+            out.push(value_of(x));
+        }
+        return Value::List(out);
+    }
+    return if let Option::Some(s) = j.as_str() {
+        Value::Str(s)
+    } else if let Option::Some(b) = j.as_bool() {
+        Value::Bool(b)
+    } else if let Option::Some(n) = j.as_int() {
+        Value::Int(n)
+    } else if let Option::Some(x) = j.as_float() {
+        Value::Float(x)
+    } else {
+        Value::None
+    };
+}
+
+fn names() -> Object {
+    return match Json::strict().decode_str(NAMES) {
+        Result::Ok(j) => value_of(j).object() ?? Object::new(),
+        Result::Err(_) => panic "NAMES is not JSON",
+    };
+}
+
+/// The output of `main`, or the error.
+fn run(Vec<(string, string)> files, bool html) -> Result<string, string> {
+    let host = new Host(
+        fn (string name) use (files) => file_of(files, name),
+        html,
+        Vec::new(),
+        fn (string name, Args a, string page) => Result::Err(fault("no filter")),
+        Vec::new(),
+        fn (string name, Args a, string page) => Result::Err(fault("no function")),
+    );
+    return match Engine::new(host).render("main", names()) {
+        Result::Ok(s) => s,
+        Result::Err(e) => raise e.describe(),
+    };
+}
+
+fn file_of(Vec<(string, string)> files, string name) -> Option<string> {
+    for (n, text) in files {
+        if n == name {
+            return Option::Some(text);
+        }
+    }
+    return Option::None;
+}
+
+fn same(
+    Result<string, string> got,
+    Result<string, string> want,
+    string of,
+) -> Result<unit, string> {
+    assert!(
+        got == want,
+        of + "\n gives " + match got {
+            Result::Ok(s) => s,
+            Result::Err(e) => "the error " + e,
+        },
+    );
+}
+
+fn renders_with(Vec<(string, string)> files, string want) -> Result<unit, string> {
+    same(run(files, false), Result::Ok(want), file_of(files, "main") ?? "")?;
+}
+
+fn fails_with(Vec<(string, string)> files, string want) -> Result<unit, string> {
+    same(run(files, false), Result::Err(want), file_of(files, "main") ?? "")?;
+}
+
+fn renders(string template, string want) -> Result<unit, string> {
+    renders_with([("main", template)], want)?;
+}
+
+fn renders_html(string template, string want) -> Result<unit, string> {
+    same(run([("main", template)], true), Result::Ok(want), template)?;
+}
+
+/// Expressions, each with its text.
+fn gives(Vec<(string, string)> list) -> Result<unit, string> {
+    for (e, want) in list {
+        renders("{{ " + e + " }}", want)?;
+    }
+}
+
+/// Templates, each with its error.
+fn fail(Vec<(string, string)> list) -> Result<unit, string> {
+    for (t, want) in list {
+        fails_with([("main", t)], want)?;
+    }
+}
+
+test("values in text") {
+    gives(
+        [
+            ("name", "Ann & <Bob>"),
+            ("n", "5"),
+            ("f", "2.5"),
+            ("yes", "True"),
+            ("no", "False"),
+            ("nil", "None"),
+            ("missing", ""),
+            ("missing.a.b", ""),
+            ("nil.a", ""),
+            ("list", "[3, 1, 2]"),
+            ("words", "[\"pear\", \"Apple\", \"fig\", \"apple\"]"),
+            ("map", "{\"a\": \"two\", \"m\": [1, 2], \"z\": 1}"),
+            ("items[0]", "{\"kind\": \"x\", \"n\": 2, \"name\": \"b\", \"sub\": {\"k\": \"z\"}}"),
+        ],
+    )?;
+}
+
+test("arithmetic") {
+    gives(
+        [
+            ("1 + 2 * 3 - 4", "3"),
+            ("7 // 2", "3"),
+            ("-7 // 2", "-4"),
+            ("7 % 3", "1"),
+            ("-7 % 3", "2"),
+            ("7 / 2", "3.5"),
+            ("2 ** 10", "1024"),
+            ("1.5 + 1", "2.5"),
+            ("4 / 2", "2.0"),
+            ("-n", "-5"),
+            ("--n", "5"),
+        ],
+    )?;
+}
+
+test("numbers and joining") {
+    gives(
+        [
+            ("\"a\" ~ 1 ~ none ~ true ~ 1.0", "a1NoneTrue1.0"),
+            ("\"a\" + \"b\"", "ab"),
+            ("\"ab\" * 3", "ababab"),
+            ("[1, 2] * 2", "[1, 2, 1, 2]"),
+            ("[1] + [2]", "[1, 2]"),
+            ("1_000", "1000"),
+            ("0x1f", "31"),
+            ("0b101", "5"),
+            ("0o17", "15"),
+            ("1e3", "1000.0"),
+            ("1.5e-2", "0.015"),
+        ],
+    )?;
+}
+
+test("comparisons") {
+    gives(
+        [
+            ("1 < 2", "True"),
+            ("1 < 2 < 3", "True"),
+            ("1 < 2 > 3", "False"),
+            ("\"a\" < \"b\"", "True"),
+            ("1 == 1.0", "True"),
+            ("\"1\" == 1", "False"),
+            ("[1,2] == [1,2]", "True"),
+            ("1 in list", "True"),
+            ("9 not in list", "True"),
+            ("\"ea\" in \"pear\"", "True"),
+            ("\"z\" in map", "True"),
+            ("none == missing", "False"),
+        ],
+    )?;
+}
+
+test("and, or, not, if") {
+    gives(
+        [
+            ("n and 3", "3"),
+            ("zero or \"x\"", "x"),
+            ("not zero", "True"),
+            ("not n == 5", "False"),
+            ("zero and missing", "0"),
+            ("empty or nil or 0", "0"),
+            ("1 if n else 2", "1"),
+            ("1 if zero else 2", "2"),
+            ("1 if zero", ""),
+            ("\"a\" if zero else \"b\" if zero else \"c\"", "c"),
+        ],
+    )?;
+}
+
+test("indices and slices") {
+    gives(
+        [
+            ("list[0]", "3"),
+            ("list[-1]", "2"),
+            ("list[9]", ""),
+            ("map[\"a\"]", "two"),
+            ("map.z", "1"),
+            ("items.1.name", "a"),
+            ("\"abc\"[1]", "b"),
+            ("list[1:]", "[1, 2]"),
+            ("list[:-1]", "[3, 1]"),
+            ("list[::2]", "[3, 2]"),
+            ("\"abcdef\"[1:4]", "bcd"),
+            ("\"abcdef\"[::-1]", "fedcba"),
+            ("list[::-1]", "[2, 1, 3]"),
+            ("(1, 2, 3)[1:]", "[2, 3]"),
+            ("\"abcdef\"[-3:]", "def"),
+            ("\"abcdef\"[4:1:-1]", "edc"),
+        ],
+    )?;
+}
+
+test("literals") {
+    gives(
+        [
+            ("{\"b\": 1, \"a\": [1, \"x\"]}", "{\"a\": [1, \"x\"], \"b\": 1}"),
+            ("{}", "{}"),
+            ("[]", "[]"),
+            ("()", "[]"),
+            ("(1,)", "[1]"),
+            ("(1)", "1"),
+            ("[1, 2,]", "[1, 2]"),
+            ("\"a\" \"b\" 'c'", "abc"),
+            ("\"q\\\"\\\\\\n\\u00e9\\x41\\101\\d\"", "q\"\\\néAA\\d"),
+            ("[\"q\\\"\\n\\t\\\\é\"]", "[\"q\\\"\\n\\t\\\\é\"]"),
+        ],
+    )?;
+}
+
+test("case and length") {
+    gives(
+        [
+            ("name|upper", "ANN & <BOB>"),
+            ("name|lower", "ann & <bob>"),
+            ("\"hello wORLD foo-bar_baz\"|title", "Hello World Foo-Bar_Baz"),
+            ("\"hELLO\"|capitalize", "Hello"),
+            ("uni|length", "15"),
+            ("list|length", "3"),
+            ("map|length", "3"),
+            ("words|count", "4"),
+        ],
+    )?;
+}
+
+test("sort") {
+    gives(
+        [
+            ("list|sort", "[1, 2, 3]"),
+            ("words|sort", "[\"Apple\", \"apple\", \"fig\", \"pear\"]"),
+            ("words|sort(case_sensitive=true)", "[\"Apple\", \"apple\", \"fig\", \"pear\"]"),
+            ("words|sort(reverse=true)", "[\"pear\", \"fig\", \"Apple\", \"apple\"]"),
+            (
+                "items|sort(attribute=\"name\")|map(attribute=\"name\")",
+                "[\"a\", \"b\", \"c\", \"d\"]",
+            ),
+            (
+                "items|sort(attribute=\"kind,name\")|map(attribute=\"name\")",
+                "[\"d\", \"b\", \"c\", \"a\"]",
+            ),
+        ],
+    )?;
+}
+
+test("map") {
+    gives(
+        [
+            ("items|map(attribute=\"kind\")", "[\"x\", \"y\", \"x\", undefined]"),
+            ("items|map(attribute=\"kind\", default=\"?\")", "[\"x\", \"y\", \"x\", \"?\"]"),
+            ("words|map(\"upper\")", "[\"PEAR\", \"APPLE\", \"FIG\", \"APPLE\"]"),
+            ("words|map(\"replace\", \"p\", \"P\")", "[\"Pear\", \"APPle\", \"fig\", \"aPPle\"]"),
+            ("items|map(attribute=\"sub.k\", default=\"-\")|join(\", \")", "z, y, x, -"),
+        ],
+    )?;
+}
+
+test("select and reject") {
+    gives(
+        [
+            ("items|selectattr(\"kind\")|map(attribute=\"name\")", "[\"b\", \"a\", \"c\"]"),
+            ("items|rejectattr(\"kind\")|map(attribute=\"name\")", "[\"d\"]"),
+            (
+                "items|selectattr(\"kind\", \"equalto\", \"x\")|map(attribute=\"name\")",
+                "[\"b\", \"c\"]",
+            ),
+            ("items|selectattr(\"n\", \"gt\", 2)|map(attribute=\"name\")", "[\"c\", \"d\"]"),
+            ("list|select(\"odd\")", "[3, 1]"),
+            ("list|reject(\"odd\")", "[2]"),
+            ("[0, 1, \"\", \"a\"]|select", "[1, \"a\"]"),
+            ("words|select(\"startingwith\", \"a\")", "[\"apple\"]"),
+            ("words|reject(\"in\", [\"fig\"])", "[\"pear\", \"Apple\", \"apple\"]"),
+        ],
+    )?;
+}
+
+test("join") {
+    gives(
+        [
+            ("list|join", "312"),
+            ("list|join(\"-\")", "3-1-2"),
+            ("[html, \"x\"]|join(\" & \")", "<b>\"it's\"/x</b> & x"),
+            ("[html|safe, html]|join(\" & \")", "<b>\"it's\"/x</b> & <b>\"it's\"/x</b>"),
+            ("[1, none, missing, true]|join(\",\")", "1,None,,True"),
+        ],
+    )?;
+}
+
+test("split and lines") {
+    gives(
+        [
+            ("\"a,b,c\"|split(\",\")", "[\"a\", \"b\", \"c\"]"),
+            ("\"a,b,c\"|split(\",\", 1)", "[\"a\", \"b,c\"]"),
+            ("\" a  b c \"|split", "[\"a\", \"b\", \"c\"]"),
+            ("\" a  b c \"|split(none, 1)", "[\"a\", \"b c \"]"),
+            ("ml|lines", "[\"one\", \"\", \"  two\", \"three\"]"),
+            ("\"abc\"|list", "[\"a\", \"b\", \"c\"]"),
+            ("map|list", "[\"a\", \"m\", \"z\"]"),
+        ],
+    )?;
+}
+
+test("maps") {
+    gives(
+        [
+            ("map|items", "[[\"a\", \"two\"], [\"m\", [1, 2]], [\"z\", 1]]"),
+            ("map|dictsort", "[[\"a\", \"two\"], [\"m\", [1, 2]], [\"z\", 1]]"),
+            ("map|dictsort(by=\"value\")", "[[\"z\", 1], [\"a\", \"two\"], [\"m\", [1, 2]]]"),
+            ("map|dictsort(reverse=true)", "[[\"z\", 1], [\"m\", [1, 2]], [\"a\", \"two\"]]"),
+            ("{\"b\":1,\"A\":2}|dictsort", "[[\"A\", 2], [\"b\", 1]]"),
+        ],
+    )?;
+}
+
+test("ends, smallest, largest and sum") {
+    gives(
+        [
+            ("list|reverse", "[2, 1, 3]"),
+            ("\"abc\"|reverse", "cba"),
+            ("list|first", "3"),
+            ("list|last", "2"),
+            ("\"abc\"|first", "a"),
+            ("\"abc\"|last", "c"),
+            ("[]|first", ""),
+            ("map|first", "a"),
+            ("list|min", "1"),
+            ("list|max", "3"),
+            ("[]|max", ""),
+            ("list|sum", "6"),
+            ("[1.5, 2]|sum", "3.5"),
+        ],
+    )?;
+}
+
+test("trim, replace and escape") {
+    gives(
+        [
+            ("\"  x \"|trim", "x"),
+            ("\"xxaxx\"|trim(\"x\")", "a"),
+            ("\"a b\"|replace(\" \", \"_\")", "a_b"),
+            ("html|replace(\"<\", \"[\")", "[b>\"it's\"/x[/b>"),
+            ("html|safe|replace(\"<\", \"[\")", "[b>\"it's\"/x[/b>"),
+            ("html|escape", "&lt;b&gt;&quot;it&#x27;s&quot;&#x2f;x&lt;&#x2f;b&gt;"),
+            ("html|e|e", "&lt;b&gt;&quot;it&#x27;s&quot;&#x2f;x&lt;&#x2f;b&gt;"),
+            ("html", "<b>\"it's\"/x</b>"),
+            ("html|safe", "<b>\"it's\"/x</b>"),
+        ],
+    )?;
+}
+
+test("default") {
+    gives(
+        [
+            ("missing|default(\"d\")", "d"),
+            ("empty|default(\"d\")", ""),
+            ("empty|default(\"d\", true)", "d"),
+            ("nil|default(\"d\")", "None"),
+            ("missing|d(0)", "0"),
+            ("missing|default", ""),
+        ],
+    )?;
+}
+
+test("conversions") {
+    gives(
+        [
+            ("\"3\"|int", "3"),
+            ("\"3.7\"|int", "3"),
+            ("3.7|int", "3"),
+            ("true|int", "1"),
+            ("\"2.5\"|float", "2.5"),
+            ("3|float", "3.0"),
+            ("-3|abs", "3"),
+            ("-2.5|abs", "2.5"),
+            ("2.567|round(2)", "2.57"),
+            ("2.5|round", "3.0"),
+            ("-2.5|round", "-3.0"),
+            ("3|round", "3"),
+            ("42|string ~ \"x\"", "42x"),
+            ("1|bool", "True"),
+            ("\"\"|bool", "False"),
+        ],
+    )?;
+}
+
+test("batches, slices and unique items") {
+    gives(
+        [
+            ("list|batch(2)", "[[3, 1], [2]]"),
+            ("list|batch(2, 0)", "[[3, 1], [2, 0]]"),
+            ("[1,2,3,4,5,6,7]|slice(3)", "[[1, 2, 3], [4, 5], [6, 7]]"),
+            ("[1,2,3,4,5,6,7]|slice(3, \"-\")", "[[1, 2, 3], [4, 5, \"-\"], [6, 7, \"-\"]]"),
+            ("[1,1,2,\"a\",\"A\"]|unique", "[1, 2, \"a\"]"),
+            ("items|unique(attribute=\"kind\")|map(attribute=\"name\")", "[\"b\", \"a\", \"d\"]"),
+        ],
+    )?;
+}
+
+test("indent") {
+    gives(
+        [
+            ("ml|indent", "one\n\n      two\n    three"),
+            ("ml|indent(2, true)", "  one\n\n    two\n  three"),
+            ("ml|indent(2, true, true)", "  one\n  \n    two\n  three"),
+            ("ml|indent(width=1, first=true)", " one\n\n   two\n three"),
+        ],
+    )?;
+}
+
+test("JSON") {
+    gives(
+        [
+            ("map|tojson", "{\"a\":\"two\",\"m\":[1,2],\"z\":1}"),
+            (
+                "[1, 2.0, \"a<b>&'\\\"/\", none, true]|tojson",
+                "[1,2.0,\"a\\u003cb\\u003e\\u0026\\u0027\\\"/\",null,true]",
+            ),
+            (
+                "{\"a\": [1, {\"b\": 2}], \"c\": [], \"d\": {}}|tojson(indent=2)",
+                "{\n  \"a\": [\n    1,\n    {\n      \"b\": 2\n    }\n  ],\n  \"c\": [],\n  \"d\": {}\n}",
+            ),
+            ("[1]|tojson(true)", "[\n  1\n]"),
+            ("html|tojson", "\"\\u003cb\\u003e\\\"it\\u0027s\\\"/x\\u003c/b\\u003e\""),
+        ],
+    )?;
+}
+
+test("URLs, chains and pairs") {
+    gives(
+        [
+            ("\"a b/c?d=é&\"|urlencode", "a%20b/c%3Fd%3D%C3%A9%26"),
+            ("{\"a\": 1, \"b c\": \"x&y\", \"n\": none}|urlencode", "a=1&b%20c=x%26y"),
+            ("[1]|chain([2], [3])", "[1, 2, 3]"),
+            ("{\"a\":1}|chain({\"b\":2})", "{\"a\": 1, \"b\": 2}"),
+            ("[1,2]|zip([\"a\",\"b\",\"c\"])", "[[1, \"a\"], [2, \"b\"]]"),
+            ("map|attr(\"z\")", "1"),
+        ],
+    )?;
+}
+
+test("printed values and formats") {
+    gives(
+        [
+            (
+                "{\"a\": [1, \"x\"], \"b\": {}}|pprint",
+                "{\n    \"a\": [\n        1,\n        \"x\",\n    ],\n    \"b\": {},\n}",
+            ),
+            (
+                "\"%s-%d-%05.1f|%-5s|%5s|%x\" | format(\"a\", 3, 2.25, \"l\", \"r\", 255)",
+                "a-3-002.2|l    |    r|ff",
+            ),
+            ("\"%03d %+d %%\"|format(7, 7)", "007 +7 %"),
+        ],
+    )?;
+}
+
+test("tests of values") {
+    gives(
+        [
+            ("n is defined", "True"),
+            ("missing is undefined", "True"),
+            ("nil is none", "True"),
+            ("n is odd", "True"),
+            ("n is even", "False"),
+            ("n is divisibleby 5", "True"),
+            ("n is divisibleby(2)", "False"),
+            ("f is number", "True"),
+            ("f is integer", "False"),
+            ("n is integer", "True"),
+            ("f is float", "True"),
+            ("name is string", "True"),
+            ("list is sequence", "True"),
+            ("map is mapping", "True"),
+            ("n is iterable", "False"),
+            ("name is iterable", "True"),
+            ("name is startingwith \"Ann\"", "True"),
+            ("name is endingwith(\">\")", "True"),
+            ("yes is true", "True"),
+            ("no is false", "True"),
+            ("yes is boolean", "True"),
+        ],
+    )?;
+}
+
+test("tests that compare") {
+    gives(
+        [
+            ("\"abc\" is lower", "True"),
+            ("\"ABC\" is upper", "True"),
+            ("\"aB\" is lower", "False"),
+            ("n is eq 5", "True"),
+            ("n is ne 4", "True"),
+            ("n is gt 4", "True"),
+            ("n is lt 4", "False"),
+            ("n is ge 5", "True"),
+            ("n is in [5]", "True"),
+            ("n is not in [5]", "False"),
+            ("n is not defined", "False"),
+            ("\"upper\" is filter", "True"),
+            ("\"nope\" is filter", "False"),
+            ("\"odd\" is test", "True"),
+            ("n is sameas 5", "True"),
+            ("1 is sameas 1.0", "False"),
+            ("html|safe is safe", "True"),
+            ("n is defined and n is odd or false", "True"),
+        ],
+    )?;
+}
+
+test("big and small numbers") {
+    gives(
+        [
+            ("9999999999 * 10", "99999999990"),
+            ("10 ** 15", "1000000000000000"),
+            ("0.1 + 0.2", "0.30000000000000004"),
+            ("1e20", "100000000000000000000.0"),
+            ("1/3", "0.3333333333333333"),
+            ("100.0", "100.0"),
+            ("1.0e10", "10000000000.0"),
+        ],
+    )?;
+}
+
+test("odd names and precedence") {
+    gives(
+        [
+            ("n.__x", ""),
+            ("n._y", ""),
+            ("\"x\" is string", "True"),
+            ("[1,[2,[3]]]", "[1, [2, [3]]]"),
+            ("[none, missing, true]", "[None, undefined, True]"),
+            ("(n)", "5"),
+            ("n|string|length", "1"),
+            ("-n|abs", "5"),
+            ("2**3**2", "64"),
+            ("-2**2", "4"),
+        ],
+    )?;
+}
+
+test("not in, ~ and filters in expressions") {
+    gives(
+        [
+            ("\"a\" not in \"abc\"", "False"),
+            ("not \"a\" in \"abc\"", "False"),
+            ("\"a\" ~ \"b\" == \"ab\"", "True"),
+            ("\"x\"|upper ~ \"y\"", "Xy"),
+            ("[1,2]|length + 1", "3"),
+            ("n is odd and not zero", "True"),
+        ],
+    )?;
+}
+
+test("dict and namespace") {
+    gives(
+        [
+            ("dict(a=1, b=2)", "{\"a\": 1, \"b\": 2}"),
+            ("dict({\"x\": 1}, y=2)", "{\"x\": 1, \"y\": 2}"),
+            ("namespace({\"a\": 1}).a", "1"),
+            (
+                "debug(map)",
+                "{\n    \"a\": \"two\",\n    \"m\": [\n        1,\n        2,\n    ],\n    \"z\": 1,\n}",
+            ),
+        ],
+    )?;
+}
+
+test("groupby") {
+    renders(
+        "{% for g in items|groupby(\"kind\") %}{{ g.grouper }}:{{ g.list|map(attribute=\"name\") }};{% endfor %} {% for k, l in items|groupby(\"kind\", default=\"none\") %}{{ k }}={{ l|length }} {% endfor %}",
+        ":[\"d\"];x:[\"b\", \"c\"];y:[\"a\"]; none=1 x=2 y=1 ",
+    )?;
+}
+
+test("a loop knows where it is") {
+    renders(
+        "{% for x in list %}{{ loop.index }}/{{ loop.length }}:{{ x }}{% if not loop.last %}, {% endif %}{% endfor %}",
+        "1/3:3, 2/3:1, 3/3:2",
+    )?;
+}
+
+test("else, filters and targets of loops") {
+    renders(
+        "{% for x in [] %}a{% else %}none{% endfor %} {% for x in missing %}a{% else %}none{% endfor %} {% for x in list if x > 1 %}{{ loop.index0 }}{{ x }}{{ loop.revindex }}{{ loop.revindex0 }}{{ loop.first }}{% else %}-{% endfor %} {% for c in \"añ\" %}[{{ c }}]{% endfor %} {% for k in map %}{{ k }}{% endfor %} {% for k, v in map|items %}{{ k }}={{ v }};{% endfor %}",
+        "none none 0321True1210False [a][ñ] amz a=two;m=[1, 2];z=1;",
+    )?;
+}
+
+test("cycle, changed and neighbours") {
+    renders(
+        "{% for x in list %}{{ loop.cycle(\"a\", \"b\") }}{{ loop.changed(x > 1) }}{{ loop.previtem }}<{{ loop.nextitem }}{{ loop.depth }}{% for y in \"ab\" %}{{ loop.depth0 }}{{ x }}{{ y }}{% endfor %}{% endfor %}",
+        "aTrue<1103a03bbTrue3<2101a01baTrue1<102a02b",
+    )?;
+}
+
+test("break, continue and range") {
+    renders(
+        "{% for x in range(10) %}{% if x == 2 %}{% continue %}{% endif %}{% if x == 5 %}{% break %}{% endif %}{{ x }}{% endfor %} {{ range(3) }} {{ range(2, 5) }} {{ range(5, 0, -2) }} {{ range(0) }} {{ range(1, 10, 3)|list }}",
+        "0134 [0, 1, 2] [2, 3, 4] [5, 3, 1] [] [1, 4, 7]",
+    )?;
+}
+
+test("a recursive loop") {
+    renders(
+        "{% for x in tree recursive %}<{{ x.t }}{% if x.c %}{{ loop(x.c) }}{% endif %}{{ loop.depth }}>{% endfor %}",
+        "<1<1.12><1.2<1.2.13>2>1><21>",
+    )?;
+}
+
+test("set and namespace") {
+    renders(
+        "{% set a = 1 %}{% for x in list %}{% set a = a + x %}{{ a }}{% endfor %}{{ a }} {% set ns = namespace(t=0) %}{% for x in list %}{% set ns.t = ns.t + x %}{% endfor %}{{ ns.t }} {% set x, y = 1, 2 %}{{ x }}{{ y }} {% set (p, q) = [3, 4] %}{{ p }}{{ q }} {{ ns }}",
+        "4231 6 12 34 {\"t\": 6}",
+    )?;
+}
+
+test("set and with blocks") {
+    renders(
+        "{% set b %}<i>{{ html }}</i>{% endset %}{{ b }} {{ b is safe }} {% set c | upper | replace(\"A\", \"4\") %}banana{% endset %}{{ c }} {% with z = 3, w = 4 %}{{ z * w }}{% endwith %}{{ z }} {% with %}{% set z = 1 %}{{ z }}{% endwith %}{{ z }}",
+        "<i><b>\"it's\"/x</b></i> False B4N4N4 12 1",
+    )?;
+}
+
+test("filter and autoescape blocks") {
+    renders(
+        "{% filter upper %}abc {{ n }}{{ name }}{% endfilter %} {% filter replace(\"a\", \"b\") | upper %}aaa{% endfilter %} {% autoescape false %}{{ html }}{% endautoescape %} {% autoescape true %}{{ html }}{% endautoescape %}",
+        "ABC 5ANN & <BOB> BBB <b>\"it's\"/x</b> &lt;b&gt;&quot;it&#x27;s&quot;&#x2f;x&lt;&#x2f;b&gt;",
+    )?;
+}
+
+test("macro parameters") {
+    renders(
+        "{% macro m(a, b=2, c=4) %}[{{ a }},{{ b }},{{ c }}]{% endmacro %}{{ m(1) }}{{ m(1, 3) }}{{ m(1, c=9) }}{{ m(b=5) }}{{ m(*[1, 2]) }}{{ m(**{\"a\": 7}) }} {{ m }} {{ m.name }} {{ m.arguments }} {{ m(\"<\") }}",
+        "[1,2,4][1,3,4][1,2,9][,5,4][1,2,4][7,2,4] <macro m> m [\"a\", \"b\", \"c\"] [<,2,4]",
+    )?;
+}
+
+test("call blocks") {
+    renders(
+        "{% macro box(t) %}<{{ t }}>{{ caller() }}</{{ t }}>{% endmacro %}{% call box(\"p\") %}hi {{ n }}{% endcall %} {% macro each(l) %}{% for x in l %}{{ caller(x) }}{% endfor %}{% endmacro %}{% call(v) each(list) %}({{ v }}){% endcall %}",
+        "<p>hi 5</p> (3)(1)(2)",
+    )?;
+}
+
+test("macros that call macros") {
+    renders(
+        "{% macro fact(n) %}{% if n > 1 %}{{ n }}*{{ fact(n - 1) }}{% else %}1{% endif %}{% endmacro %}{{ fact(5) }} {% macro aa() %}{{ bb() }}{% endmacro %}{% macro bb() %}B{% endmacro %}{{ aa() }} {% set g = 1 %}{% macro usesg() %}{{ g }}{{ n }}{% endmacro %}{% set g = 2 %}{{ usesg() }}",
+        "5*4*3*2*1 B 25",
+    )?;
+}
+
+test("comments, white space and raw text") {
+    renders(
+        "{# comment #}a{#- x -#} b  {{- 1 -}}  c {%- if true -%} d {%- endif -%} e{% raw %} {{ x }} {% if %} {% endraw %}f {{ \"}}\" }} {{ \"%}\" }}",
+        "ab1cde {{ x }} {% if %} f }} %}",
+    )?;
+}
+
+test("HTML is escaped but for safe text") {
+    renders_html(
+        "{{ name }} {{ html }} {{ html | safe }} {{ html | escape }} {{ html | e | e }}",
+        "Ann &amp; &lt;Bob&gt; &lt;b&gt;&quot;it&#x27;s&quot;&#x2f;x&lt;&#x2f;b&gt; <b>\"it's\"/x</b> &lt;b&gt;&quot;it&#x27;s&quot;&#x2f;x&lt;&#x2f;b&gt; &lt;b&gt;&quot;it&#x27;s&quot;&#x2f;x&lt;&#x2f;b&gt;",
+    )?;
+    renders_html(
+        "{{ [html | safe, html] | join(\" & \") }} {{ html | safe | replace(\"<\", \"[\") }}",
+        "<b>\"it's\"/x</b> &amp; &lt;b&gt;&quot;it&#x27;s&quot;&#x2f;x&lt;&#x2f;b&gt; [b>\"it's\"/x[/b>",
+    )?;
+    renders_html(
+        "{% set b %}<i>{{ html }}</i>{% endset %}{{ b }} {{ b is safe }} {% set c | upper | replace(\"A\", \"4\") %}banana{% endset %}{{ c }} {% with z = 3, w = 4 %}{{ z * w }}{% endwith %}{{ z }} {% with %}{% set z = 1 %}{{ z }}{% endwith %}{{ z }}",
+        "<i>&lt;b&gt;&quot;it&#x27;s&quot;&#x2f;x&lt;&#x2f;b&gt;</i> True B4N4N4 12 1",
+    )?;
+    renders_html(
+        "{% filter upper %}abc {{ n }}{{ name }}{% endfilter %} {% filter replace(\"a\", \"b\") | upper %}aaa{% endfilter %} {% autoescape false %}{{ html }}{% endautoescape %} {% autoescape true %}{{ html }}{% endautoescape %}",
+        "ABC 5ANN &AMP; &LT;BOB&GT; BBB <b>\"it's\"/x</b> &lt;b&gt;&quot;it&#x27;s&quot;&#x2f;x&lt;&#x2f;b&gt;",
+    )?;
+    renders_html(
+        "{% macro m(a, b=2, c=4) %}[{{ a }},{{ b }},{{ c }}]{% endmacro %}{{ m(1) }}{{ m(1, 3) }}{{ m(1, c=9) }}{{ m(b=5) }}{{ m(*[1, 2]) }}{{ m(**{\"a\": 7}) }} {{ m }} {{ m.name }} {{ m.arguments }} {{ m(\"<\") }}",
+        "[1,2,4][1,3,4][1,2,9][,5,4][1,2,4][7,2,4] &lt;macro m&gt; m [&quot;a&quot;, &quot;b&quot;, &quot;c&quot;] [&lt;,2,4]",
+    )?;
+    renders_html(
+        "{{ [1, \"a<b\"] | tojson }} {{ words }}",
+        "[1,\"a\\u003cb\"] [&quot;pear&quot;, &quot;Apple&quot;, &quot;fig&quot;, &quot;apple&quot;]",
+    )?;
+}
+
+test("lines with tags alone leave no trace") {
+    renders(
+        "a\n  {% if yes %}\n  x\n  {% endif %}\nb\n{% for x in list %}\n  - {{ x }}\n{% endfor %}\nend\n",
+        "a\n  x\nb\n  - 3\n  - 1\n  - 2\nend\n",
+    )?;
+    renders(
+        "  {%+ if yes +%}\n  x\n  {%- endif %}\n\n  {#- c #}\n  y {% if yes %} z {% endif %}\n {{ n }}\n  {# a\n b #}\n\tq\n",
+        "  \n  x  y  z  5\n\tq\n",
+    )?;
+}
+
+test("a file extends another") {
+    renders_with(
+        [
+            (
+                "base",
+                "<{% block a %}base{{ n }}{% endblock %}|{% block b %}b{% endblock %}|{{ t }}{{ self.a() }}>",
+            ),
+            (
+                "main",
+                "{% extends \"base\" %}{% set t = \"T\" %}junk{% block a %}A{{ super() }}{{ t }}{% endblock %}{% block c %}C{% endblock c %}",
+            ),
+        ],
+        "<Abase5T|b|TAbase5T>",
+    )?;
+}
+
+test("three files deep") {
+    renders_with(
+        [
+            (
+                "mid",
+                "{% extends \"base\" %}{% block a %}2{{ super() }}{% endblock %}{% block b %}mb{% endblock %}",
+            ),
+            ("base", "[{% block a %}3{% block b %}in{% endblock %}{% endblock %}]"),
+            ("main", "{% extends \"mid\" %}{% block a %}1{{ super() }}{% endblock %}"),
+        ],
+        "[123mb]",
+    )?;
+}
+
+test("import inside a block") {
+    renders_with(
+        [
+            ("base", "B{% block a %}{% endblock %}"),
+            (
+                "mac",
+                "text{% macro hi(x) %}<hi {{ x }} {{ name }} {{ other(1) }}>{% endmacro %}{% macro other(y) %}o{{ y }}{% endmacro %}{% set v = 3 %}",
+            ),
+            (
+                "main",
+                "{% extends \"base\" %}{% import \"mac\" as m %}{% block a %}{{ m.hi(n) }}{% for x in list %}{% block inner scoped %}{{ x }}{% endblock %}{% endfor %}{% endblock %}",
+            ),
+        ],
+        "B<hi 5 Ann & <Bob> o1>312",
+    )?;
+}
+
+test("from import") {
+    renders_with(
+        [
+            (
+                "mac",
+                "text{% macro hi(x) %}<hi {{ x }} {{ name }} {{ other(1) }}>{% endmacro %}{% macro other(y) %}o{{ y }}{% endmacro %}{% set v = 3 %}",
+            ),
+            (
+                "main",
+                "{% from \"mac\" import hi, other as o, v %}{{ hi(1) }}{{ o(2) }}{{ v }}{% import \"mac\" as mm %}{{ mm.v }}{{ mm.hi(\"<\") }}",
+            ),
+        ],
+        "<hi 1 Ann & <Bob> o1>o233<hi < Ann & <Bob> o1>",
+    )?;
+}
+
+test("include sees names and keeps its own") {
+    renders_with(
+        [
+            ("inc", "({{ q }}{{ n }}{% set z = 5 %}{% set q = 2 %})"),
+            ("inc2", "{{ x }}{{ loop.index }};"),
+            (
+                "main",
+                "{% set q = 1 %}{% include \"inc\" %}{{ q }}{{ z }} {% for x in list %}{% include \"inc2\" %}{% endfor %}{% include \"nope\" ignore missing %}{% include [\"nope\",\"inc2\"] %}",
+            ),
+        ],
+        "(15)25 31;12;23;;",
+    )?;
+}
+
+test("an error names the file and line it is in") {
+    fails_with(
+        [("inc", "x\n{{ n + \"a\" }}"), ("main", "a\nb\n{% include \"inc\" %}")],
+        "could not render include: error in \"inc\" (in main:3)\n  caused by: invalid operation: tried to use + operator on unsupported types number and string (in inc:2)",
+    )?;
+}
+
+test("an error in a macro of another file") {
+    fails_with(
+        [
+            ("mac", "{% macro f(x) %}\n{{ x|nope }}{% endmacro %}"),
+            ("main", "{% import \"mac\" as m %}\n\n{{ m.f(1) }}"),
+        ],
+        "unknown filter: filter nope is unknown (in mac:2)",
+    )?;
+}
+
+test("a required block that is missing") {
+    fails_with(
+        [("base", "x{% block a required %} {% endblock %}"), ("main", "{% extends \"base\" %}")],
+        "invalid operation: Required block 'a' not found (in base:1)",
+    )?;
+}
+
+test("a file that extends itself") {
+    fails_with(
+        [("main", "{% extends \"main\" %}")],
+        "invalid operation: cycle in template inheritance. \"main\" was referenced more than once (in main:1)",
+    )?;
+}
+
+test("what is not a template") {
+    fail(
+        [
+            ("{{ m( }}", "syntax error: unexpected `}` (in main:1)"),
+            ("{% if %}", "syntax error: unexpected end of block (in main:1)"),
+            ("{% for x in %}{% endfor %}", "syntax error: unexpected end of block (in main:1)"),
+            ("{% foo %}", "syntax error: unknown statement foo (in main:1)"),
+            ("{{ \"abc }}", "syntax error: unexpected end of string (in main:1)"),
+            (
+                "{% for x in list %}",
+                "syntax error: unexpected end of input, expected end of block (in main:1)",
+            ),
+            (
+                "{{ a b }}",
+                "syntax error: unexpected identifier, expected end of variable block (in main:1)",
+            ),
+            ("{{ 1 if }}", "syntax error: unexpected end of variable block (in main:1)"),
+            (
+                "{% set true = 1 %}",
+                "syntax error: cannot assign to reserved variable name true (in main:1)",
+            ),
+            ("{% break %}", "syntax error: 'break' must be placed inside a loop (in main:1)"),
+            (
+                "{% block a %}{% endblock %}{% block a %}{% endblock %}",
+                "syntax error: block 'a' defined twice (in main:1)",
+            ),
+            (
+                "{% block a %}{% endblock b %}",
+                "syntax error: mismatching name on block. Got `b`, expected `a` (in main:1)",
+            ),
+        ],
+    )?;
+}
+
+test("what goes wrong when it runs") {
+    fail(
+        [
+            ("{{ foo() }}", "unknown function: foo is unknown (in main:1)"),
+            ("{{ n() }}", "invalid operation: value of type number is not callable (in main:1)"),
+            ("{{ name.foo() }}", "unknown method: string has no method named foo (in main:1)"),
+            ("{{ n|nope }}", "unknown filter: filter nope is unknown (in main:1)"),
+            ("{{ n is nope }}", "unknown test: test nope is unknown (in main:1)"),
+            (
+                "{{ n + \"a\" }}",
+                "invalid operation: tried to use + operator on unsupported types number and string (in main:1)",
+            ),
+            (
+                "{{ n|length }}",
+                "invalid operation: cannot calculate length of value of type number (in main:1)",
+            ),
+            (
+                "{{ n|join }}",
+                "invalid operation: cannot join value of type number (in main:1)\n  caused by: invalid operation: number is not iterable",
+            ),
+            (
+                "{% for x in n %}{% endfor %}",
+                "invalid operation: number is not iterable (in main:1)",
+            ),
+            (
+                "{% set a, b = [1] %}",
+                "cannot unpack: sequence of wrong length (expected 2, got 1) (in main:1)",
+            ),
+            (
+                "{% set n.x = 1 %}",
+                "invalid operation: can only assign to namespaces, not number (in main:1)",
+            ),
+            (
+                "{% include \"nope\" %}",
+                "template not found: tried to include non-existing template \"nope\" (in main:1)",
+            ),
+            (
+                "{% include [\"nope\", \"nada\"] %}",
+                "template not found: tried to include one of multiple templates, none of which existed [\"nope\", \"nada\"] (in main:1)",
+            ),
+            (
+                "{{ range(1, 2, 0) }}",
+                "invalid operation: cannot create range with step of 0 (in main:1)",
+            ),
+            ("{{ items|map }}", "invalid operation: filter name is required (in main:1)"),
+            ("{{ n|first }}", "invalid operation: cannot get first item from value (in main:1)"),
+            ("{% macro m(a) %}{% endmacro %}{{ m(1, 2) }}", "too many arguments (in main:1)"),
+            (
+                "{% macro m(a) %}{% endmacro %}{{ m(b=2) }}",
+                "too many arguments: unknown keyword argument `b` (in main:1)",
+            ),
+            (
+                "{% macro m(a) %}{% endmacro %}{{ m(1, a=2) }}",
+                "too many arguments: duplicate argument `a` (in main:1)",
+            ),
+            ("{{ super() }}", "invalid operation: cannot super outside of block (in main:1)"),
+            (
+                "{% block a %}{{ super() }}{% endblock %}",
+                "invalid operation: no parent block exists (in main:1)",
+            ),
+            (
+                "{% macro r(n) %}{{ r(n + 1) }}{% endmacro %}{{ r(1) }}",
+                "invalid operation: recursion limit exceeded (in main:1)",
+            ),
+        ],
+    )?;
+}

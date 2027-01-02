@@ -1,0 +1,207 @@
+// `coil-doc.toml`: what to document and how. The command line describes one
+// library and its dependencies; the file any number, each with its own links
+// and values for the theme. Paths in it start at its directory.
+use collections::sort;
+use files::{join_path, parent_of, read};
+use reference::library::BuiltinsOf;
+use reference::model::Origin;
+use settings::{Table, parse_toml};
+use string::format;
+use template::value::Object;
+use theme::builtin_theme;
+
+class Config {
+    pub dir: Option<string>,
+    pub format: Option<string>,
+    pub theme: Option<string>,
+    pub templates: Option<string>,
+    pub css: Vec<string>,
+    pub title: Option<string>,
+    /// Empty the output directory first.
+    pub clean: bool,
+    /// Or these directories in it.
+    pub clean_dirs: Vec<string>,
+    pub all: bool,
+    pub vars: Object,
+    pub libraries: Vec<LibraryConfig>,
+}
+
+/// A `[[library]]`, or what the command line says of one.
+class LibraryConfig {
+    pub key: string,
+    pub name: string,
+    pub origin: Option<Origin>,
+    pub root: Option<string>,
+    pub files: Vec<string>,
+    pub repo_dir: Option<string>,
+    pub repo: Option<string>,
+    pub commit: Option<string>,
+    pub source_url: Option<string>,
+    pub intros: Option<string>,
+    pub deps: Vec<string>,
+    pub prefixes: Vec<(string, string)>,
+    pub builtins: BuiltinsOf,
+    pub all: bool,
+    pub auto_modules: Vec<string>,
+    pub out: Option<string>,
+    pub base_url: string,
+    pub vars: Object,
+}
+
+impl Config {
+    pub static fn none() -> Config {
+        return new Config(
+            Option::None,
+            Option::None,
+            Option::None,
+            Option::None,
+            Vec::new(),
+            Option::None,
+            false,
+            Vec::new(),
+            false,
+            Object::new(),
+            Vec::new(),
+        );
+    }
+
+    pub static fn load(string path) -> Result<Config, string> {
+        let t = parse_toml(read(path)?, path)?;
+        t.only("output theme library")?;
+        let base = parent_of(path);
+        let c = Config::none();
+        let o = t.table("output")?;
+        o.only("dir format theme templates css title clean clean_dirs all")?;
+        c.dir = path_in(base, o.text("dir")?);
+        c.format = o.text("format")?;
+        c.theme = o.text("theme")?;
+        if builtin_theme(c.theme ?? "").is_none() {
+            c.theme = path_in(base, c.theme);
+        }
+        c.templates = path_in(base, o.text("templates")?);
+        c.css = paths_in(base, o.list("css")?);
+        c.title = o.text("title")?;
+        c.clean = o.flag("clean")? ?? false;
+        c.clean_dirs = o.list("clean_dirs")?;
+        c.all = o.flag("all")? ?? false;
+        let theme = t.table("theme")?;
+        theme.only("vars")?;
+        let vars = theme.table("vars")?;
+        c.vars = vars.object();
+        for x in t.tables("library")? {
+            c.libraries.push(LibraryConfig::read(x, base, c.all)?);
+        }
+        return c;
+    }
+}
+
+impl LibraryConfig {
+    pub static fn named(string key, string name) -> LibraryConfig {
+        return new LibraryConfig(
+            key,
+            name,
+            Option::None,
+            Option::None,
+            Vec::new(),
+            Option::None,
+            Option::None,
+            Option::None,
+            Option::None,
+            Option::None,
+            Vec::new(),
+            Vec::new(),
+            BuiltinsOf::Nothing,
+            false,
+            Vec::new(),
+            Option::None,
+            "",
+            Object::new(),
+        );
+    }
+
+    pub static fn read(Table t, string base, bool all) -> Result<LibraryConfig, string> {
+        t.only(
+            "key name origin root files repo_dir repo commit source_url intros deps prefixes builtins all auto_modules out base_url vars",
+        )?;
+        let key = match t.text("key")? {
+            Option::Some(k) => k,
+            Option::None => raise t.place + " needs a `key`",
+        };
+        let c = LibraryConfig::named(key, t.text("name")? ?? key);
+        if let Option::Some(name) = t.text("origin")? {
+            c.origin = Origin::named(name);
+            if c.origin.is_none() {
+                raise format("library `%s`: unknown origin `%s`", key, name);
+            }
+        }
+        c.root = path_in(base, t.text("root")?);
+        c.files = paths_in(base, t.list("files")?);
+        c.repo_dir = path_in(base, t.text("repo_dir")?);
+        c.repo = t.text("repo")?;
+        c.commit = t.text("commit")?;
+        c.source_url = t.text("source_url")?;
+        c.intros = path_in(base, t.text("intros")?);
+        c.deps = t.list("deps")?;
+        let prefixes = t.table("prefixes")?;
+        for i in 0..prefixes.value.table_len() {
+            let prefix = prefixes.value.key_at(i);
+            c.add_prefix(prefix, prefixes.text(prefix)? ?? "");
+        }
+        if t.value.has("builtins") {
+            c.builtins = if t.value.get("builtins").is_bool() {
+                if t.value.get("builtins").flag {
+                    BuiltinsOf::Coil
+                } else {
+                    BuiltinsOf::Nothing
+                }
+            } else {
+                BuiltinsOf::Checkout(path_in(base, t.text("builtins")?) ?? "")
+            };
+        }
+        c.all = t.flag("all")? ?? all;
+        c.auto_modules = t.list("auto_modules")?;
+        c.out = t.text("out")?;
+        c.base_url = t.text("base_url")? ?? "";
+        let vars = t.table("vars")?;
+        c.vars = vars.object();
+        return c;
+    }
+
+    /// The library is imported under `prefix`. They stand in order, and the
+    /// last one of a name counts.
+    pub fn add_prefix(string prefix, string key) {
+        let names: Vec<string> = [prefix];
+        for (name, _) in self.prefixes {
+            if name != prefix {
+                names.push(name);
+            }
+        }
+        let out: Vec<(string, string)> = Vec::new();
+        for n in sort(names) {
+            if n == prefix {
+                out.push((n, key));
+            }
+            for (name, k) in self.prefixes {
+                if name == n && n != prefix {
+                    out.push((name, k));
+                }
+            }
+        }
+        self.prefixes = out;
+    }
+}
+
+fn path_in(string base, Option<string> path) -> Option<string> {
+    return match path {
+        Option::Some(p) => Option::Some(join_path(base, p)),
+        Option::None => Option::None,
+    };
+}
+
+fn paths_in(string base, Vec<string> list) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    for p in list {
+        out.push(join_path(base, p));
+    }
+    return out;
+}

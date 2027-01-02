@@ -1,0 +1,514 @@
+// The small forms of Markdown: tags, link targets, titles, labels,
+// references to characters. A scan returns where the form ends, or -1.
+use conv::{parse_int, parse_int_radix};
+use markdown::entities::named;
+use text::{Text, from_codepoints};
+use texts::{cut, is_digit, is_letter, is_space, squash, starts_at};
+
+/// Past spaces and line ends.
+fn skip_space(string s, int i) -> int {
+    while i < s.len() && is_space(s[i]) {
+        i += 1;
+    }
+    return i;
+}
+
+/// Past spaces and tabs.
+fn skip_blank(string s, int i) -> int {
+    while i < s.len() && (s[i] == 32 || s[i] == 9) {
+        i += 1;
+    }
+    return i;
+}
+
+/// Past bytes that are `c`.
+fn skip_run(string s, int i, byte c) -> int {
+    while i < s.len() && s[i] == c {
+        i += 1;
+    }
+    return i;
+}
+
+/// One of ``!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~``.
+fn is_mark(byte c) -> bool {
+    return c > 32 && c < 127 && !is_digit(c) && !is_letter(c);
+}
+
+/// Where the next line starts, or the end.
+fn next_line(string s, int i) -> int {
+    while i < s.len() && s[i] != 10 {
+        i += 1;
+    }
+    return if i < s.len() {
+        i + 1
+    } else {
+        i
+    };
+}
+
+// ---- tags ----
+fn name_end(string s, int i) -> int {
+    if i >= s.len() || !is_letter(s[i]) {
+        return -1;
+    }
+    while i < s.len() && (is_letter(s[i]) || is_digit(s[i]) || s[i] == 45) {
+        i += 1;
+    }
+    return i;
+}
+
+/// `<name key="value">` or `</name>`.
+fn tag_end(string s, int start) -> int {
+    if !starts_at(s, start, "<") {
+        return -1;
+    }
+    if starts_at(s, start, "</") {
+        let n = name_end(s, start + 2);
+        if n < 0 {
+            return -1;
+        }
+        let end = skip_space(s, n);
+        return if starts_at(s, end, ">") {
+            end + 1
+        } else {
+            -1
+        };
+    }
+    let i = name_end(s, start + 1);
+    if i < 0 {
+        return -1;
+    }
+    while true {
+        let j = skip_space(s, i);
+        if starts_at(s, j, ">") {
+            return j + 1;
+        }
+        if starts_at(s, j, "/>") {
+            return j + 2;
+        }
+        if j == i || j >= s.len() {
+            return -1;
+        }
+        i = attribute_end(s, j);
+        if i < 0 {
+            return -1;
+        }
+    }
+}
+
+fn attribute_end(string s, int start) -> int {
+    let c = s[start];
+    if !is_letter(c) && c != 95 && c != 58 {
+        return -1;
+    }
+    let i = start;
+    while i < s.len() &&
+          (is_letter(s[i]) || is_digit(s[i]) || s[i] == 95 || s[i] == 58 || s[i] == 46 || s[i] == 45) {
+        i += 1;
+    }
+    let j = skip_space(s, i);
+    if !starts_at(s, j, "=") {
+        return i;
+    }
+    j = skip_space(s, j + 1);
+    if j >= s.len() {
+        return -1;
+    }
+    let quote = s[j];
+    if quote == 34 || quote == 39 {
+        let end = find_byte(s, quote, j + 1);
+        return if end < 0 {
+            -1
+        } else {
+            end + 1
+        };
+    }
+    let from = j;
+    while j < s.len() && !is_space(s[j]) && !ends_value(s[j]) {
+        j += 1;
+    }
+    return if j == from {
+        -1
+    } else {
+        j
+    };
+}
+
+fn ends_value(byte c) -> bool {
+    return c == 34 || c == 39 || c == 61 || c == 60 || c == 62 || c == 96;
+}
+
+fn find_byte(string s, byte c, int i) -> int {
+    while i < s.len() {
+        if s[i] == c {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+/// The place after `what`, looked for from `i`.
+fn after(string s, string what, int i) -> int {
+    while i + what.len() <= s.len() {
+        if starts_at(s, i, what) {
+            return i + what.len();
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+/// Any HTML in a line: a tag, a comment, `<?…?>`, `<!…>` or `<![CDATA[…]]>`.
+fn html_end(string s, int i) -> int {
+    if starts_at(s, i, "<!--") {
+        return if starts_at(s, i + 4, ">") {
+            i + 5
+        } else if starts_at(s, i + 4, "->") {
+            i + 6
+        } else {
+            after(s, "-->", i + 4)
+        };
+    }
+    if starts_at(s, i, "<?") {
+        return after(s, "?>", i + 2);
+    }
+    if starts_at(s, i, "<![CDATA[") {
+        return after(s, "]]>", i + 9);
+    }
+    if starts_at(s, i, "<!") {
+        return if i + 2 < s.len() && is_letter(s[i + 2]) {
+            after(s, ">", i + 2)
+        } else {
+            -1
+        };
+    }
+    return tag_end(s, i);
+}
+
+// ---- autolinks ----
+/// The end of `<scheme:…>`, after the `>`.
+fn uri_end(string s, int start) -> int {
+    let i = start + 1;
+    if i >= s.len() || !is_letter(s[i]) {
+        return -1;
+    }
+    while i < s.len() &&
+          (is_letter(s[i]) || is_digit(s[i]) || s[i] == 43 || s[i] == 46 || s[i] == 45) {
+        i += 1;
+    }
+    let length = i - start - 1;
+    if length < 2 || length > 32 || !starts_at(s, i, ":") {
+        return -1;
+    }
+    while i < s.len() && s[i] > 32 && s[i] != 60 && s[i] != 62 {
+        i += 1;
+    }
+    return if starts_at(s, i, ">") {
+        i + 1
+    } else {
+        -1
+    };
+}
+
+const MAIL_MARKS = ".!#$%&'*+/=?^_`{|}~-";
+
+/// The end of `<name@host>`, after the `>`.
+fn mail_end(string s, int start) -> int {
+    let i = start + 1;
+    while i < s.len() && (is_letter(s[i]) || is_digit(s[i]) || find_byte(MAIL_MARKS, s[i], 0) >= 0) {
+        i += 1;
+    }
+    if i == start + 1 || !starts_at(s, i, "@") {
+        return -1;
+    }
+    while true {
+        let from = i + 1;
+        i = from;
+        while i < s.len() && (is_letter(s[i]) || is_digit(s[i]) || s[i] == 45) {
+            i += 1;
+        }
+        if i == from || i - from > 63 || s[from] == 45 || s[i - 1] == 45 {
+            return -1;
+        }
+        if starts_at(s, i, ">") {
+            return i + 1;
+        }
+        if !starts_at(s, i, ".") {
+            return -1;
+        }
+    }
+}
+
+// ---- links ----
+/// A form that was read, and where it ends.
+class Found {
+    pub text: string,
+    pub end: int,
+}
+
+/// `<url>` or a URL without spaces.
+fn destination(string s, int start) -> Option<Found> {
+    if starts_at(s, start, "<") {
+        let i = start + 1;
+        while i < s.len() && s[i] != 10 && s[i] != 60 {
+            if s[i] == 62 {
+                return Option::Some(new Found(unescape(cut(s, start + 1, i)), i + 1));
+            }
+            i += if s[i] == 92 && i + 1 < s.len() && is_mark(s[i + 1]) {
+                2
+            } else {
+                1
+            };
+        }
+        return Option::None;
+    }
+    let i = start;
+    let depth = 0;
+    while i < s.len() && s[i] > 32 && s[i] != 127 {
+        let c = s[i] as int;
+        if c == 92 && i + 1 < s.len() && is_mark(s[i + 1]) {
+            i += 2;
+            continue;
+        }
+        if c == 40 {
+            depth += 1;
+            if depth > 32 {
+                return Option::None;
+            }
+        } else if c == 41 {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+        }
+        i += 1;
+    }
+    return if i == start || depth != 0 {
+        Option::None
+    } else {
+        Option::Some(new Found(unescape(cut(s, start, i)), i))
+    };
+}
+
+/// `"title"`, `'title'` or `(title)`.
+fn title(string s, int start) -> Option<Found> {
+    if start >= s.len() {
+        return Option::None;
+    }
+    let open = s[start];
+    if open != 34 && open != 39 && open != 40 {
+        return Option::None;
+    }
+    let close = if open == 40 {
+        41 as byte
+    } else {
+        open
+    };
+    let i = start + 1;
+    while i < s.len() {
+        if s[i] == close {
+            return Option::Some(new Found(unescape(cut(s, start + 1, i)), i + 1));
+        }
+        if s[i] == open {
+            return Option::None;
+        }
+        i += if s[i] == 92 {
+            2
+        } else {
+            1
+        };
+    }
+    return Option::None;
+}
+
+/// The end of `[label]`, after the `]`.
+fn label_end(string s, int start) -> int {
+    if !starts_at(s, start, "[") {
+        return -1;
+    }
+    let i = start + 1;
+    let empty = true;
+    while i < s.len() && i - start <= 1000 {
+        let c = s[i] as int;
+        if c == 93 {
+            return if empty {
+                -1
+            } else {
+                i + 1
+            };
+        }
+        if c == 91 {
+            return -1;
+        }
+        if !is_space(s[i]) {
+            empty = false;
+        }
+        i += if c == 92 {
+            2
+        } else {
+            1
+        };
+    }
+    return -1;
+}
+
+/// A label as labels are compared.
+fn same_label(string s) -> string {
+    return squash(s).to_lower();
+}
+
+// ---- characters ----
+/// `&name;`, `&#10;` or `&#x0a;` at `start`, as its characters.
+fn reference(string s, int start) -> Option<Found> {
+    let end = find_byte(s, 59 as byte, start + 1);
+    if end < 0 || end - start > 34 {
+        return Option::None;
+    }
+    let body = cut(s, start + 1, end);
+    if starts_at(body, 0, "#") {
+        let hex = starts_at(body, 1, "x") || starts_at(body, 1, "X");
+        let from = if hex {
+            2
+        } else {
+            1
+        };
+        let digits = cut(body, from, body.len());
+        let limit = if hex {
+            6
+        } else {
+            7
+        };
+        if digits == "" || digits.len() > limit {
+            return Option::None;
+        }
+        for i in 0..digits.len() {
+            let c = digits[i] as int;
+            let letter = (c >= 97 && c <= 102) || (c >= 65 && c <= 70);
+            if !is_digit(digits[i]) && !(hex && letter) {
+                return Option::None;
+            }
+        }
+        let code = if hex {
+            parse_int_radix(digits, 16).unwrap_or(0)
+        } else {
+            parse_int(digits).unwrap_or(0)
+        };
+        if code == 0 || code > 1114111 || (code >= 55296 && code < 57344) {
+            code = 65533;
+        }
+        return Option::Some(new Found(from_codepoints([code]), end + 1));
+    }
+    return match named(body) {
+        Option::Some(code) => Option::Some(new Found(from_codepoints([code]), end + 1)),
+        Option::None => Option::None,
+    };
+}
+
+/// `\*` as `*` and `&amp;` as `&`.
+fn unescape(string s) -> string {
+    let out = "";
+    let start = 0;
+    let i = 0;
+    while i < s.len() {
+        if s[i] == 92 && i + 1 < s.len() && is_mark(s[i + 1]) {
+            out += cut(s, start, i);
+            start = i + 1;
+            i += 2;
+        } else if s[i] == 38 {
+            match reference(s, i) {
+                Option::Some(r) => {
+                    out = out + cut(s, start, i) + r.text;
+                    i = r.end;
+                    start = i;
+                },
+                Option::None => {
+                    i += 1;
+                },
+            }
+        } else {
+            i += 1;
+        }
+    }
+    return if start == 0 {
+        s
+    } else {
+        out + cut(s, start, s.len())
+    };
+}
+
+/// The character that starts at byte `i`.
+fn char_at(string s, int i) -> int {
+    let c = s[i] as int;
+    return if c < 128 || i + 1 >= s.len() {
+        c
+    } else if c < 224 || i + 2 >= s.len() {
+        (c & 31) * 64 + more(s, i + 1)
+    } else if c < 240 || i + 3 >= s.len() {
+        ((c & 15) * 64 + more(s, i + 1)) * 64 + more(s, i + 2)
+    } else {
+        (((c & 7) * 64 + more(s, i + 1)) * 64 + more(s, i + 2)) * 64 + more(s, i + 3)
+    };
+}
+
+fn more(string s, int i) -> int {
+    return (s[i] as int) & 63;
+}
+
+/// The character that ends before byte `i`.
+fn char_before(string s, int i) -> int {
+    let start = i - 1;
+    while start > 0 && ((s[start] as int) & 192) == 128 {
+        start -= 1;
+    }
+    return char_at(s, start);
+}
+
+fn is_white(int c) -> bool {
+    return c == 32 ||
+           (c >= 9 && c <= 13) ||
+           c == 133 ||
+           c == 160 ||
+           c == 5760 ||
+           (c >= 8192 && c <= 8202) ||
+           c == 8232 ||
+           c == 8233 ||
+           c == 8239 ||
+           c == 8287 ||
+           c == 12288;
+}
+
+/// Punctuation or a symbol. The blocks that are mostly letters count as
+/// letters.
+fn is_sign(int c) -> bool {
+    if c < 128 {
+        return is_mark(c as byte);
+    }
+    if c < 192 {
+        // ª º are letters; ² ³ ¹ ¼ ½ ¾ are numbers, µ a letter.
+        return c > 160 &&
+               c != 170 &&
+               c != 173 &&
+               c != 178 &&
+               c != 179 &&
+               c != 181 &&
+               !(c >= 185 && c <= 190 && c != 187);
+    }
+    return c == 215 ||
+           c == 247 ||
+           (c >= 8208 && c <= 8286 && !is_white(c)) ||
+           (c >= 8352 && c <= 8399) ||
+           (c >= 8592 && c <= 9311) ||
+           (c >= 9472 && c <= 10101) ||
+           (c >= 10132 && c <= 11263) ||
+           (c >= 11776 && c <= 11903) ||
+           (c >= 12289 && c <= 12292) ||
+           (c >= 12296 && c <= 12320) ||
+           c == 12336 ||
+           (c >= 65040 && c <= 65131) ||
+           (c >= 65281 && c <= 65295) ||
+           (c >= 65306 && c <= 65312) ||
+           (c >= 65339 && c <= 65344) ||
+           (c >= 65371 && c <= 65381) ||
+           (c >= 126976 && c <= 129791);
+}

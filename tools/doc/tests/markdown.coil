@@ -1,0 +1,451 @@
+// What Markdown becomes: HTML, man pages and terminal text.
+use markdown::ansi::Style;
+use markdown::ansi::to_ansi;
+use markdown::code::highlight;
+use markdown::html::to_html;
+use markdown::roff::to_roff;
+use markdown::text::anchor;
+use markdown::text::first_sentence;
+use markdown::text::plain;
+use markdown::text::prepare;
+use markdown::text::unlink;
+use tests::assert;
+
+/// Texts, each with what `f` makes of it.
+fn each(Vec<(string, string)> list, fn(string) -> string f) -> Result<unit, string> {
+    for (md, want) in list {
+        let got = f(md);
+        assert!(got == want, md + "\n gives\n" + got + "\n not\n" + want);
+    }
+}
+
+fn html(Vec<(string, string)> list) -> Result<unit, string> {
+    each(list, fn (string s) => to_html(s))?;
+}
+
+fn roff(Vec<(string, string)> list) -> Result<unit, string> {
+    each(list, fn (string s) => to_roff(s))?;
+}
+
+fn plain_text(Vec<(string, string)> list) -> Result<unit, string> {
+    each(list, fn (string s) => to_ansi(s, new Style(false, 80)))?;
+}
+
+fn coloured(Vec<(string, string)> list) -> Result<unit, string> {
+    each(list, fn (string s) => to_ansi(s, new Style(true, 80)))?;
+}
+
+fn lit(Vec<(string, string)> list) -> Result<unit, string> {
+    each(list, fn (string s) => highlight(s))?;
+}
+
+fn first(Vec<(string, string)> list) -> Result<unit, string> {
+    each(list, fn (string s) => first_sentence(s))?;
+}
+
+fn plainly(Vec<(string, string)> list) -> Result<unit, string> {
+    each(list, fn (string s) => plain(s))?;
+}
+
+fn without_links(Vec<(string, string)> list) -> Result<unit, string> {
+    each(list, fn (string s) => unlink(s))?;
+}
+
+fn anchors(Vec<(string, string)> list) -> Result<unit, string> {
+    each(list, fn (string s) => anchor(s))?;
+}
+
+test("paragraphs") {
+    html(
+        [
+            ("one\ntwo\n\nthree", "<p>one\ntwo</p>\n<p>three</p>\n"),
+            (
+                "  led by spaces\n  and here  \nbroken",
+                "<p>led by spaces\nand here<br />\nbroken</p>\n",
+            ),
+            ("a\\\nb", "<p>a<br />\nb</p>\n"),
+            ("\n\n\n", ""),
+            ("a   \n   b", "<p>a<br />\nb</p>\n"),
+        ],
+    )?;
+}
+
+test("headings") {
+    html(
+        [
+            (
+                "# One\n## Two ##\n###### Six",
+                "<h1 id=\"one\"><a class=\"anchor\" href=\"#one\">One</a></h1>\n<h2 id=\"two\"><a class=\"anchor\" href=\"#two\">Two</a></h2>\n<h6 id=\"six\"><a class=\"anchor\" href=\"#six\">Six</a></h6>\n",
+            ),
+            (
+                "####### seven\n#none\n#",
+                "<p>####### seven\n#none</p>\n<h1 id=\"\"><a class=\"anchor\" href=\"#\"></a></h1>\n",
+            ),
+            (
+                "Under\n===\n\nAnd\n---",
+                "<h1 id=\"under\"><a class=\"anchor\" href=\"#under\">Under</a></h1>\n<h2 id=\"and\"><a class=\"anchor\" href=\"#and\">And</a></h2>\n",
+            ),
+            (
+                "### `code` & more",
+                "<h3 id=\"code-more\"><a class=\"anchor\" href=\"#code-more\"><code>code</code> &amp; more</a></h3>\n",
+            ),
+            (
+                "## Same\n## Same",
+                "<h2 id=\"same\"><a class=\"anchor\" href=\"#same\">Same</a></h2>\n<h2 id=\"same\"><a class=\"anchor\" href=\"#same\">Same</a></h2>\n",
+            ),
+            (
+                "## Named {#here}\n\n## Also {#there .big} ##",
+                "<h2 id=\"here\"><a class=\"anchor\" href=\"#here\">Named</a></h2>\n<h2 id=\"there\"><a class=\"anchor\" href=\"#there\">Also</a></h2>\n",
+            ),
+        ],
+    )?;
+}
+
+test("rules") {
+    html(
+        [
+            ("a\n\n***\n- - -\n___", "<p>a</p>\n<hr />\n<hr />\n<hr />\n"),
+            ("--", "<p>--</p>\n"),
+            ("    ---", "<pre class=\"code\" data-lang=\"coil\"><code>---\n</code></pre>\n"),
+        ],
+    )?;
+}
+
+test("emphasis") {
+    html(
+        [
+            (
+                "*a* _b_ **c** __d__ ***e***",
+                "<p><em>a</em> <em>b</em> <strong>c</strong> <strong>d</strong> <em><strong>e</strong></em></p>\n",
+            ),
+            ("a*b*c a_b_c", "<p>a<em>b</em>c a_b_c</p>\n"),
+            ("**a *b* c**", "<p><strong>a <em>b</em> c</strong></p>\n"),
+            ("*a **b***", "<p><em>a <strong>b</strong></em></p>\n"),
+            ("* a *", "<ul>\n<li>a *</li>\n</ul>\n"),
+            ("**open", "<p>**open</p>\n"),
+            ("*a_b*_", "<p><em>a_b</em>_</p>\n"),
+            ("2 * 3 * 4", "<p>2 * 3 * 4</p>\n"),
+            ("~~gone~~ ~one~ a~b", "<p><del>gone</del> <del>one</del> a~b</p>\n"),
+        ],
+    )?;
+}
+
+test("code in a line") {
+    html(
+        [
+            ("`a` ``b ` c`` ` `` `", "<p><code>a</code> <code>b ` c</code> <code>``</code></p>\n"),
+            ("`a  b\nc`", "<p><code>a  b c</code></p>\n"),
+            ("`<b> & \\`", "<p><code>&lt;b&gt; &amp; \\</code></p>\n"),
+            ("`open *x*", "<p>`open <em>x</em></p>\n"),
+            ("``a``b`", "<p><code>a</code>b`</p>\n"),
+        ],
+    )?;
+}
+
+test("fences") {
+    html(
+        [
+            (
+                "```\na\n  b\n```",
+                "<pre class=\"code\" data-lang=\"coil\"><code>a\n  b\n</code></pre>\n",
+            ),
+            (
+                "```coil,no_run\nlet a = 1;\n```",
+                "<pre class=\"code\" data-lang=\"coil\"><code><span class=\"tok-kw\">let</span> a = <span class=\"tok-num\">1</span>;\n</code></pre>\n",
+            ),
+            ("~~~\n```\n~~~", "<pre class=\"code\" data-lang=\"coil\"><code>```\n</code></pre>\n"),
+            (
+                "```rust\nfn main() {}",
+                "<pre class=\"code\" data-lang=\"rust\"><code>fn main() {}\n</code></pre>\n",
+            ),
+            (
+                "  ```\n  in\n   more\n  ```",
+                "<pre class=\"code\" data-lang=\"coil\"><code><span class=\"tok-kw\">in</span>\n more\n</code></pre>\n",
+            ),
+            (
+                "text\n```\nright after\n```\nmore",
+                "<p>text</p>\n<pre class=\"code\" data-lang=\"coil\"><code>right after\n</code></pre>\n<p>more</p>\n",
+            ),
+            ("````\n```\n````", "<pre class=\"code\" data-lang=\"coil\"><code>```\n</code></pre>\n"),
+            ("```\n\n\n```", "<pre class=\"code\" data-lang=\"coil\"><code>\n\n</code></pre>\n"),
+        ],
+    )?;
+}
+
+test("indented code") {
+    html(
+        [
+            (
+                "    a\n      b\n\n    c",
+                "<pre class=\"code\" data-lang=\"coil\"><code>a\n  b\n\nc\n</code></pre>\n",
+            ),
+            ("a\n    b", "<p>a\nb</p>\n"),
+            (
+                "- x\n\n      code",
+                "<ul>\n<li>\n<p>x</p>\n<pre class=\"code\" data-lang=\"coil\"><code>code\n</code></pre>\n</li>\n</ul>\n",
+            ),
+        ],
+    )?;
+}
+
+test("quotes") {
+    html(
+        [
+            (
+                "> a\n> b\nlazy\n\nout",
+                "<blockquote>\n<p>a\nb\nlazy</p>\n</blockquote>\n<p>out</p>\n",
+            ),
+            (
+                "> # h\n> - x\n>\n> > deep",
+                "<blockquote>\n<h1 id=\"h\"><a class=\"anchor\" href=\"#h\">h</a></h1>\n<ul>\n<li>x</li>\n</ul>\n<blockquote>\n<p>deep</p>\n</blockquote>\n</blockquote>\n",
+            ),
+            (
+                "> ```\n> a\n\nb",
+                "<blockquote>\n<pre class=\"code\" data-lang=\"coil\"><code>a\n</code></pre>\n</blockquote>\n<p>b</p>\n",
+            ),
+        ],
+    )?;
+}
+
+test("lists") {
+    html(
+        [
+            ("- a\n- b\n\nend", "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n<p>end</p>\n"),
+            ("1. a\n2. b", "<ol>\n<li>a</li>\n<li>b</li>\n</ol>\n"),
+            ("3) c\n4) d", "<ol start=\"3\">\n<li>c</li>\n<li>d</li>\n</ol>\n"),
+            ("- a\n\n- b", "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ul>\n"),
+            (
+                "- a\n  - b\n    - c\n- d",
+                "<ul>\n<li>a\n<ul>\n<li>b\n<ul>\n<li>c</li>\n</ul>\n</li>\n</ul>\n</li>\n<li>d</li>\n</ul>\n",
+            ),
+            ("* a\n+ b", "<ul>\n<li>a</li>\n</ul>\n<ul>\n<li>b</li>\n</ul>\n"),
+            (
+                "- a\n\n  more\n- b\n  ```\n  x\n  ```",
+                "<ul>\n<li>\n<p>a</p>\n<p>more</p>\n</li>\n<li>\n<p>b</p>\n<pre class=\"code\" data-lang=\"coil\"><code>x\n</code></pre>\n</li>\n</ul>\n",
+            ),
+            ("para\n- item", "<p>para</p>\n<ul>\n<li>item</li>\n</ul>\n"),
+            ("para\n2. not\n\n1. yes", "<p>para\n2. not</p>\n<ol>\n<li>yes</li>\n</ol>\n"),
+            ("-\n- b", "<ul>\n<li></li>\n<li>b</li>\n</ul>\n"),
+            ("10. ten\n    more", "<ol start=\"10\">\n<li>ten\nmore</li>\n</ol>\n"),
+            ("- [ ] a\n- [x] b", "<ul>\n<li>[ ] a</li>\n<li>[x] b</li>\n</ul>\n"),
+        ],
+    )?;
+}
+
+test("links") {
+    html(
+        [
+            (
+                "[a](http://x.y/z) [b](u \"t & t\") [c](<a b>)",
+                "<p><a href=\"http://x.y/z\">a</a> <a href=\"u\" title=\"t &amp; t\">b</a> <a href=\"a%20b\">c</a></p>\n",
+            ),
+            ("[*a* `b`](u)", "<p><a href=\"u\"><em>a</em> <code>b</code></a></p>\n"),
+            (
+                "[a][r] [r] [R][] [no]\n\n[r]: /url 'title'",
+                "<p><a href=\"/url\" title=\"title\">a</a> <a href=\"/url\" title=\"title\">r</a> <a href=\"/url\" title=\"title\">R</a> [no]</p>\n",
+            ),
+            ("![pic](a.png \"t\")", "<p><img src=\"a.png\" alt=\"pic\" title=\"t\" /></p>\n"),
+            ("[a](b(c)d) [a](b", "<p><a href=\"b(c)d\">a</a> [a](b</p>\n"),
+            (
+                "<http://x.y?a=b&c> <me@x.y>",
+                "<p><a href=\"http://x.y?a=b&amp;c\">http://x.y?a=b&amp;c</a> <a href=\"mailto:me@x.y\">me@x.y</a></p>\n",
+            ),
+            ("[a [b](c)](d)", "<p>[a <a href=\"c\">b</a>](d)</p>\n"),
+            (
+                "[a]\n\n[a]: <x y>\n\"two\nlines\"",
+                "<p><a href=\"x%20y\" title=\"two\nlines\">a</a></p>\n",
+            ),
+            ("[a](\\)b) [b](a%20b c)", "<p><a href=\")b\">a</a> [b](a%20b c)</p>\n"),
+            ("[ü](/ä?ö)", "<p><a href=\"/%C3%A4?%C3%B6\">ü</a></p>\n"),
+        ],
+    )?;
+}
+
+test("HTML in Markdown") {
+    html(
+        [
+            ("<div>\n*raw*\n</div>\n\n*not*", "<div>\n*raw*\n</div>\n<p><em>not</em></p>\n"),
+            ("a <b>c</b> <br/> <i x='1'>", "<p>a <b>c</b> <br/> <i x='1'></p>\n"),
+            ("<!-- c\n\n d -->\nx", "<!-- c\n\n d -->\n<p>x</p>\n"),
+            ("1 < 2 > 1 <3>", "<p>1 &lt; 2 &gt; 1 &lt;3&gt;</p>\n"),
+            ("<script>\na\n\nb\n</script>", "<script>\na\n\nb\n</script>\n"),
+        ],
+    )?;
+}
+
+test("signs and entities") {
+    html(
+        [
+            (
+                "a & b &amp; &lt; &copy; &#65; &#x42; &nope; &",
+                "<p>a &amp; b &amp; &lt; © A B &amp;nope; &amp;</p>\n",
+            ),
+            ("\\* \\# \\a \\\\", "<p>* # \\a \\</p>\n"),
+            ("\"q\" 'q'", "<p>\"q\" 'q'</p>\n"),
+            ("&quot;&gt;", "<p>\"&gt;</p>\n"),
+        ],
+    )?;
+}
+
+test("tables") {
+    html(
+        [
+            (
+                "| a | b |\n|---|:-:|\n| 1 | `x\\|y` |\n| 2 |",
+                "<table><thead><tr><th>a</th><th style=\"text-align: center\">b</th></tr></thead><tbody>\n<tr><td>1</td><td style=\"text-align: center\"><code>x|y</code></td></tr>\n<tr><td>2</td><td style=\"text-align: center\"></td></tr>\n</tbody></table>\n",
+            ),
+            (
+                "a | b\n--|--:\n1 | 2 | 3\n\nend",
+                "<table><thead><tr><th>a</th><th style=\"text-align: right\">b</th></tr></thead><tbody>\n<tr><td>1</td><td style=\"text-align: right\">2</td></tr>\n</tbody></table>\n<p>end</p>\n",
+            ),
+            (
+                "| a |\n|---|\n| *b* & <c> |\ntext",
+                "<table><thead><tr><th>a</th></tr></thead><tbody>\n<tr><td><em>b</em> &amp; <c></td></tr>\n<tr><td>text</td></tr>\n</tbody></table>\n",
+            ),
+            ("| a | b |\n|---|\n", "<p>| a | b |\n|---|</p>\n"),
+            (
+                "x\n| a | b |\n|:--|---|\n| 1 | 2 |",
+                "<p>x</p>\n<table><thead><tr><th style=\"text-align: left\">a</th><th>b</th></tr></thead><tbody>\n<tr><td style=\"text-align: left\">1</td><td>2</td></tr>\n</tbody></table>\n",
+            ),
+        ],
+    )?;
+}
+
+test("footnotes") {
+    html(
+        [
+            (
+                "a[^1] b[^n] c[^1]\n\n[^1]: one\n\n[^n]: two *x*\n    more",
+                "<p>a<sup class=\"footnote-reference\"><a href=\"#1\">1</a></sup> b<sup class=\"footnote-reference\"><a href=\"#n\">2</a></sup> c<sup class=\"footnote-reference\"><a href=\"#1\">1</a></sup></p>\n<div class=\"footnote-definition\" id=\"1\"><sup class=\"footnote-definition-label\">1</sup>\n<p>one</p>\n</div>\n<div class=\"footnote-definition\" id=\"n\"><sup class=\"footnote-definition-label\">2</sup>\n<p>two <em>x</em>\nmore</p>\n</div>\n",
+            ),
+            ("a[^none]", "<p>a[^none]</p>\n"),
+        ],
+    )?;
+}
+
+test("a man page's text") {
+    roff(
+        [
+            (
+                "Para with `code` and *em* and **strong**.\n\n## Examples\n\n```coil\nlet a = 1;\n```\n\n- one\n- two",
+                ".PP\nPara with \\fBcode\\fR and \\fIem\\fR and \\fBstrong\\fR.\n.SS Examples\n.PP\n.RS 4\n.EX\nlet a = 1;\n.EE\n.RE\n.IP \\(bu 2\none\n.IP \\(bu 2\ntwo\n",
+            ),
+            ("1. a\n2. b\n\n> quote", ".IP \\(bu 2\na\n.IP \\(bu 2\nb\n.PP\nquote\n"),
+            ("A - b \\\\ c\n.start\n'quote", ".PP\nA \\- b \\e c .start 'quote\n"),
+            ("| a | b |\n|---|---|\n| 1 | 2 |", ".IP\na \\(em b\n.IP\n1 \\(em 2\n"),
+            ("[x](http://e) ![i](p.png)\n\n---", ".PP\nx i\n"),
+            ("- a\n  - b\n\n      code\n", ".IP \\(bu 2\na\n.IP \\(bu 2\nb\ncode\n"),
+        ],
+    )?;
+}
+
+test("a terminal's text") {
+    plain_text(
+        [
+            (
+                "# Title\n\nPara with `code`, *em* and **strong**, and [a link](http://e).\n\n## Examples\n\n```coil\nlet a = 1; // x\n```\n\n- one\n- two\n  - three\n\n1. first\n2. second",
+                "Title\n\nPara with `code`, em and strong, and a link.\n\nExamples\n\n    let a = 1; // x\n\n  • one\n    • two\n      • three\n\n  • first\n  • second\n",
+            ),
+            ("> quoted\n> text", "quoted text\n"),
+            (
+                "| name | what |\n|---|---|\n| `a` | the first |\n| `bcd` | x |",
+                "  name   what\n  `a`    the first\n  `bcd`  x\n",
+            ),
+            (
+                "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word ",
+                "word word word word word word word word word word word word word word word word\nword word word word word word word word word word word word word word word word\nword word word word word word word word\n",
+            ),
+        ],
+    )?;
+}
+
+test("colours") {
+    coloured(
+        [
+            (
+                "# T\n\n`a` *b* **c** [d](u)\n\n```coil\nlet a: int = 1; // x\n```",
+                "[1;4mT[0m\n\n[36ma[0m [3mb[0m [1mc[0m d\n\n    [35mlet[0m a: [36mint[0m = [33m1[0m; [2m// x[0m\n",
+            ),
+        ],
+    )?;
+}
+
+test("coil in HTML") {
+    lit(
+        [
+            (
+                "let x: int = 1; // hi\nprintln!(\"s\\n\");",
+                "<span class=\"tok-kw\">let</span> x: <span class=\"tok-ty\">int</span> = <span class=\"tok-num\">1</span>; <span class=\"tok-com\">// hi</span>\n<span class=\"tok-mac\">println!</span>(<span class=\"tok-str\">&quot;s\\n&quot;</span>);",
+            ),
+            (
+                "fn f<T: Show>(T a) -> Option<T> { return Option::Some(a); }",
+                "<span class=\"tok-kw\">fn</span> f&lt;<span class=\"tok-ty\">T</span>: <span class=\"tok-ty\">Show</span>&gt;(<span class=\"tok-ty\">T</span> a) -&gt; <span class=\"tok-ty\">Option</span>&lt;<span class=\"tok-ty\">T</span>&gt; { <span class=\"tok-kw\">return</span> <span class=\"tok-ty\">Option</span>::<span class=\"tok-ty\">Some</span>(a); }",
+            ),
+            (
+                "/// docs\n#[derive(Eq)]\nclass A { pub x: float }",
+                "<span class=\"tok-com\">/// docs</span>\n<span class=\"tok-attr\">#[derive(Eq)]</span>\n<span class=\"tok-kw\">class</span> <span class=\"tok-ty\">A</span> { <span class=\"tok-kw\">pub</span> x: <span class=\"tok-ty\">float</span> }",
+            ),
+            (
+                "'a' 0x1F 1_000 1.5e3 \"open",
+                "<span class=\"tok-str\">'a'</span> <span class=\"tok-num\">0x1F</span> <span class=\"tok-num\">1_000</span> <span class=\"tok-num\">1.5e3</span> <span class=\"tok-str\">&quot;open</span>",
+            ),
+            (
+                "b\"x\" r#\"y\"# a.b.c() <b>",
+                "b<span class=\"tok-str\">&quot;x&quot;</span> r#<span class=\"tok-str\">&quot;y&quot;</span># a.b.c() &lt;b&gt;",
+            ),
+        ],
+    )?;
+}
+
+test("the first sentence") {
+    first(
+        [
+            ("Calls `a.b()` first. Then more.", "Calls `a.b()` first."),
+            ("No stop", "No stop"),
+            ("e.g. this. That", "e.g."),
+            ("One! Two", "One!"),
+            ("Ends here.\nNext", "Ends here."),
+            ("A v1.2 thing. B", "A v1.2 thing."),
+        ],
+    )?;
+}
+
+test("text without Markdown") {
+    plainly(
+        [
+            ("A [`b`](x) and  `c`.", "A b and c."),
+            ("**a** *b* [c](d) ![e](f)", "**a** *b* c !e"),
+            ("a\nb `x`", "a b x"),
+        ],
+    )?;
+}
+
+test("text without links") {
+    without_links(
+        [("A [`b`](x) and [c](d(e)) `[f](g)`", "A `b` and c) `f`"), ("[a] (b)", "[a] (b)")],
+    )?;
+}
+
+test("anchors") {
+    anchors(
+        [
+            ("Some Heading", "some-heading"),
+            ("a::b `c` & d", "ab-c-d"),
+            ("  Two  Spaces ", "two-spaces"),
+            ("Größe 1.2", "größe-12"),
+        ],
+    )?;
+}
+
+test("docs are made ready: links, fences and hidden lines") {
+    let md = "See [`Vec`](item:lang/prelude::Vec) and [`x`](item:nope).\n```no_run\n# use a::b;\nb();\n```";
+    let out = prepare(
+        md,
+        fn (string id) => if id == "lang/prelude::Vec" {
+            Option::Some("/r/Vec")
+        } else {
+            Option::None
+        },
+    );
+    assert!(out == "See [`Vec`](/r/Vec) and `x`.\n```coil\nuse a::b;\nb();\n```", out);
+}

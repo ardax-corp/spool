@@ -20,6 +20,10 @@ They are moving from Rust to Coil, one after the other, the formatter first:
   lays code out as the Rust one does, but for what
   [docs/fmt.md](docs/fmt.md#the-formatter-in-coil) lists. Releases still hold
   the Rust one.
+- [`doc/`](doc): `coil-doc` in Coil. It writes the same pages;
+  [docs/coil-doc.md](docs/coil-doc.md#the-generator-in-coil) lists the
+  differences. Its `themes/` are a copy of `coil-doc/themes`: change both.
+  Releases still hold the Rust one.
 
 The others are Rust and read Coil with the `parser` crate of
 [coil-lang](https://github.com/ardax-corp/coil-lang), a git dependency on its
@@ -45,6 +49,8 @@ spool test
 spool build                     # target/coil-fmt
 target/coil-fmt --fix --check main.coil src tests tools
 ```
+
+`tools/doc` is built and tested the same way.
 
 **Syntax that is new in coil-lang.** `edge` release builds take coil-lang's
 newest parser and compiler and fall back to the locked revision when that does

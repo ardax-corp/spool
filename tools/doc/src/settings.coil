@@ -1,0 +1,154 @@
+// Reading TOML files whose keys are all known: a key that is not, or a value
+// of another type, is an error that names it.
+use collections::vec::VecEq;
+use string::format;
+use template::value::{Object, Value};
+use text::Joined;
+use texts::split_at_all;
+use toml::{Toml, TomlValue};
+
+/// A table of a file.
+class Table {
+    /// The file and the table, for errors.
+    pub place: string,
+    pub value: TomlValue,
+}
+
+fn parse_toml(string text, string file) -> Result<Table, string> {
+    return match Toml::v1().decode_str(text) {
+        Result::Ok(v) => new Table(file, v),
+        Result::Err(e) => raise format("%s: %v", file, e),
+    };
+}
+
+impl Table {
+    /// No other keys than these, which stand between spaces.
+    pub fn only(string names) -> Result<(), string> {
+        let known = split_at_all(names, " ");
+        for i in 0..self.value.table_len() {
+            let key = self.value.key_at(i);
+            if !known.contains(key) {
+                raise format("%s: unknown key `%s` (known: %s)", self.place, key, known.join(", "));
+            }
+        }
+    }
+
+    fn wrong(string key, string what) -> string {
+        return format("%s: `%s` is not %s", self.place, key, what);
+    }
+
+    fn place_of(string key) -> string {
+        return self.place + ": [" + key + "]";
+    }
+
+    pub fn text(string key) -> Result<Option<string>, string> {
+        if !self.value.has(key) {
+            return Option::None;
+        }
+        let v = self.value.get(key);
+        if !v.is_string() {
+            raise self.wrong(key, "a string");
+        }
+        return Option::Some(v.s);
+    }
+
+    pub fn flag(string key) -> Result<Option<bool>, string> {
+        if !self.value.has(key) {
+            return Option::None;
+        }
+        let v = self.value.get(key);
+        if !v.is_bool() {
+            raise self.wrong(key, "true or false");
+        }
+        return Option::Some(v.flag);
+    }
+
+    /// A list of strings, empty if it is not there.
+    pub fn list(string key) -> Result<Vec<string>, string> {
+        let out: Vec<string> = Vec::new();
+        if !self.value.has(key) {
+            return out;
+        }
+        let v = self.value.get(key);
+        if !v.is_array() {
+            raise self.wrong(key, "a list of strings");
+        }
+        for i in 0..v.array_len() {
+            let x = v.child(i);
+            if !x.is_string() {
+                raise self.wrong(key, "a list of strings");
+            }
+            out.push(x.s);
+        }
+        return out;
+    }
+
+    /// A table in this one, empty if it is not there.
+    pub fn table(string key) -> Result<Table, string> {
+        if !self.value.has(key) {
+            return new Table(self.place_of(key), TomlValue::empty_table());
+        }
+        let v = self.value.get(key);
+        if !v.is_table() {
+            raise self.wrong(key, "a table");
+        }
+        return new Table(self.place_of(key), v);
+    }
+
+    /// The tables of `[[key]]`.
+    pub fn tables(string key) -> Result<Vec<Table>, string> {
+        let out: Vec<Table> = Vec::new();
+        if !self.value.has(key) {
+            return out;
+        }
+        let v = self.value.get(key);
+        if !v.is_array() {
+            raise self.wrong(key, "a list of tables");
+        }
+        for i in 0..v.array_len() {
+            if !v.child(i).is_table() {
+                raise self.wrong(key, "a list of tables");
+            }
+            out.push(new Table(self.place_of(key), v.child(i)));
+        }
+        return out;
+    }
+
+    /// Its values, for a template.
+    pub fn object() -> Object {
+        return to_object(self.value);
+    }
+}
+
+/// The keys in order, as templates run through them.
+fn to_object(TomlValue v) -> Object {
+    let o = Object::new();
+    for i in 0..v.table_len() {
+        o.set(v.key_at(i), to_value(v.child(i)));
+    }
+    let out = Object::new();
+    for i in o.sorted() {
+        out.add(o.name_at(i), o.value_at(i));
+    }
+    return out;
+}
+
+fn to_value(TomlValue v) -> Value {
+    return if v.is_bool() {
+        Value::Bool(v.flag)
+    } else if v.is_int() {
+        Value::Int(v.i)
+    } else if v.is_float() {
+        Value::Float(v.f)
+    } else if v.is_array() {
+        let out: Vec<Value> = Vec::new();
+        for i in 0..v.array_len() {
+            out.push(to_value(v.child(i)));
+        }
+        Value::List(out)
+    } else if v.is_table() {
+        Value::Map(to_object(v))
+    } else {
+        Value::Str(v.s)
+    };
+}

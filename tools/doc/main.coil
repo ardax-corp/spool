@@ -1,0 +1,11 @@
+// `coil-doc`: documentation from `///` comments.
+use command::run;
+use env::{args, exit};
+
+fn main() {
+    let words = args().unwrap_or(Vec::new());
+    if words.len() > 0 {
+        words.remove(0);
+    }
+    exit(run(words));
+}

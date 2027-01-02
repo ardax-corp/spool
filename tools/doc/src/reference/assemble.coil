@@ -1,0 +1,643 @@
+// Libraries as one documentation set: ids, pages, links between items (in a
+// library and to the ones it depends on), the types of each trait.
+use collections::map::HashMap;
+use collections::vec::VecEq;
+use conv::int_to_hex;
+use markdown::scan::char_at;
+use reference::docs::docs;
+use reference::docs::link;
+use reference::extract::Decl;
+use reference::library::Built;
+use reference::library::BuiltModule;
+use reference::library::has_page;
+use reference::library::is_visible;
+use reference::model::DocSet;
+use reference::model::Entry;
+use reference::model::Implementor;
+use reference::model::Library;
+use reference::model::Module;
+use reference::model::Origin;
+use reference::model::Overload;
+use reference::model::Param;
+use reference::model::Reexport;
+use reference::model::Source;
+use reference::model::TraitImpl;
+use text::{Searchable, Text, find_at};
+use texts::{cut, is_digit, is_letter, is_word, starts_at, swap, tail};
+
+/// The version in `coil.toml`.
+const VERSION = "0.2.0";
+
+fn is_type(string kind) -> bool {
+    return " class enum trait type primitive ".contains(" " + kind + " ");
+}
+
+/// A name as part of a file name: another sign than a letter, a digit or `_`
+/// is `_` and its number.
+fn file_name(string name) -> string {
+    let out = "";
+    let i = 0;
+    while i < name.len() {
+        let c = char_at(name, i);
+        out += if is_word(name[i]) {
+            cut(name, i, i + 1)
+        } else {
+            "_" + int_to_hex(c)
+        };
+        i += 1;
+        while i < name.len() && ((name[i] as int) & 192) == 128 {
+            i += 1;
+        }
+    }
+    return out;
+}
+
+// ---- names ----
+/// What the code in docs may name in one library.
+class Index {
+    /// Names and paths, each with the id of what it names.
+    pub names: HashMap<string, string>,
+    pub deps: Vec<string>,
+    pub prefixes: Vec<(string, string)>,
+    pub modules: Vec<string>,
+}
+
+impl Index {
+    /// Add a name, unless it names something already.
+    pub fn put(string name, string id) {
+        if !self.names.contains(name) {
+            self.names.insert(name, id);
+        }
+    }
+
+    pub fn add_module(string path, string id) {
+        self.put(path, id);
+    }
+
+    /// An item of a module; `auto` if it needs no `use`.
+    pub fn add_item(string module, string kind, string name, string id, bool auto) {
+        self.put(module + "::" + name, id);
+        if auto {
+            self.put(name, id);
+        }
+        if kind == "macro" {
+            self.put(module + "::" + name + "!", id);
+            if auto {
+                self.put(name + "!", id);
+            }
+        }
+    }
+
+    pub fn add_member(string module, string owner, string kind, string name, string id, bool auto) {
+        if kind == "field" || kind == "associated type" {
+            return;
+        }
+        for sign in ["::", "."] {
+            self.put(module + "::" + owner + sign + name, id);
+            if auto {
+                self.put(owner + sign + name, id);
+            }
+        }
+    }
+
+    pub fn get(string name) -> Option<string> {
+        return self.names.get(name);
+    }
+
+    /// The library that `prefix` names.
+    pub fn dependency(string prefix) -> Option<string> {
+        for (name, key) in self.prefixes {
+            if name == prefix {
+                return Option::Some(key);
+            }
+        }
+        return Option::None;
+    }
+
+    /// Whether the library is reached through a prefix alone.
+    pub fn is_prefixed(string key) -> bool {
+        for (_, k) in self.prefixes {
+            if k == key {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+/// Where a name is written, and so what it means.
+class Scope {
+    pub library: string,
+    pub module: string,
+    /// The type whose page it is on.
+    pub ty: Option<string>,
+    /// The page itself: a name for it makes no link.
+    pub this: string,
+    /// The parameters: they name nothing else.
+    pub params: Vec<string>,
+}
+
+/// What every name means, for all libraries.
+shared class Resolver {
+    pub libraries: HashMap<string, Index>,
+}
+
+impl Resolver {
+    /// What the names of a finished set mean.
+    pub static fn of(DocSet set) -> Resolver {
+        let r = new Resolver(HashMap::new());
+        for l in set.libraries {
+            let paths: Vec<string> = Vec::new();
+            for m in l.modules {
+                paths.push(m.path);
+            }
+            let x = new Index(HashMap::new(), l.deps, l.prefixes, paths);
+            for m in l.modules {
+                if is_types(m.path, m.origin) {
+                    for it in m.items {
+                        x.put(it.name, it.id);
+                    }
+                }
+            }
+            for m in l.modules {
+                if m.path == "keywords" {
+                    continue;
+                }
+                if m.has_page {
+                    x.add_module(m.path, l.key + "/" + m.path);
+                }
+                for it in m.items {
+                    x.add_item(m.path, it.kind, it.name, it.id, m.auto);
+                    for k in it.members {
+                        x.add_member(m.path, it.name, k.kind, k.name, k.id, m.auto);
+                    }
+                }
+            }
+            r.libraries.insert(l.key, x);
+        }
+        return r;
+    }
+
+    /// What the names of read libraries mean.
+    pub static fn of_built(Vec<Built> libraries) -> Resolver {
+        let r = new Resolver(HashMap::new());
+        for l in libraries {
+            let key = l.spec.key;
+            let paths: Vec<string> = Vec::new();
+            for m in l.modules {
+                paths.push(m.path);
+            }
+            let x = new Index(HashMap::new(), l.spec.deps, l.spec.prefixes, paths);
+            // A primitive type goes before a module of its name (`string`).
+            for m in l.modules {
+                if is_types(m.path, m.origin) {
+                    for d in m.items {
+                        x.put(d.name, key + "/types::" + d.name);
+                    }
+                }
+            }
+            for m in l.modules {
+                if m.path == "keywords" {
+                    continue;
+                }
+                if has_page(l.modules, m.path) {
+                    x.add_module(m.path, key + "/" + m.path);
+                }
+                for d in m.items {
+                    let id = key + "/" + m.path + "::" + d.name;
+                    x.add_item(m.path, d.kind, d.name, id, m.auto);
+                    for k in d.members {
+                        if is_visible(d, k) {
+                            x.add_member(
+                                m.path,
+                                d.name,
+                                k.kind,
+                                k.name,
+                                id + "::" + k.name,
+                                m.auto,
+                            );
+                        }
+                    }
+                }
+            }
+            r.libraries.insert(key, x);
+        }
+        return r;
+    }
+
+    /// The id of what `code` names.
+    pub fn resolve(string code, Scope scope) -> Option<string> {
+        if scope.params.contains(code) {
+            return Option::None;
+        }
+        let c = without_generics(
+            if code.ends_with("()") {
+                cut(code, 0, code.len() - 2)
+            } else {
+                code
+            },
+        );
+        if !is_name(c) {
+            return Option::None;
+        }
+        let here = self.libraries.get(scope.library)?;
+        let first = find_at(c, "::", 0);
+        let head = if first < 0 {
+            c
+        } else {
+            cut(c, 0, first)
+        };
+        if first >= 0 {
+            if let Option::Some(key) = here.dependency(head) {
+                // `stdlib::io` where `stdlib` is a prefix is in that library.
+                return match self.libraries.get(key) {
+                    Option::Some(x) => match x.get(tail(c, first + 2)) {
+                        Option::Some(id) => if id == scope.this {
+                            Option::None
+                        } else {
+                            Option::Some(id)
+                        },
+                        Option::None => Option::None,
+                    },
+                    Option::None => Option::None,
+                };
+            }
+        }
+        let places: Vec<Index> = [here];
+        for d in here.deps {
+            if !here.is_prefixed(d) {
+                if let Option::Some(x) = self.libraries.get(d) {
+                    places.push(x);
+                }
+            }
+        }
+        let tries: Vec<string> = Vec::new();
+        if let Option::Some(ty) = scope.ty {
+            tries.push(scope.module + "::" + ty + "::" + c);
+            tries.push(scope.module + "::" + ty + "." + c);
+        }
+        tries.push(scope.module + "::" + c);
+        tries.push(c);
+        for name in tries {
+            if let Option::Some(id) = lookup(places, name, scope.this) {
+                return Option::Some(id);
+            }
+        }
+        // From a module above: `fs::read_dir` in `io`.
+        for x in places {
+            for m in x.modules {
+                if m.ends_with("::" + head) {
+                    let above = cut(m, 0, m.len() - head.len());
+                    if let Option::Some(id) = lookup(places, above + c, scope.this) {
+                        return Option::Some(id);
+                    }
+                }
+            }
+        }
+        return Option::None;
+    }
+
+    /// The names of a scope.
+    pub fn names(Scope scope) -> fn(string) -> Option<string> {
+        let r = self;
+        return fn (string code) use (r, scope) => r.resolve(code, scope);
+    }
+}
+
+fn is_types(string path, Origin origin) -> bool {
+    return path == "types" &&
+           match origin {
+        Origin::Builtin => true,
+        default => false,
+    };
+}
+
+/// The id in the first library that has the name; none if that is `this`.
+fn lookup(Vec<Index> places, string name, string this) -> Option<string> {
+    for x in places {
+        if let Option::Some(id) = x.get(name) {
+            return if id == this {
+                Option::None
+            } else {
+                Option::Some(id)
+            };
+        }
+    }
+    return Option::None;
+}
+
+/// `a::b.c` or `m!`.
+fn is_name(string c) -> bool {
+    let end = c.len();
+    while end > 0 && c[end - 1] == 33 {
+        end -= 1;
+    }
+    if c == "" || is_digit(c[0]) || !is_word(c[0]) {
+        return false;
+    }
+    for i in 0..end {
+        if !is_word(c[i]) && c[i] != 58 && c[i] != 46 {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// `Vec<T>::push` as `Vec::push`.
+fn without_generics(string s) -> string {
+    if find_at(s, "<", 0) < 0 {
+        return s;
+    }
+    let out = "";
+    let depth = 0;
+    for i in 0..s.len() {
+        if s[i] == 60 {
+            depth += 1;
+        } else if s[i] == 62 && depth > 0 {
+            depth -= 1;
+        } else if depth == 0 {
+            out += cut(s, i, i + 1);
+        }
+    }
+    return out;
+}
+
+// ---- the set ----
+fn assemble(Vec<Built> built) -> DocSet {
+    let resolver = Resolver::of_built(built);
+    let out: Vec<Library> = Vec::new();
+    for l in built {
+        let maker = new Maker(l, resolver);
+        let modules: Vec<Module> = Vec::new();
+        for m in l.modules {
+            modules.push(maker.module(m));
+        }
+        let s = l.spec;
+        out.push(
+            new Library(
+                s.key,
+                s.name,
+                s.repo,
+                s.commit,
+                s.deps,
+                s.prefixes,
+                modules,
+                s.out,
+                s.base_url,
+                s.vars,
+                false,
+            ),
+        );
+    }
+    return new DocSet(VERSION, with_implementors(out));
+}
+
+/// Makes the parts of one library.
+class Maker {
+    library: Built,
+    resolver: Resolver,
+}
+
+impl Maker {
+    fn source(string file, int line) -> Source {
+        let s = self.library.spec;
+        let url = match s.source_url {
+            Option::Some(t) => Option::Some(
+                swap(
+                    swap(swap(t, "{commit}", s.commit ?? "main"), "{path}", file),
+                    "{line}",
+                    line.show(),
+                ),
+            ),
+            Option::None => Option::None,
+        };
+        return new Source(file, line, url);
+    }
+
+    fn scope(BuiltModule m, string this) -> Scope {
+        return new Scope(self.library.spec.key, m.path, Option::None, this, Vec::new());
+    }
+
+    pub fn module(BuiltModule m) -> Module {
+        let key = self.library.spec.key;
+        let all = self.library.modules;
+        let scope = self.scope(m, key + "/" + m.path);
+        let items: Vec<Entry> = Vec::new();
+        for d in m.items {
+            items.push(self.item(m, d));
+        }
+        let reexports: Vec<Reexport> = Vec::new();
+        for e in m.exports {
+            reexports
+                .push(
+                    new Reexport(e.name, e.path, self.resolver.resolve(e.path, self.scope(m, ""))),
+                );
+        }
+        let below: Vec<string> = Vec::new();
+        for other in all {
+            if starts_at(other.path, 0, m.path + "::") &&
+               find_at(other.path, "::", m.path.len() + 2) < 0 &&
+               has_page(all, other.path) {
+                below.push(other.path);
+            }
+        }
+        return new Module(
+            m.path,
+            m.origin,
+            m.auto,
+            m.title,
+            m.description,
+            docs(m.docs, self.resolver.names(scope)),
+            items,
+            reexports,
+            below,
+            has_page(all, m.path),
+            swap(m.path, "::", "/"),
+        );
+    }
+
+    /// The page of an item. A name that differs from that of a type only in
+    /// its case has its kind before it, for file systems that see no case.
+    fn page(BuiltModule m, Decl d) -> string {
+        let dir = swap(m.path, "::", "/") + "/";
+        if !is_type(d.kind) {
+            for other in m.items {
+                if is_type(other.kind) && other.name.to_lower() == d.name.to_lower() {
+                    return dir + d.kind + "." + file_name(d.name);
+                }
+            }
+        }
+        return dir + file_name(d.name);
+    }
+
+    fn item(BuiltModule m, Decl d) -> Entry {
+        let page = self.page(m, d);
+        let id = self.library.spec.key + "/" + m.path + "::" + d.name;
+        let scope = self.scope(m, id);
+        if is_type(d.kind) {
+            scope.ty = Option::Some(d.name);
+        }
+        let out = self.entry(m, d, id, scope);
+        out.page = page;
+        for k in d.members {
+            if is_visible(d, k) {
+                out.members.push(self.member(m, d, k, out));
+            }
+        }
+        for o in d.overloads {
+            let s = scope;
+            s.params = param_names(o);
+            let names = self.resolver.names(s);
+            out
+                .overloads
+                .push(
+                    new Overload(
+                        o.signature,
+                        linked_params(o.params, names),
+                        o.returns,
+                        o.clauses,
+                        docs(o.docs, names),
+                        self.source(o.file, o.line),
+                    ),
+                );
+        }
+        for t in d.trait_impls {
+            out
+                .trait_impls
+                .push(
+                    new TraitImpl(
+                        t.name,
+                        self.resolver.resolve(without_generics(t.name), self.scope(m, "")),
+                        t.target,
+                        t.derived,
+                        if t.derived {
+                            Option::None
+                        } else {
+                            Option::Some(self.source(t.file, t.line))
+                        },
+                    ),
+                );
+        }
+        if !m.auto && d.kind != "primitive" && d.kind != "keyword" {
+            out.import_line = Option::Some("use " + m.path + "::{" + d.name + "};");
+        }
+        return out;
+    }
+
+    fn member(BuiltModule m, Decl owner, Decl d, Entry of) -> Entry {
+        let id = of.id + "::" + d.name;
+        let prefix = if d.kind == "variant" || d.kind == "field" {
+            d.kind
+        } else if d.kind == "associated type" {
+            "type"
+        } else {
+            ""
+        };
+        let scope = self.scope(
+            m,
+            if prefix == "" {
+                id
+            } else {
+                of.id
+            },
+        );
+        scope.ty = Option::Some(owner.name);
+        let out = self.entry(m, d, id, scope);
+        out.parent = Option::Some(owner.name);
+        out.public = d.public;
+        if prefix == "" {
+            out.page = of.page + "/" + file_name(d.name);
+        } else {
+            out.page = of.page;
+            out.anchor = Option::Some(prefix + "-" + d.name.to_lower());
+        }
+        return out;
+    }
+
+    /// What items and members have in common.
+    fn entry(BuiltModule m, Decl d, string id, Scope scope) -> Entry {
+        scope.params = param_names(d);
+        let names = self.resolver.names(scope);
+        return new Entry(
+            id,
+            d.kind,
+            d.name,
+            m.path,
+            Option::None,
+            d.signature,
+            d.generics,
+            linked_params(d.params, names),
+            d.returns,
+            d.clauses,
+            d.invariants,
+            d.ty,
+            d.value,
+            true,
+            d.modifiers,
+            d.derives,
+            d.stub,
+            self.source(d.file, d.line),
+            docs(d.docs, names),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Option::None,
+            "",
+            Option::None,
+        );
+    }
+}
+
+fn param_names(Decl d) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    for p in d.params {
+        out.push(p.name);
+    }
+    return out;
+}
+
+fn linked_params(Vec<Param> list, fn(string) -> Option<string> names) -> Vec<Param> {
+    for i in 0..list.len() {
+        if let Option::Some(doc) = list[i].doc {
+            list[i].doc_linked = Option::Some(link(doc, names).text);
+        }
+    }
+    return list;
+}
+
+/// The libraries, with the types of each trait in it.
+fn with_implementors(Vec<Library> libraries) -> Vec<Library> {
+    let found: HashMap<string, Vec<Implementor>> = HashMap::new();
+    for l in libraries {
+        for m in l.modules {
+            for it in m.items {
+                // A type stands once in a trait, for its first `impl`.
+                let seen: Vec<string> = Vec::new();
+                for t in it.trait_impls {
+                    if let Option::Some(id) = t.id {
+                        if !seen.contains(id) {
+                            seen.push(id);
+                            let list = found.get(id) ?? Vec::new();
+                            list.push(new Implementor(t.target, Option::Some(it.id)));
+                            found.insert(id, list);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for l in 0..libraries.len() {
+        for m in 0..libraries[l].modules.len() {
+            for i in 0..libraries[l].modules[m].items.len() {
+                let it = libraries[l].modules[m].items[i];
+                if it.kind == "trait" {
+                    if let Option::Some(list) = found.get(it.id) {
+                        libraries[l].modules[m].items[i].implementors = list;
+                    }
+                }
+            }
+        }
+    }
+    return libraries;
+}

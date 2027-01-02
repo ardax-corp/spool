@@ -1,0 +1,597 @@
+// Templates to tokens: text as it is written, and the words and signs of
+// what stands between `{{ }}` and `{% %}`.
+use conv::parse_float;
+use template::fault::{Fault, fault};
+use texts::{cut, is_digit, is_letter, is_space, is_word, starts_at, swap, tail};
+use text::{from_codepoints, find_at};
+
+enum Tok {
+    Text(string),
+    /// `{{`, `}}`, `{%` and `%}`
+    OpenVar,
+    CloseVar,
+    OpenBlock,
+    CloseBlock,
+    Word(string),
+    Str(string),
+    Int(int),
+    Float(float),
+    /// An operator or a bracket.
+    Sign(string),
+    End,
+}
+
+class Token {
+    pub tok: Tok,
+    pub line: int,
+}
+
+fn syntax(string message) -> Fault {
+    return fault("syntax error: " + message);
+}
+
+/// What the lexer does with white space before or behind a tag.
+enum Trim {
+    Usual,
+    Keep,
+    Strip,
+}
+
+fn trim_of(string s, int i) -> Trim {
+    if i < s.len() && s[i] == 45 {
+        return Trim::Strip;
+    }
+    if i < s.len() && s[i] == 43 {
+        return Trim::Keep;
+    }
+    return Trim::Usual;
+}
+
+class Lexer {
+    src: string,
+    file: string,
+    at: int,
+    line: int,
+    /// The tag before ended in `-`.
+    strip: bool,
+    pub tokens: Vec<Token>,
+}
+
+/// The tokens of a file. The line end behind a block tag and the space in
+/// front of one on its line are not part of the text.
+fn lex(string src, string file) -> Result<Vec<Token>, Fault> {
+    let l = new Lexer(src, file, 0, 1, false, Vec::new());
+    l.run()?;
+    l.push(Tok::End);
+    return l.tokens;
+}
+
+impl Lexer {
+    pub fn push(Tok t) {
+        self.tokens.push(new Token(t, self.line));
+    }
+
+    fn fail(string message) -> Fault {
+        return syntax(message).at(self.file, self.line);
+    }
+
+    /// Steps to `to`, counting lines.
+    fn go(int to) {
+        for i in self.at..to {
+            if self.src[i] == 10 {
+                self.line += 1;
+            }
+        }
+        self.at = to;
+    }
+
+    pub fn run() -> Result<(), Fault> {
+        while self.at < self.src.len() {
+            if self.strip {
+                self.strip = false;
+                let i = self.at;
+                while i < self.src.len() && is_space(self.src[i]) {
+                    i += 1;
+                }
+                self.go(i);
+            }
+            let open = self.next_tag();
+            if open < 0 {
+                self.text(self.src.len());
+                self.go(self.src.len());
+                return;
+            }
+            let sign = self.src[open + 1];
+            let end = match trim_of(self.src, open + 2) {
+                Trim::Usual => if sign != 123 && self.alone(open) {
+                    self.without_indent(open)
+                } else {
+                    open
+                },
+                Trim::Keep => open,
+                Trim::Strip => self.without_space(self.at, open),
+            };
+            self.text(end);
+            self.go(open);
+            let skip = match trim_of(self.src, open + 2) {
+                Trim::Usual => 2,
+                default => 3,
+            };
+            if sign == 35 {
+                self.comment(open + skip)?;
+            } else if sign == 123 {
+                self.push(Tok::OpenVar);
+                self.go(open + skip);
+                self.code(false)?;
+            } else {
+                let body = self.basic(open + skip, "raw", false);
+                if body >= 0 {
+                    self.raw(body)?;
+                } else {
+                    self.push(Tok::OpenBlock);
+                    self.go(open + skip);
+                    self.code(true)?;
+                }
+            }
+        }
+        return;
+    }
+
+    fn text(int end) {
+        if end > self.at {
+            self.push(Tok::Text(cut(self.src, self.at, end)));
+        }
+    }
+
+    /// Where the next `{{`, `{%` or `{#` is.
+    fn next_tag() -> int {
+        for i in self.at..self.src.len() - 1 {
+            if self.src[i] == 123 {
+                let c = self.src[i + 1];
+                if c == 123 || c == 37 || c == 35 {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    /// Whether only white space is on the line in front of `i`.
+    fn alone(int i) -> bool {
+        let j = i - 1;
+        while j >= 0 && self.src[j] != 10 && self.src[j] != 13 {
+            if !is_space(self.src[j]) {
+                return false;
+            }
+            j -= 1;
+        }
+        return true;
+    }
+
+    /// Where the spaces in front of `i` begin, on its line.
+    fn without_indent(int i) -> int {
+        let j = i;
+        while j > self.at &&
+              is_space(self.src[j - 1]) &&
+              self.src[j - 1] != 10 &&
+              self.src[j - 1] != 13 {
+            j -= 1;
+        }
+        return j;
+    }
+
+    fn without_space(int from, int i) -> int {
+        let j = i;
+        while j > from && is_space(self.src[j - 1]) {
+            j -= 1;
+        }
+        return j;
+    }
+
+    /// Past the line end behind a block tag.
+    fn past_line_end() {
+        let i = self.at;
+        if i < self.src.len() && self.src[i] == 13 {
+            i += 1;
+        }
+        if i < self.src.len() && self.src[i] == 10 {
+            i += 1;
+        }
+        self.go(i);
+    }
+
+    fn behind(Trim t) {
+        match t {
+            Trim::Usual => self.past_line_end(),
+            Trim::Keep => (),
+            Trim::Strip => {
+                self.strip = true;
+            },
+        }
+    }
+
+    fn comment(int from) -> Result<(), Fault> {
+        let end = find_at(self.src, "#}", from);
+        if end < 0 {
+            raise self.fail("unexpected end of comment");
+        }
+        let trim = if end > from {
+            trim_of(self.src, end - 1)
+        } else {
+            Trim::Usual
+        };
+        self.go(end + 2);
+        self.behind(trim);
+        return;
+    }
+
+    /// Where a tag that is only the word `name` ends, if that is what is
+    /// at `i`.
+    fn basic(int i, string name, bool signs) -> int {
+        let s = self.src;
+        let j = i;
+        if signs && j < s.len() && (s[j] == 45 || s[j] == 43) {
+            j += 1;
+        }
+        while j < s.len() && is_space(s[j]) {
+            j += 1;
+        }
+        if !starts_at(s, j, name) {
+            return -1;
+        }
+        j += name.len();
+        while j < s.len() && is_space(s[j]) {
+            j += 1;
+        }
+        if j < s.len() && (s[j] == 45 || s[j] == 43) {
+            j += 1;
+        }
+        return if starts_at(s, j, "%}") {
+            j + 2
+        } else {
+            -1
+        };
+    }
+
+    /// The text up to `{% endraw %}`.
+    fn raw(int body) -> Result<(), Fault> {
+        let s = self.src;
+        let first = trim_of(s, body - 3);
+        self.go(body);
+        let open = find_at(s, "{%", body);
+        while open >= 0 {
+            let end = self.basic(open + 2, "endraw", true);
+            if end >= 0 {
+                match first {
+                    Trim::Usual => self.past_line_end(),
+                    Trim::Keep => (),
+                    Trim::Strip => {
+                        let i = self.at;
+                        while i < open && is_space(s[i]) {
+                            i += 1;
+                        }
+                        self.go(i);
+                    },
+                }
+                let stop = match trim_of(s, open + 2) {
+                    Trim::Usual => {
+                        let j = self.without_indent(open);
+                        if j == self.at || s[j - 1] == 10 {
+                            j
+                        } else {
+                            open
+                        }
+                    },
+                    Trim::Keep => open,
+                    Trim::Strip => self.without_space(self.at, open),
+                };
+                self.text(stop);
+                self.go(end);
+                self.behind(trim_of(s, end - 3));
+                return;
+            }
+            open = find_at(s, "{%", open + 2);
+        }
+        raise self.fail("unexpected end of raw block");
+    }
+
+    /// The inside of a tag and its end.
+    fn code(bool block) -> Result<(), Fault> {
+        let s = self.src;
+        let close = if block {
+            "%}"
+        } else {
+            "}}"
+        };
+        let depth = 0;
+        while self.at < s.len() {
+            let i = self.at;
+            let c = s[i];
+            if is_space(c) {
+                self.go(i + 1);
+                continue;
+            }
+            if depth == 0 {
+                let signed = (c == 45 || c == 43) && starts_at(s, i + 1, close);
+                if signed || starts_at(s, i, close) {
+                    self.push(
+                        if block {
+                            Tok::CloseBlock
+                        } else {
+                            Tok::CloseVar
+                        },
+                    );
+                    self.at = if signed {
+                        i + 3
+                    } else {
+                        i + 2
+                    };
+                    if c == 45 {
+                        self.strip = true;
+                    } else if block && !signed {
+                        self.past_line_end();
+                    }
+                    return;
+                }
+            }
+            if c == 34 || c == 39 {
+                self.string(c)?;
+                continue;
+            }
+            if is_digit(c) {
+                self.number()?;
+                continue;
+            }
+            if is_letter(c) || c == 95 || c >= 128 {
+                let j = i;
+                while j < s.len() && (is_word(s[j]) || s[j] >= 128) {
+                    j += 1;
+                }
+                self.push(Tok::Word(cut(s, i, j)));
+                self.at = j;
+                continue;
+            }
+            let sign = sign_at(s, i);
+            if sign == "" {
+                raise self.fail("unexpected character");
+            }
+            if c == 40 || c == 91 || c == 123 {
+                depth += 1;
+            } else if c == 41 || c == 93 || c == 125 {
+                depth -= 1;
+            }
+            self.push(Tok::Sign(sign));
+            self.at = i + sign.len();
+        }
+        return;
+    }
+
+    fn string(byte quote) -> Result<(), Fault> {
+        let s = self.src;
+        let from = self.at + 1;
+        let i = from;
+        let escapes = false;
+        while i < s.len() && s[i] != quote {
+            if s[i] == 92 {
+                escapes = true;
+                i += 1;
+            }
+            i += 1;
+        }
+        if i >= s.len() {
+            self.go(s.len());
+            raise self.fail("unexpected end of string");
+        }
+        let text = cut(s, from, i);
+        if escapes {
+            text = match unescape(text) {
+                Option::Some(t) => t,
+                Option::None => {
+                    raise fault("bad string escape").at(self.file, self.line);
+                },
+            };
+        }
+        self.push(Tok::Str(text));
+        self.go(i + 1);
+        return;
+    }
+
+    fn number() -> Result<(), Fault> {
+        let s = self.src;
+        let i = self.at;
+        let mark = if s[i] == 48 && i + 1 < s.len() {
+            (s[i + 1] as int) | 32
+        } else {
+            0
+        };
+        let radix = match mark {
+            98 => 2,
+            111 => 8,
+            120 => 16,
+            default => 10,
+        };
+        if radix != 10 {
+            i += 2;
+        }
+        let from = i;
+        let point = false;
+        let exponent = false;
+        while i < s.len() {
+            let c = s[i];
+            if is_digit(c) || c == 95 {
+                i += 1;
+            } else if radix == 16 && is_word(c) {
+                i += 1;
+            } else if radix == 10 && c == 46 && !point && !exponent && !self.names(i + 1) {
+                point = true;
+                i += 1;
+            } else if radix == 10 && (c == 101 || c == 69) && !exponent {
+                exponent = true;
+                i += 1;
+                if i < s.len() && (s[i] == 43 || s[i] == 45) {
+                    i += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let text = cut(s, from, i);
+        if text.len() > 0 && text[text.len() - 1] == 95 {
+            raise self.fail("'_' may not occur at end of number");
+        }
+        text = swap(text, "_", "");
+        if point || exponent {
+            match parse_float(text) {
+                Result::Ok(x) => self.push(Tok::Float(x)),
+                Result::Err(_) => raise self.fail("invalid float"),
+            }
+        } else {
+            match read_int(text, radix) {
+                Option::Some(n) => self.push(Tok::Int(n)),
+                Option::None => raise self.fail("invalid integer (too large)"),
+            }
+        }
+        self.at = i;
+        return;
+    }
+
+    /// Whether a name starts at `i`, so a `.` before it is not a decimal
+    /// point.
+    fn names(int i) -> bool {
+        let s = self.src;
+        if i >= s.len() || !(is_letter(s[i]) || s[i] == 95) {
+            return false;
+        }
+        let next = if i + 1 < s.len() {
+            s[i + 1]
+        } else {
+            32 as byte
+        };
+        return !((s[i] == 101 || s[i] == 69) && (is_digit(next) || next == 43 || next == 45));
+    }
+}
+
+/// The number the digits are, if all are digits and it fits.
+fn read_int(string s, int radix) -> Option<int> {
+    let n = 0;
+    for i in 0..s.len() {
+        let c = s[i] as int;
+        let d = if is_digit(s[i]) {
+            c - 48
+        } else if is_letter(s[i]) {
+            (c | 32) - 87
+        } else {
+            radix
+        };
+        if d >= radix || n > (9223372036854775807 - d) / radix {
+            return Option::None;
+        }
+        n = n * radix + d;
+    }
+    return if s == "" {
+        Option::None
+    } else {
+        Option::Some(n)
+    };
+}
+
+fn sign_at(string s, int i) -> string {
+    for two in ["//", "**", "==", "!=", ">=", "<="] {
+        if starts_at(s, i, two) {
+            return two;
+        }
+    }
+    for one in [
+        "+", "-", "*", "/", "%", ".", ",", ":", "~", "|", "=", ">", "<", "(", ")", "[", "]", "{",
+        "}",
+    ] {
+        if starts_at(s, i, one) {
+            return one;
+        }
+    }
+    return "";
+}
+
+/// A string without its escapes; none if one is wrong.
+fn unescape(string s) -> Option<string> {
+    let out = "";
+    let i = 0;
+    while i < s.len() {
+        if s[i] != 92 {
+            let j = i;
+            while j < s.len() && s[j] != 92 {
+                j += 1;
+            }
+            out += cut(s, i, j);
+            i = j;
+            continue;
+        }
+        i += 1;
+        if i >= s.len() {
+            return Option::None;
+        }
+        let c = s[i] as int;
+        i += 1;
+        if c == 117 || c == 120 {
+            let n = if c == 117 {
+                4
+            } else {
+                2
+            };
+            let code = read_int(cut(s, i, i + n), 16).unwrap_or(-1);
+            i += n;
+            // Two halves of one character.
+            if code >= 55296 && code < 56320 && starts_at(s, i, "\\u") {
+                let low = read_int(cut(s, i + 2, i + 6), 16).unwrap_or(-1);
+                i += 6;
+                code = if low >= 56320 && low < 57344 {
+                    65536 + (code - 55296) * 1024 + low - 56320
+                } else {
+                    -1
+                };
+            }
+            if code < 0 || i > s.len() || (code >= 55296 && code < 57344) {
+                return Option::None;
+            }
+            out += from_codepoints([code]);
+            continue;
+        }
+        if c >= 48 && c <= 55 {
+            let code = c - 48;
+            let more = 0;
+            while more < 2 && i < s.len() && s[i] >= 48 && s[i] <= 55 {
+                code = code * 8 + (s[i] as int) - 48;
+                i += 1;
+                more += 1;
+            }
+            if code > 255 {
+                return Option::None;
+            }
+            out += from_codepoints([code]);
+            continue;
+        }
+        let plain = match c {
+            34 => "\"",
+            92 => "\\",
+            47 => "/",
+            39 => "'",
+            98 => from_codepoints([8]),
+            102 => from_codepoints([12]),
+            110 => "\n",
+            114 => "\r",
+            116 => "\t",
+            default => "",
+        };
+        if plain == "" {
+            // Not an escape: the character may take several bytes.
+            let j = i;
+            while j < s.len() && s[j] >= 128 && s[j] < 192 {
+                j += 1;
+            }
+            plain = cut(s, i - 2, j);
+            i = j;
+        }
+        out += plain;
+    }
+    return Option::Some(out);
+}

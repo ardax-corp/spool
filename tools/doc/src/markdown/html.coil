@@ -1,0 +1,303 @@
+// Markdown as HTML: Coil code is highlighted, and a heading has an id and
+// links to itself.
+use collections::map::HashMap;
+use conv::int_to_hex;
+use markdown::blocks::parse_markdown;
+use markdown::code::escape_code;
+use markdown::code::highlight;
+use markdown::code::is_coil;
+use markdown::code::language;
+use markdown::text::anchor;
+use markdown::tree::Align;
+use markdown::tree::Block;
+use markdown::tree::CodeText;
+use markdown::tree::Grid;
+use markdown::tree::Inline;
+use markdown::tree::ListOf;
+use markdown::tree::NoteText;
+use markdown::tree::Target;
+use markdown::tree::Title;
+use markdown::tree::text_of;
+use text::Text;
+use texts::{cut, is_digit, is_letter, swap, tail};
+
+fn to_html(string md) -> string {
+    let w = new Writer("", HashMap::new());
+    w.blocks(parse_markdown(md));
+    return w.out;
+}
+
+/// `<`, `>` and `&` as references.
+fn escape_text(string s) -> string {
+    return swap(swap(swap(s, "&", "&amp;"), "<", "&lt;"), ">", "&gt;");
+}
+
+/// The same with quotes, for an attribute.
+fn escape_attribute(string s) -> string {
+    return swap(swap(escape_text(s), "\"", "&quot;"), "'", "&#39;");
+}
+
+const SAFE = "!#$%()*+,-./:;=?@_~";
+
+/// A URL for an attribute.
+fn escape_url(string s) -> string {
+    let out = "";
+    let start = 0;
+    for i in 0..s.len() {
+        let c = s[i];
+        if is_letter(c) || is_digit(c) || is_safe(c) {
+            continue;
+        }
+        out += cut(s, start, i);
+        start = i + 1;
+        out += match c as int {
+            38 => "&amp;",
+            39 => "&#x27;",
+            default => "%" + int_to_hex(c as int).to_upper().pad_left(2, "0"),
+        };
+    }
+    return if start == 0 {
+        s
+    } else {
+        out + tail(s, start)
+    };
+}
+
+fn is_safe(byte c) -> bool {
+    for i in 0..SAFE.len() {
+        if SAFE[i] == c {
+            return true;
+        }
+    }
+    return false;
+}
+
+class Writer {
+    pub out: string,
+    /// The numbers of the footnotes, in the order of their use.
+    notes: HashMap<string, int>,
+}
+
+impl Writer {
+    /// Start a line.
+    fn line() {
+        if self.out != "" && self.out[self.out.len() - 1] != 10 {
+            self.out += "\n";
+        }
+    }
+
+    fn note(string name) -> int {
+        let n = self.notes.get(name) ?? self.notes.len() + 1;
+        self.notes.insert(name, n);
+        return n;
+    }
+
+    pub fn blocks(Vec<Block> list) {
+        for b in list {
+            match b {
+                Block::Plain(parts) => self.parts(parts),
+                Block::Paragraph(parts) => {
+                    self.line();
+                    self.out += "<p>";
+                    self.parts(parts);
+                    self.out += "</p>\n";
+                },
+                Block::Heading(h) => self.heading(h),
+                Block::Code(c) => self.code(c),
+                Block::Quote(body) => {
+                    self.line();
+                    self.out += "<blockquote>\n";
+                    self.blocks(body);
+                    self.out += "</blockquote>\n";
+                },
+                Block::List(l) => self.list(l),
+                Block::Table(t) => self.table(t),
+                Block::Html(s) => {
+                    self.out += s;
+                },
+                Block::Rule => {
+                    self.line();
+                    self.out += "<hr />\n";
+                },
+                Block::Note(n) => {
+                    self.line();
+                    self.out = self.out + "<div class=\"footnote-definition\" id=\"" +
+                               escape_attribute(n.name) +
+                               "\"><sup class=\"footnote-definition-label\">" +
+                               self.note(n.name).show() + "</sup>";
+                    self.blocks(n.body);
+                    self.out += "</div>\n";
+                },
+            }
+        }
+    }
+
+    fn heading(Title h) {
+        let id = h.id ?? anchor(text_of(h.text));
+        let n = h.level.show();
+        self.out = self.out + "<h" + n + " id=\"" + id + "\"><a class=\"anchor\" href=\"#" + id +
+                   "\">";
+        self.parts(h.text);
+        self.out = self.out + "</a></h" + n + ">\n";
+    }
+
+    fn code(CodeText c) {
+        let name = language(c.info ?? "");
+        let body = if is_coil(name) {
+            highlight(c.text)
+        } else {
+            escape_code(c.text)
+        };
+        let shown = if name == "" {
+            "coil"
+        } else {
+            escape_code(name)
+        };
+        self.out = self.out + "<pre class=\"code\" data-lang=\"" + shown + "\"><code>" + body +
+                   "</code></pre>\n";
+    }
+
+    fn list(ListOf l) {
+        self.line();
+        let end = "</ul>\n";
+        if let Option::Some(n) = l.start {
+            end = "</ol>\n";
+            self.out += if n == 1 {
+                "<ol>\n"
+            } else {
+                "<ol start=\"" + n.show() + "\">\n"
+            };
+        } else {
+            self.out += "<ul>\n";
+        }
+        for item in l.items {
+            self.line();
+            self.out += "<li>";
+            self.blocks(item);
+            self.out += "</li>\n";
+        }
+        self.out += end;
+    }
+
+    fn table(Grid t) {
+        self.out += "<table>";
+        for r in 0..t.rows.len() {
+            let tag = if r == 0 {
+                "th"
+            } else {
+                "td"
+            };
+            self.out += if r == 0 {
+                "<thead><tr>"
+            } else {
+                "<tr>"
+            };
+            let row = t.rows[r];
+            for i in 0..row.len() {
+                self.out = self.out + "<" + tag + align_style(t.aligns[i]) + ">";
+                self.parts(row[i]);
+                self.out = self.out + "</" + tag + ">";
+            }
+            self.out += if r == 0 {
+                "</tr></thead><tbody>\n"
+            } else {
+                "</tr>\n"
+            };
+        }
+        self.out += "</tbody></table>\n";
+    }
+
+    fn wrapped(string tag, Vec<Inline> parts) {
+        self.out = self.out + "<" + tag + ">";
+        self.parts(parts);
+        self.out = self.out + "</" + tag + ">";
+    }
+
+    fn parts(Vec<Inline> list) {
+        for p in list {
+            match p {
+                Inline::Text(s) => {
+                    self.out += escape_text(s);
+                },
+                Inline::Code(s) => {
+                    self.out = self.out + "<code>" + escape_text(s) + "</code>";
+                },
+                Inline::Html(s) => {
+                    self.out += s;
+                },
+                Inline::Soft => {
+                    self.out += "\n";
+                },
+                Inline::Hard => {
+                    self.out += "<br />\n";
+                },
+                Inline::Emphasis(inner) => self.wrapped("em", inner),
+                Inline::Strong(inner) => self.wrapped("strong", inner),
+                Inline::Struck(inner) => self.wrapped("del", inner),
+                Inline::Link(t) => {
+                    self.out = self.out + "<a href=\"" + escape_url(t.url) + title_of(t) + "\">";
+                    self.parts(t.text);
+                    self.out += "</a>";
+                },
+                Inline::Image(t) => {
+                    self.out = self.out + "<img src=\"" + escape_url(t.url) + "\" alt=\"";
+                    self.alt(t.text);
+                    self.out = self.out + title_of(t) + "\" />";
+                },
+                Inline::NoteRef(name) => {
+                    self.out = self.out + "<sup class=\"footnote-reference\"><a href=\"#" +
+                               escape_attribute(name) + "\">" + self.note(name).show() +
+                               "</a></sup>";
+                },
+            }
+        }
+    }
+
+    /// The text in place of an image.
+    fn alt(Vec<Inline> list) {
+        for p in list {
+            match p {
+                Inline::Text(s) => {
+                    self.out += escape_attribute(s);
+                },
+                Inline::Code(s) => {
+                    self.out += escape_attribute(s);
+                },
+                Inline::Html(s) => {
+                    self.out += escape_attribute(s);
+                },
+                Inline::Soft => {
+                    self.out += " ";
+                },
+                Inline::Hard => {
+                    self.out += " ";
+                },
+                Inline::Emphasis(inner) => self.alt(inner),
+                Inline::Strong(inner) => self.alt(inner),
+                Inline::Struck(inner) => self.alt(inner),
+                Inline::Link(t) => self.alt(t.text),
+                Inline::Image(t) => self.alt(t.text),
+                Inline::NoteRef(name) => {
+                    self.out = self.out + "[" + self.note(name).show() + "]";
+                },
+            }
+        }
+    }
+}
+
+fn title_of(Target t) -> string {
+    return if t.title == "" {
+        ""
+    } else {
+        "\" title=\"" + escape_attribute(t.title)
+    };
+}
+
+fn align_style(Align a) -> string {
+    return match a {
+        Align::Unset => "",
+        Align::Left => " style=\"text-align: left\"",
+        Align::Center => " style=\"text-align: center\"",
+        Align::Right => " style=\"text-align: right\"",
+    };
+}

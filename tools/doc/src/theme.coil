@@ -1,0 +1,331 @@
+// Themes: a directory, or a set in this program, of templates, a `theme.toml`
+// and `static/` files. A theme may extend another, and the `--templates`
+// directory lies on top, so a project writes one template and keeps the rest.
+//
+// A theme has `module.j2` and `item.j2`, and may have `member.j2` (pages of
+// methods) and `index.j2`.
+use collections::vec::VecEq;
+use files::{files_under, is_absolute, join_path, path_from, read_data};
+use io::file::read_text;
+use io::fs::is_dir;
+use settings::{Table, parse_toml};
+use string::{format, to_bytes};
+use template::value::Object;
+use text::Joined;
+use texts::{starts_at, tail};
+
+/// A theme of this program.
+class BuiltinTheme {
+    pub name: string,
+    pub files: Vec<(string, string)>,
+}
+
+const DEFAULT_THEME_TOML = read_text("themes/default/theme.toml").ok() ?? "";
+
+const DEFAULT_LAYOUT_J2 = read_text("themes/default/layout.j2").ok() ?? "";
+
+const DEFAULT_MACROS_J2 = read_text("themes/default/macros.j2").ok() ?? "";
+
+const DEFAULT_INDEX_J2 = read_text("themes/default/index.j2").ok() ?? "";
+
+const DEFAULT_MODULE_J2 = read_text("themes/default/module.j2").ok() ?? "";
+
+const DEFAULT_ITEM_J2 = read_text("themes/default/item.j2").ok() ?? "";
+
+const DEFAULT_MEMBER_J2 = read_text("themes/default/member.j2").ok() ?? "";
+
+const DEFAULT_COIL_DOC_CSS = read_text("themes/default/static/coil-doc.css").ok() ?? "";
+
+const DEFAULT_COIL_DOC_JS = read_text("themes/default/static/coil-doc.js").ok() ?? "";
+
+const MARKDOWN_THEME_TOML = read_text("themes/markdown/theme.toml").ok() ?? "";
+
+const MARKDOWN_MACROS_J2 = read_text("themes/markdown/macros.j2").ok() ?? "";
+
+const MARKDOWN_INDEX_J2 = read_text("themes/markdown/index.j2").ok() ?? "";
+
+const MARKDOWN_MODULE_J2 = read_text("themes/markdown/module.j2").ok() ?? "";
+
+const MARKDOWN_ITEM_J2 = read_text("themes/markdown/item.j2").ok() ?? "";
+
+const MARKDOWN_MEMBER_J2 = read_text("themes/markdown/member.j2").ok() ?? "";
+
+const MAN_THEME_TOML = read_text("themes/man/theme.toml").ok() ?? "";
+
+const MAN_MACROS_J2 = read_text("themes/man/macros.j2").ok() ?? "";
+
+const MAN_MODULE_J2 = read_text("themes/man/module.j2").ok() ?? "";
+
+const MAN_ITEM_J2 = read_text("themes/man/item.j2").ok() ?? "";
+
+fn builtin_themes() -> Vec<BuiltinTheme> {
+    return [
+        new BuiltinTheme(
+            "default",
+            [
+                ("theme.toml", DEFAULT_THEME_TOML),
+                ("layout.j2", DEFAULT_LAYOUT_J2),
+                ("macros.j2", DEFAULT_MACROS_J2),
+                ("index.j2", DEFAULT_INDEX_J2),
+                ("module.j2", DEFAULT_MODULE_J2),
+                ("item.j2", DEFAULT_ITEM_J2),
+                ("member.j2", DEFAULT_MEMBER_J2),
+                ("static/coil-doc.css", DEFAULT_COIL_DOC_CSS),
+                ("static/coil-doc.js", DEFAULT_COIL_DOC_JS),
+            ],
+        ),
+        new BuiltinTheme(
+            "markdown",
+            [
+                ("theme.toml", MARKDOWN_THEME_TOML),
+                ("macros.j2", MARKDOWN_MACROS_J2),
+                ("index.j2", MARKDOWN_INDEX_J2),
+                ("module.j2", MARKDOWN_MODULE_J2),
+                ("item.j2", MARKDOWN_ITEM_J2),
+                ("member.j2", MARKDOWN_MEMBER_J2),
+            ],
+        ),
+        new BuiltinTheme(
+            "man",
+            [
+                ("theme.toml", MAN_THEME_TOML),
+                ("macros.j2", MAN_MACROS_J2),
+                ("module.j2", MAN_MODULE_J2),
+                ("item.j2", MAN_ITEM_J2),
+            ],
+        ),
+    ];
+}
+
+fn theme_names() -> string {
+    let out: Vec<string> = Vec::new();
+    for t in builtin_themes() {
+        out.push(t.name);
+    }
+    return out.join(", ");
+}
+
+fn builtin_theme(string name) -> Option<BuiltinTheme> {
+    for t in builtin_themes() {
+        if t.name == name {
+            return Option::Some(t);
+        }
+    }
+    return Option::None;
+}
+
+impl BuiltinTheme {
+    pub fn file(string name) -> Option<string> {
+        for (n, text) in self.files {
+            if n == name {
+                return Option::Some(text);
+            }
+        }
+        return Option::None;
+    }
+}
+
+enum Layer {
+    Dir(string),
+    Builtin(BuiltinTheme),
+}
+
+impl Layer {
+    pub fn file(string name) -> Option<string> {
+        return match self {
+            Layer::Dir(d) => read_text(join_path(d, name)).ok(),
+            Layer::Builtin(t) => t.file(name),
+        };
+    }
+
+    /// What is in `static/`, named from there.
+    pub fn statics() -> Result<Vec<(string, Vec<byte>)>, string> {
+        let out: Vec<(string, Vec<byte>)> = Vec::new();
+        match self {
+            Layer::Dir(d) => {
+                let dir = join_path(d, "static");
+                for f in files_under(dir) {
+                    out.push((path_from(dir, f), read_data(f)?));
+                }
+            },
+            Layer::Builtin(t) => {
+                for (n, text) in t.files {
+                    if starts_at(n, 0, "static/") {
+                        out.push((tail(n, 7), to_bytes(text)));
+                    }
+                }
+            },
+        }
+        return out;
+    }
+}
+
+/// What `theme.toml` says, and what goes for a theme that does not say it.
+class Meta {
+    /// html, markdown or man: what docs become.
+    pub format: string,
+    /// Of the output files, without the dot.
+    pub extension: string,
+    /// Links go to `base_url` and the page, not to the file.
+    pub absolute: bool,
+    /// Write `static/search-index.js`.
+    pub search: bool,
+    /// File names without extension. `{page}` is the page of the item
+    /// (`io/fs/File`), `{qualified}` its name (`io::fs::File`), `{module}`
+    /// its module.
+    pub module_file: string,
+    pub item_file: string,
+    pub member_file: string,
+    pub index_file: string,
+    /// Templates that are rendered once, each with its file.
+    pub extra: Vec<(string, string)>,
+    /// Defaults of `vars`.
+    pub vars: Object,
+}
+
+impl Meta {
+    /// Take what a `theme.toml` says.
+    pub fn read(Table t) -> Result<(), string> {
+        t.only("extends format extension links search files extra vars")?;
+        self.format = t.text("format")? ?? self.format;
+        self.extension = t.text("extension")? ?? self.extension;
+        if let Option::Some(links) = t.text("links")? {
+            if links != "relative" && links != "absolute" {
+                raise t.place + ": `links` is not \"relative\" or \"absolute\"";
+            }
+            self.absolute = links == "absolute";
+        }
+        self.search = t.flag("search")? ?? self.search;
+        let files = t.table("files")?;
+        files.only("module item member index")?;
+        self.module_file = files.text("module")? ?? self.module_file;
+        self.item_file = files.text("item")? ?? self.item_file;
+        self.member_file = files.text("member")? ?? self.member_file;
+        self.index_file = files.text("index")? ?? self.index_file;
+        if t.value.has("extra") {
+            self.extra = Vec::new();
+            for x in t.tables("extra")? {
+                x.only("template output")?;
+                let from = x.text("template")? ?? "";
+                let to = x.text("output")? ?? "";
+                if from == "" || to == "" {
+                    raise x.place + " needs `template` and `output`";
+                }
+                self.extra.push((from, to));
+            }
+        }
+        let own = t.table("vars")?;
+        let vars = own.object();
+        for i in 0..vars.len() {
+            self.vars.set(vars.name_at(i), vars.value_at(i));
+        }
+    }
+}
+
+/// A theme with what it extends.
+class Theme {
+    /// The first that has a file gives it.
+    layers: Vec<Layer>,
+    pub meta: Meta,
+}
+
+/// The theme of that name or directory, under the directory `templates`.
+fn load_theme(string name, Option<string> templates) -> Result<Theme, string> {
+    let layers: Vec<Layer> = Vec::new();
+    if let Option::Some(dir) = templates {
+        if !is_dir(dir).unwrap_or(false) {
+            raise "templates directory not found: " + dir;
+        }
+        layers.push(Layer::Dir(dir));
+    }
+    let tables: Vec<Table> = Vec::new();
+    let seen: Vec<string> = Vec::new();
+    let next = name;
+    while next != "" {
+        if seen.contains(next) {
+            raise format("theme `%s` extends itself", next);
+        }
+        seen.push(next);
+        let layer = match builtin_theme(next) {
+            Option::Some(t) => Layer::Builtin(t),
+            Option::None => {
+                if !is_dir(next).unwrap_or(false) {
+                    raise format(
+                        "unknown theme `%s` (built-in: %s; or a theme directory)",
+                        next,
+                        theme_names(),
+                    );
+                }
+                Layer::Dir(next)
+            },
+        };
+        let here = next;
+        next = "";
+        if let Option::Some(text) = layer.file("theme.toml") {
+            let t = parse_toml(text, "theme `" + here + "`: theme.toml")?;
+            if let Option::Some(parent) = t.text("extends")? {
+                next = if builtin_theme(parent).is_some() || is_absolute(parent) {
+                    parent
+                } else {
+                    join_path(here, parent)
+                };
+            }
+            tables.push(t);
+        }
+        layers.push(layer);
+    }
+    let meta = new Meta(
+        "",
+        "",
+        false,
+        false,
+        "{page}/index",
+        "{page}",
+        "{page}",
+        "index",
+        Vec::new(),
+        Object::new(),
+    );
+    while let Option::Some(t) = tables.pop() {
+        meta.read(t)?;
+    }
+    if meta.format == "" || meta.extension == "" {
+        raise format("theme `%s`: theme.toml needs `format` and `extension`", name);
+    }
+    return new Theme(layers, meta);
+}
+
+impl Theme {
+    pub fn template(string name) -> Option<string> {
+        for l in self.layers {
+            if let Option::Some(text) = l.file(name) {
+                return Option::Some(text);
+            }
+        }
+        return Option::None;
+    }
+
+    pub fn has(string name) -> bool {
+        return self.template(name).is_some();
+    }
+
+    /// The `static/` files of all layers.
+    pub fn statics() -> Result<Vec<(string, Vec<byte>)>, string> {
+        let out: Vec<(string, Vec<byte>)> = Vec::new();
+        for l in self.layers {
+            for (name, data) in l.statics()? {
+                let known = false;
+                for (n, _) in out {
+                    if n == name {
+                        known = true;
+                        break;
+                    }
+                }
+                if !known {
+                    out.push((name, data));
+                }
+            }
+        }
+        return out;
+    }
+}

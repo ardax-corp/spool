@@ -1,0 +1,651 @@
+// The declarations of one source file: names, signatures as written,
+// parameters, clauses and docs.
+use reference::docs::module_docs;
+use reference::model::Clause;
+use reference::model::Param;
+use syntax::ast::Attribute;
+use syntax::ast::AttrValue;
+use syntax::ast::Binding;
+use syntax::ast::BindingKind;
+use syntax::ast::Class;
+use syntax::ast::ClassField;
+use syntax::ast::Contract;
+use syntax::ast::ContractKind;
+use syntax::ast::Enum;
+use syntax::ast::FieldModifier;
+use syntax::ast::Function;
+use syntax::ast::Ident;
+use syntax::ast::Impl;
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::ast::MacroDecl;
+use syntax::ast::MacroKind;
+use syntax::ast::ParamList;
+use syntax::ast::Trait;
+use syntax::ast::TypeAlias;
+use syntax::ast::TypeParam;
+use syntax::ast::Variant;
+use syntax::ast::VariantPayload;
+use syntax::diagnostic::LineMap;
+use syntax::parser::parse;
+use syntax::token::Tok;
+use syntax::token::Tokens;
+use text::{Joined, Text, find_at};
+use texts::{cut, split_words, squash, starts_at, tail};
+
+/// A declaration in one file. A library then gives types the methods of
+/// their `impl` blocks and decides what is API.
+shared class Decl {
+    /// As in `Entry`, and `impl`.
+    pub kind: string,
+    pub name: string,
+    pub signature: string,
+    pub generics: string,
+    pub params: Vec<Param>,
+    pub returns: Option<string>,
+    pub clauses: Vec<Clause>,
+    pub invariants: Vec<string>,
+    pub ty: Option<string>,
+    pub value: Option<string>,
+    pub public: bool,
+    pub modifiers: Vec<string>,
+    pub attrs: Vec<string>,
+    pub derives: Vec<string>,
+    pub docs: string,
+    /// The `//` lines right above it.
+    pub comment: string,
+    /// Of its first word.
+    pub line: int,
+    pub members: Vec<Decl>,
+    /// For `impl Trait for T`, the trait as written.
+    pub trait_name: Option<string>,
+    /// For an `impl`, the type as written.
+    pub target: string,
+    /// The file, from the root of its library.
+    pub file: string,
+    /// From a doc stub, where every item is API.
+    pub stub: bool,
+    pub trait_impls: Vec<Instance>,
+    pub overloads: Vec<Decl>,
+}
+
+/// `impl Trait for T` or a derive.
+class Instance {
+    pub name: string,
+    pub target: string,
+    pub derived: bool,
+    pub file: string,
+    pub line: int,
+}
+
+impl Decl {
+    pub static fn new(string kind, string name, string file, bool stub) -> Decl {
+        return new Decl(
+            kind,
+            name,
+            "",
+            "",
+            Vec::new(),
+            Option::None,
+            Vec::new(),
+            Vec::new(),
+            Option::None,
+            Option::None,
+            true,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            "",
+            "",
+            0,
+            Vec::new(),
+            Option::None,
+            "",
+            file,
+            stub,
+            Vec::new(),
+            Vec::new(),
+        );
+    }
+
+    pub fn is_type() -> bool {
+        return self.kind == "class" || self.kind == "enum" || self.kind == "trait";
+    }
+}
+
+/// `pub use a::{x as y};`
+class Export {
+    pub name: string,
+    /// `a::x`
+    pub path: string,
+}
+
+class SourceFile {
+    pub decls: Vec<Decl>,
+    pub exports: Vec<Export>,
+    pub docs: string,
+}
+
+/// Read a file. `file` is how the declarations name it.
+fn extract(string source, string file, bool stub) -> Result<SourceFile, string> {
+    let parsed = parse(source);
+    if parsed.diagnostics.len() > 0 {
+        raise parsed.diagnostics[0].message;
+    }
+    let reader = new Reader(source, parsed.tokens, LineMap::of(source), file, stub);
+    let decls: Vec<Decl> = Vec::new();
+    for item in parsed.tree.items {
+        if let Option::Some(d) = reader.item(item, "") {
+            decls.push(d);
+        }
+    }
+    return new SourceFile(decls, exports_of(parsed.tree.items), module_docs(source));
+}
+
+fn exports_of(Vec<Item> items) -> Vec<Export> {
+    let out: Vec<Export> = Vec::new();
+    for item in items {
+        if let ItemKind::Use(u) = item.kind {
+            if !item.public {
+                continue;
+            }
+            let prefix = "";
+            for p in u.prefix {
+                prefix = prefix + p.text + "::";
+            }
+            for n in u.names {
+                let name = match n.rename {
+                    Option::Some(r) => r.text,
+                    Option::None => n.path.leaf().text,
+                };
+                out.push(new Export(name, prefix + n.path.text()));
+            }
+        }
+    }
+    return out;
+}
+
+class Reader {
+    source: string,
+    tokens: Tokens,
+    lines: LineMap,
+    file: string,
+    stub: bool,
+}
+
+impl Reader {
+    /// The source from `start` to `end`, on one line, without comments.
+    fn text(int start, int end) -> string {
+        return squash(without_comments(cut(self.source, start, end)));
+    }
+
+    /// The first token at or after byte `at`.
+    fn token_at(int at) -> int {
+        let lo = 0;
+        let hi = self.tokens.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.tokens.start(mid) < at {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    /// Where the declaration starts, past its docs and attributes.
+    fn head(int start, Vec<Attribute> attrs) -> int {
+        let i = self.token_at(start);
+        let past = if attrs.len() > 0 {
+            attrs[attrs.len() - 1].end
+        } else {
+            start
+        };
+        while i < self.tokens.len() {
+            let at = self.tokens.start(i);
+            let doc = match self.tokens.kinds[i] {
+                Tok::Doc => true,
+                default => false,
+            };
+            if !doc && at >= past {
+                return at;
+            }
+            i += 1;
+        }
+        return start;
+    }
+
+    /// The first `{` at or after byte `at`.
+    fn brace(int at) -> int {
+        for i in self.token_at(at)..self.tokens.len() {
+            if let Tok::LBrace = self.tokens.kinds[i] {
+                return self.tokens.start(i);
+            }
+        }
+        return at;
+    }
+
+    /// The `//` lines right above the line of byte `at`.
+    fn comment_above(int at) -> string {
+        let n = self.lines.line(at);
+        let out = "";
+        while n > 0 {
+            let line = cut(self.source, self.lines.starts[n - 1], self.lines.starts[n] - 1).trim();
+            if !starts_at(line, 0, "//") || starts_at(line, 0, "///") || starts_at(line, 0, "//!") {
+                break;
+            }
+            let from = if starts_at(line, 2, " ") {
+                3
+            } else {
+                2
+            };
+            out = tail(line, from) + "\n" + out;
+            n -= 1;
+        }
+        return out.trim();
+    }
+
+    /// A declaration with what every kind has. Its header ends at `end`.
+    fn start(
+        string kind,
+        Ident name,
+        Vec<string> docs,
+        Vec<Attribute> attrs,
+        int at,
+        int end,
+    ) -> Decl {
+        let d = Decl::new(kind, name.text, self.file, self.stub);
+        let head = self.head(at, attrs);
+        d.signature = without_end(self.text(head, end));
+        d.docs = docs.join("\n").trim();
+        d.comment = self.comment_above(head);
+        d.line = self.lines.line(head) + 1;
+        for a in attrs {
+            d.attrs.push(a.name.text);
+            if a.name.text == "derive" {
+                for x in a.args {
+                    if let AttrValue::Name(n) = x.value {
+                        d.derives.push(n);
+                    }
+                }
+            }
+        }
+        return d;
+    }
+
+    fn generics(Vec<TypeParam> list, Ident name) -> string {
+        if list.len() == 0 {
+            return "";
+        }
+        let i = self.token_at(name.end);
+        let open = self.tokens.end(i);
+        let depth = 0;
+        while i < self.tokens.len() {
+            match self.tokens.kinds[i] {
+                Tok::Lt => {
+                    depth += 1;
+                },
+                Tok::Gt => {
+                    depth -= 1;
+                },
+                default => {},
+            }
+            if depth == 0 {
+                return self.text(open, self.tokens.start(i));
+            }
+            i += 1;
+        }
+        return "";
+    }
+
+    fn params(ParamList list) -> Vec<Param> {
+        let out: Vec<Param> = Vec::new();
+        for p in list.params {
+            let ty = match p.ty {
+                Option::Some(t) => self.text(t.start, t.end),
+                Option::None => "",
+            };
+            let name = match p.name {
+                Option::Some(n) => n.text,
+                Option::None => "",
+            };
+            let doc = if p.docs.len() > 0 {
+                Option::Some(p.docs.join("\n").trim())
+            } else {
+                Option::None
+            };
+            out.push(new Param(name, ty, p.rest, doc, Option::None));
+        }
+        return out;
+    }
+
+    /// One declaration; `inside` is the kind of what it is a member of.
+    pub fn item(Item item, string inside) -> Option<Decl> {
+        return match item.kind {
+            ItemKind::Function(f) => Option::Some(self.function(item, f, inside)),
+            ItemKind::Class(c) => Option::Some(self.class_of(item, c)),
+            ItemKind::Enum(e) => Option::Some(self.enum_of(item, e)),
+            ItemKind::Trait(t) => Option::Some(self.trait_of(item, t)),
+            ItemKind::Impl(i) => Option::Some(self.impl_of(item, i)),
+            ItemKind::TypeAlias(a) => Option::Some(self.alias(item, a, inside)),
+            ItemKind::Binding(b) => Option::Some(self.binding(item, b)),
+            ItemKind::Macro(m) => match m.kind {
+                MacroKind::Function => Option::Some(self.macro_of(item, m)),
+                default => Option::None,
+            },
+            default => Option::None,
+        };
+    }
+
+    fn function(Item item, Function f, string inside) -> Decl {
+        let end = match f.body {
+            Option::Some(b) => b.start,
+            Option::None => item.end,
+        };
+        let header = end;
+        for c in f.contracts {
+            match c.kind {
+                ContractKind::Decreases => {},
+                default => {
+                    if c.start < header {
+                        header = c.start;
+                    }
+                },
+            }
+        }
+        let kind = if inside == "" {
+            "fn"
+        } else if f.is_static {
+            "static method"
+        } else {
+            "method"
+        };
+        let d = self.start(kind, f.name, item.docs, item.attrs, item.start, header);
+        d.generics = self.generics(f.type_params, f.name);
+        d.params = self.params(f.params);
+        if let Option::Some(t) = f.returns {
+            d.returns = Option::Some(self.text(t.start, t.end));
+        }
+        d.modifiers = words_before(d.signature, "fn");
+        d.public = inside == "" || item.public;
+        if let Option::Some(e) = f.effects {
+            if !e.is_pure {
+                let names: Vec<string> = Vec::new();
+                for n in e.uses {
+                    names.push(n.text);
+                }
+                d.clauses.push(new Clause("uses", "{" + names.join(", ") + "}"));
+            }
+        }
+        if f.constraints.len() > 0 {
+            let parts: Vec<string> = Vec::new();
+            for c in f.constraints {
+                let args: Vec<string> = Vec::new();
+                for t in c.args {
+                    args.push(self.text(t.start, t.end));
+                }
+                parts
+                    .push(
+                        c.name.text + if args.len() > 0 {
+                            "<" + args.join(", ") + ">"
+                        } else {
+                            ""
+                        },
+                    );
+            }
+            d.clauses.push(new Clause("where", parts.join(", ")));
+        }
+        for c in f.contracts {
+            d.clauses.push(self.contract(c));
+        }
+        return d;
+    }
+
+    fn contract(Contract c) -> Clause {
+        let word = match c.kind {
+            ContractKind::Requires => "requires",
+            ContractKind::Ensures => "ensures",
+            ContractKind::Invariant => "invariant",
+            ContractKind::Decreases => "decreases",
+        };
+        return new Clause(word, tail(self.text(c.start, c.end), word.len()).trim());
+    }
+
+    fn macro_of(Item item, MacroDecl m) -> Decl {
+        let d = self.start("macro", m.name, item.docs, item.attrs, item.start, m.body.start);
+        d.params = self.params(m.params);
+        if let Option::Some(t) = m.returns {
+            d.returns = Option::Some(self.text(t.start, t.end));
+        }
+        return d;
+    }
+
+    fn class_of(Item item, Class c) -> Decl {
+        let end = self.brace(after(c.name, c.type_params));
+        if c.invariants.len() > 0 {
+            end = c.invariants[0].start;
+        }
+        let d = self.start("class", c.name, item.docs, item.attrs, item.start, end);
+        d.generics = self.generics(c.type_params, c.name);
+        d.modifiers = words_before(d.signature, "class");
+        for x in c.invariants {
+            d.invariants.push(self.contract(x).text);
+        }
+        for f in c.fields {
+            d.members.push(self.field(f));
+        }
+        return d;
+    }
+
+    fn field(ClassField f) -> Decl {
+        let d = self.start("field", f.name, f.docs, f.attrs, f.start, f.end);
+        d.ty = Option::Some(self.text(f.ty.start, f.ty.end));
+        d.public = f.public;
+        if f.public {
+            d.modifiers.push("pub");
+        }
+        match f.modifier {
+            FieldModifier::Const => d.modifiers.push("const"),
+            FieldModifier::Static => d.modifiers.push("static"),
+            FieldModifier::Instance => {},
+        }
+        return d;
+    }
+
+    fn enum_of(Item item, Enum e) -> Decl {
+        let d = self.start(
+            "enum",
+            e.name,
+            item.docs,
+            item.attrs,
+            item.start,
+            self.brace(after(e.name, e.type_params)),
+        );
+        d.generics = self.generics(e.type_params, e.name);
+        d.modifiers = words_before(d.signature, "enum");
+        for v in e.variants {
+            d.members.push(self.variant(v));
+        }
+        return d;
+    }
+
+    fn variant(Variant v) -> Decl {
+        let d = self.start("variant", v.name, v.docs, v.attrs, v.start, v.end);
+        match v.payload {
+            VariantPayload::Unit => {},
+            default => {
+                d.value = Option::Some(tail(d.signature, v.name.text.len()).trim());
+            },
+        }
+        return d;
+    }
+
+    fn members(Vec<Item> list, string inside) -> Vec<Decl> {
+        let out: Vec<Decl> = Vec::new();
+        for m in list {
+            if let Option::Some(d) = self.item(m, inside) {
+                out.push(d);
+            }
+        }
+        return out;
+    }
+
+    fn trait_of(Item item, Trait t) -> Decl {
+        let d = self.start(
+            "trait",
+            t.name,
+            item.docs,
+            item.attrs,
+            item.start,
+            self.brace(after(t.name, t.type_params)),
+        );
+        d.generics = self.generics(t.type_params, t.name);
+        d.modifiers = words_before(d.signature, "trait");
+        d.members = self.members(t.members, "trait");
+        return d;
+    }
+
+    fn impl_of(Item item, Impl i) -> Decl {
+        let head = self.head(item.start, item.attrs);
+        let text = self.text(head, self.brace(i.target.end));
+        let d = Decl::new("impl", "", self.file, self.stub);
+        d.line = self.lines.line(head) + 1;
+        d.target = tail(text, 4).trim();
+        let middle = find_at(d.target, " for ", 0);
+        if i.of.is_some() && middle > 0 {
+            d.trait_name = Option::Some(cut(d.target, 0, middle).trim());
+            d.target = tail(d.target, middle + 5).trim();
+        }
+        d.name = bare(d.target);
+        d.members = self.members(i.members, "impl");
+        return d;
+    }
+
+    fn alias(Item item, TypeAlias a, string inside) -> Decl {
+        let kind = if inside == "trait" {
+            "associated type"
+        } else {
+            "type"
+        };
+        let d = self.start(kind, a.name, item.docs, item.attrs, item.start, item.end);
+        d.generics = self.generics(a.type_params, a.name);
+        if let Option::Some(t) = a.ty {
+            d.value = Option::Some(self.text(t.start, t.end));
+        }
+        return d;
+    }
+
+    fn binding(Item item, Binding b) -> Decl {
+        let kind = match b.kind {
+            BindingKind::StaticLet => "static",
+            default => "const",
+        };
+        let d = self.start(kind, b.name, item.docs, item.attrs, item.start, item.end);
+        if let BindingKind::Const = b.kind {
+            d.signature += ";";
+        }
+        if let Option::Some(t) = b.ty {
+            d.ty = Option::Some(self.text(t.start, t.end));
+        }
+        d.value = Option::Some(self.text(b.init.start, b.init.end));
+        return d;
+    }
+}
+
+/// Where the name and the type parameters end.
+fn after(Ident name, Vec<TypeParam> params) -> int {
+    return if params.len() > 0 {
+        params[params.len() - 1].name.end
+    } else {
+        name.end
+    };
+}
+
+/// A signature without the `;` or `,` after it.
+fn without_end(string s) -> string {
+    let end = s.len();
+    while end > 0 && (s[end - 1] == 59 || s[end - 1] == 44 || s[end - 1] == 32) {
+        end -= 1;
+    }
+    return cut(s, 0, end);
+}
+
+/// The words before the keyword.
+fn words_before(string signature, string keyword) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    for w in split_words(signature) {
+        if w == keyword {
+            return out;
+        }
+        out.push(w);
+    }
+    return Vec::new();
+}
+
+/// `a::Vec<T>` as `Vec`.
+fn bare(string name) -> string {
+    let end = find_at(name, "<", 0);
+    let base = if end < 0 {
+        name.trim()
+    } else {
+        cut(name, 0, end).trim()
+    };
+    let start = 0;
+    let at = find_at(base, "::", 0);
+    while at >= 0 {
+        start = at + 2;
+        at = find_at(base, "::", start);
+    }
+    return tail(base, start);
+}
+
+/// The source with its comments taken out.
+fn without_comments(string s) -> string {
+    if find_at(s, "//", 0) < 0 && find_at(s, "/*", 0) < 0 {
+        return s;
+    }
+    let out = "";
+    let start = 0;
+    let i = 0;
+    while i < s.len() {
+        if s[i] == 34 {
+            i += 1;
+            while i < s.len() && s[i] != 34 {
+                i += if s[i] == 92 {
+                    2
+                } else {
+                    1
+                };
+            }
+            i += 1;
+        } else if starts_at(s, i, "//") {
+            out += cut(s, start, i);
+            while i < s.len() && s[i] != 10 {
+                i += 1;
+            }
+            start = i;
+        } else if starts_at(s, i, "/*") {
+            out = out + cut(s, start, i) + " ";
+            let depth = 0;
+            while i < s.len() {
+                if starts_at(s, i, "/*") {
+                    depth += 1;
+                    i += 2;
+                } else if starts_at(s, i, "*/") {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    return out + tail(s, start);
+}

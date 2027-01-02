@@ -1,0 +1,473 @@
+// What `coil doc` knows about libraries: what `--format json` writes and what
+// every template sees, in this order. `SCHEMA` goes up when a field changes
+// its meaning or goes away; a new field keeps it.
+use template::value::{Object, Value, text_value, texts};
+
+const SCHEMA = 1;
+
+/// Everything one run documents.
+class DocSet {
+    /// The version of the program that wrote it.
+    pub generator: string,
+    pub libraries: Vec<Library>,
+}
+
+/// Where the modules of a library come from.
+enum Origin {
+    /// A module of the compiler: doc stubs, where every item is API.
+    Builtin,
+    /// Written in Coil and part of the compiler.
+    Embedded,
+    Stdlib,
+    Package,
+    /// The project being documented.
+    Project,
+}
+
+/// One library: the language, the standard library, a package or a project.
+class Library {
+    /// `lang`, `stdlib`, `json`: the ids of its items start with it.
+    pub key: string,
+    pub name: string,
+    /// The name of the repository, such as `coil-json`.
+    pub repo: Option<string>,
+    /// The commit of the sources.
+    pub commit: Option<string>,
+    /// The libraries its docs may link to, in the order they are searched.
+    pub deps: Vec<string>,
+    /// The prefixes it imports dependencies under, each with the key of the
+    /// library. Docs reach such a library through the prefix alone.
+    pub prefixes: Vec<(string, string)>,
+    pub modules: Vec<Module>,
+    /// The directory of its pages in the output; empty for the output itself.
+    pub out: string,
+    /// What absolute links to its pages start with.
+    pub base_url: string,
+    /// Values for the theme from `coil-doc.toml`.
+    pub vars: Object,
+    /// Documented elsewhere: links to it go to `base_url`.
+    pub external: bool,
+}
+
+/// One module, such as `io::fs`.
+class Module {
+    pub path: string,
+    pub origin: Origin,
+    /// In scope without a `use`.
+    pub auto: bool,
+    /// `title:` and `description:` of its intro file.
+    pub title: Option<string>,
+    pub description: Option<string>,
+    /// The `//!` lines, or the text of the intro file.
+    pub docs: Docs,
+    pub items: Vec<Entry>,
+    /// The `pub use` of the module.
+    pub reexports: Vec<Reexport>,
+    /// The modules right below it that have pages.
+    pub submodules: Vec<string>,
+    /// Whether it or a module below it has items.
+    pub has_page: bool,
+    /// `io/fs`, without an extension.
+    pub page: string,
+}
+
+/// A name that a module takes from another one.
+class Reexport {
+    pub name: string,
+    /// `a::x`, as written.
+    pub path: string,
+    /// The id of what it names, if that is documented.
+    pub target: Option<string>,
+}
+
+/// A documented item, or a member of one.
+class Entry {
+    /// `json/json::Json`: library, module, name. A member adds `::member`.
+    pub id: string,
+    /// fn, macro, class, enum, trait, type, const, static, primitive,
+    /// keyword; for a member: method, static method, field, variant,
+    /// associated type.
+    pub kind: string,
+    pub name: string,
+    pub module: string,
+    /// The type a member belongs to.
+    pub parent: Option<string>,
+    /// As written, without docs, attributes, contracts and body.
+    pub signature: string,
+    /// What stands between `<` and `>`.
+    pub generics: string,
+    pub params: Vec<Param>,
+    pub returns: Option<string>,
+    pub clauses: Vec<Clause>,
+    /// The `invariant` expressions of a class.
+    pub invariants: Vec<string>,
+    /// The type of a field or constant.
+    pub ty: Option<string>,
+    /// What a type alias stands for, the value of a constant, the payload of
+    /// a variant.
+    pub value: Option<string>,
+    pub public: bool,
+    /// The words before the keyword: `pub`, `static`, `pure`.
+    pub modifiers: Vec<string>,
+    /// The traits in `#[derive(…)]`.
+    pub derives: Vec<string>,
+    /// From a doc stub.
+    pub stub: bool,
+    pub source: Source,
+    pub docs: Docs,
+    /// The other declarations of the same name.
+    pub overloads: Vec<Overload>,
+    pub members: Vec<Entry>,
+    pub trait_impls: Vec<TraitImpl>,
+    /// The types that implement a trait.
+    pub implementors: Vec<Implementor>,
+    /// `use module::{Name};`
+    pub import_line: Option<string>,
+    /// `io/fs/File`, without an extension.
+    pub page: string,
+    /// Where on `page` it stands, if it has no page of its own.
+    pub anchor: Option<string>,
+}
+
+/// Another declaration of a name.
+class Overload {
+    pub signature: string,
+    pub params: Vec<Param>,
+    pub returns: Option<string>,
+    pub clauses: Vec<Clause>,
+    pub docs: Docs,
+    pub source: Source,
+}
+
+class Param {
+    pub name: string,
+    pub ty: string,
+    /// Written `T... name`.
+    pub rest: bool,
+    /// Its own `///` lines, and the same with links.
+    pub doc: Option<string>,
+    pub doc_linked: Option<string>,
+}
+
+class Clause {
+    /// uses, where, requires, ensures.
+    pub kind: string,
+    pub text: string,
+}
+
+class TraitImpl {
+    /// As written: `Into<string>`.
+    pub name: string,
+    pub id: Option<string>,
+    /// The type as written.
+    pub target: string,
+    /// From `#[derive(…)]`.
+    pub derived: bool,
+    pub source: Option<Source>,
+}
+
+class Implementor {
+    pub name: string,
+    pub id: Option<string>,
+}
+
+/// Where something is declared.
+class Source {
+    /// From the root of its library.
+    pub file: string,
+    pub line: int,
+    pub url: Option<string>,
+}
+
+/// Docs in parts. In each `linked` text, inline code that names an item is a
+/// link to `item:<id>`; what writes the text makes a URL of it.
+class Docs {
+    pub raw: string,
+    pub linked: string,
+    /// The first paragraph, on one line.
+    pub summary: string,
+    pub summary_linked: string,
+    /// What follows, up to the first `# Section`.
+    pub body: string,
+    pub body_linked: string,
+    pub sections: Vec<Section>,
+    pub examples: Vec<Example>,
+    /// The ids of what the docs link to.
+    pub mentions: Vec<string>,
+}
+
+class Section {
+    pub title: string,
+    pub markdown: string,
+    pub linked: string,
+}
+
+class Example {
+    /// run, no_run, should_panic, compile_fail, ignore.
+    pub mode: string,
+    /// Without the lines hidden with `# `.
+    pub code: string,
+    /// What a doc-test compiles.
+    pub program: string,
+}
+
+impl Docs {
+    pub static fn none() -> Docs {
+        return new Docs("", "", "", "", "", "", Vec::new(), Vec::new(), Vec::new());
+    }
+
+    pub fn value() -> Value {
+        let o = Object::new();
+        o.add("raw", text_value(self.raw));
+        o.add("linked", text_value(self.linked));
+        o.add("summary", text_value(self.summary));
+        o.add("summary_linked", text_value(self.summary_linked));
+        o.add("body", text_value(self.body));
+        o.add("body_linked", text_value(self.body_linked));
+        let sections: Vec<Value> = Vec::new();
+        for s in self.sections {
+            let x = Object::new();
+            x.add("title", text_value(s.title));
+            x.add("markdown", text_value(s.markdown));
+            x.add("linked", text_value(s.linked));
+            sections.push(Value::Map(x));
+        }
+        o.add("sections", Value::List(sections));
+        let examples: Vec<Value> = Vec::new();
+        for e in self.examples {
+            let x = Object::new();
+            x.add("mode", text_value(e.mode));
+            x.add("code", text_value(e.code));
+            x.add("program", text_value(e.program));
+            examples.push(Value::Map(x));
+        }
+        o.add("examples", Value::List(examples));
+        o.add("mentions", texts(self.mentions));
+        return Value::Map(o);
+    }
+}
+
+/// The text, or none.
+fn maybe(Option<string> s) -> Value {
+    return match s {
+        Option::Some(text) => text_value(text),
+        Option::None => Value::None,
+    };
+}
+
+impl Source {
+    pub fn value() -> Value {
+        let o = Object::new();
+        o.add("file", text_value(self.file));
+        o.add("line", Value::Int(self.line));
+        o.add("url", maybe(self.url));
+        return Value::Map(o);
+    }
+}
+
+fn params_value(Vec<Param> list) -> Value {
+    let out: Vec<Value> = Vec::new();
+    for p in list {
+        let o = Object::new();
+        o.add("name", text_value(p.name));
+        o.add("type", text_value(p.ty));
+        o.add("rest", Value::Bool(p.rest));
+        o.add("doc", maybe(p.doc));
+        o.add("doc_linked", maybe(p.doc_linked));
+        out.push(Value::Map(o));
+    }
+    return Value::List(out);
+}
+
+fn clauses_value(Vec<Clause> list) -> Value {
+    let out: Vec<Value> = Vec::new();
+    for c in list {
+        let o = Object::new();
+        o.add("kind", text_value(c.kind));
+        o.add("text", text_value(c.text));
+        out.push(Value::Map(o));
+    }
+    return Value::List(out);
+}
+
+impl Entry {
+    pub fn value() -> Value {
+        let o = Object::new();
+        o.add("id", text_value(self.id));
+        o.add("kind", text_value(self.kind));
+        o.add("name", text_value(self.name));
+        o.add("module", text_value(self.module));
+        o.add("parent", maybe(self.parent));
+        o.add("signature", text_value(self.signature));
+        o.add("generics", text_value(self.generics));
+        o.add("params", params_value(self.params));
+        o.add("returns", maybe(self.returns));
+        o.add("clauses", clauses_value(self.clauses));
+        o.add("invariants", texts(self.invariants));
+        o.add("type", maybe(self.ty));
+        o.add("value", maybe(self.value));
+        o.add("public", Value::Bool(self.public));
+        o.add("modifiers", texts(self.modifiers));
+        o.add("derives", texts(self.derives));
+        o.add("stub", Value::Bool(self.stub));
+        o.add("source", self.source.value());
+        o.add("docs", self.docs.value());
+        let overloads: Vec<Value> = Vec::new();
+        for x in self.overloads {
+            overloads.push(x.value());
+        }
+        o.add("overloads", Value::List(overloads));
+        let members: Vec<Value> = Vec::new();
+        for m in self.members {
+            members.push(m.value());
+        }
+        o.add("members", Value::List(members));
+        let impls: Vec<Value> = Vec::new();
+        for t in self.trait_impls {
+            impls.push(t.value());
+        }
+        o.add("trait_impls", Value::List(impls));
+        let implementors: Vec<Value> = Vec::new();
+        for i in self.implementors {
+            let x = Object::new();
+            x.add("name", text_value(i.name));
+            x.add("id", maybe(i.id));
+            implementors.push(Value::Map(x));
+        }
+        o.add("implementors", Value::List(implementors));
+        o.add("import", maybe(self.import_line));
+        o.add("page", text_value(self.page));
+        o.add("anchor", maybe(self.anchor));
+        return Value::Map(o);
+    }
+}
+
+impl Overload {
+    pub fn value() -> Value {
+        let o = Object::new();
+        o.add("signature", text_value(self.signature));
+        o.add("params", params_value(self.params));
+        o.add("returns", maybe(self.returns));
+        o.add("clauses", clauses_value(self.clauses));
+        o.add("docs", self.docs.value());
+        o.add("source", self.source.value());
+        return Value::Map(o);
+    }
+}
+
+impl TraitImpl {
+    pub fn value() -> Value {
+        let o = Object::new();
+        o.add("trait", text_value(self.name));
+        o.add("trait_id", maybe(self.id));
+        o.add("target", text_value(self.target));
+        o.add("derived", Value::Bool(self.derived));
+        o.add(
+            "source",
+            match self.source {
+                Option::Some(s) => s.value(),
+                Option::None => Value::None,
+            },
+        );
+        return Value::Map(o);
+    }
+}
+
+impl Origin {
+    pub fn name() -> string {
+        return match self {
+            Origin::Builtin => "builtin",
+            Origin::Embedded => "embedded",
+            Origin::Stdlib => "stdlib",
+            Origin::Package => "package",
+            Origin::Project => "project",
+        };
+    }
+
+    pub static fn named(string name) -> Option<Origin> {
+        for o in [
+            Origin::Builtin,
+            Origin::Embedded,
+            Origin::Stdlib,
+            Origin::Package,
+            Origin::Project,
+        ] {
+            if o.name() == name {
+                return Option::Some(o);
+            }
+        }
+        return Option::None;
+    }
+}
+
+impl Module {
+    pub fn value() -> Value {
+        let o = Object::new();
+        o.add("path", text_value(self.path));
+        o.add("origin", text_value(self.origin.name()));
+        o.add("auto", Value::Bool(self.auto));
+        o.add("title", maybe(self.title));
+        o.add("description", maybe(self.description));
+        o.add("docs", self.docs.value());
+        let items: Vec<Value> = Vec::new();
+        for it in self.items {
+            items.push(it.value());
+        }
+        o.add("items", Value::List(items));
+        let reexports: Vec<Value> = Vec::new();
+        for r in self.reexports {
+            let x = Object::new();
+            x.add("name", text_value(r.name));
+            x.add("path", text_value(r.path));
+            x.add("target", maybe(r.target));
+            reexports.push(Value::Map(x));
+        }
+        o.add("reexports", Value::List(reexports));
+        o.add("submodules", texts(self.submodules));
+        o.add("has_page", Value::Bool(self.has_page));
+        o.add("page", text_value(self.page));
+        return Value::Map(o);
+    }
+}
+
+impl Library {
+    pub fn value() -> Value {
+        let o = Object::new();
+        o.add("key", text_value(self.key));
+        o.add("name", text_value(self.name));
+        o.add("repo", maybe(self.repo));
+        o.add("commit", maybe(self.commit));
+        o.add("deps", texts(self.deps));
+        if self.prefixes.len() > 0 {
+            let x = Object::new();
+            for (name, key) in self.prefixes {
+                x.add(name, text_value(key));
+            }
+            o.add("prefixes", Value::Map(x));
+        }
+        let modules: Vec<Value> = Vec::new();
+        for m in self.modules {
+            modules.push(m.value());
+        }
+        o.add("modules", Value::List(modules));
+        o.add("out", text_value(self.out));
+        o.add("base_url", text_value(self.base_url));
+        o.add("vars", Value::Map(self.vars));
+        o.add("external", Value::Bool(self.external));
+        return Value::Map(o);
+    }
+}
+
+impl DocSet {
+    pub fn value() -> Value {
+        let o = Object::new();
+        o.add("schema_version", Value::Int(SCHEMA));
+        o.add("generator", text_value(self.generator));
+        let list: Vec<Value> = Vec::new();
+        for l in self.libraries {
+            list.push(l.value());
+        }
+        o.add("libraries", Value::List(list));
+        return Value::Map(o);
+    }
+}

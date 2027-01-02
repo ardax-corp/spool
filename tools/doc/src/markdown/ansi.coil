@@ -1,0 +1,245 @@
+// Markdown for the terminal: paragraphs wrapped, headings bold, code
+// indented and in colours, tables as aligned rows.
+use markdown::blocks::parse_markdown;
+use markdown::code::colour;
+use markdown::code::is_coil;
+use markdown::code::language;
+use markdown::code::pieces;
+use markdown::tree::Block;
+use markdown::tree::CodeText;
+use markdown::tree::Grid;
+use markdown::tree::Inline;
+use markdown::tree::ListOf;
+use text::Text;
+use texts::{lines_of, split_at_all, swap};
+
+/// The space inside `code`, where a line does not break.
+const NO_BREAK = "\u{a0}";
+
+/// How the terminal is.
+class Style {
+    pub color: bool,
+    pub width: int,
+}
+
+impl Style {
+    /// `text` in the style of an escape code, such as `1;4`.
+    pub fn paint(string code, string text) -> string {
+        return if self.color && code != "" {
+            self.code(code) + text + self.code("0")
+        } else {
+            text
+        };
+    }
+
+    pub fn code(string code) -> string {
+        return if self.color {
+            "\x1b[" + code + "m"
+        } else {
+            ""
+        };
+    }
+}
+
+fn to_ansi(string md, Style style) -> string {
+    let w = new Writer("", "", style);
+    w.blocks(parse_markdown(md), 0);
+    if w.line.trim() != "" {
+        w.fill(0);
+        w.out += "\n";
+    }
+    return swap(w.out, NO_BREAK, " ").trim_end() + "\n";
+}
+
+/// How many columns the text takes, without its escapes.
+fn visible(string s) -> int {
+    let n = 0;
+    let escape = false;
+    for i in 0..s.len() {
+        let c = s[i] as int;
+        if c == 27 {
+            escape = true;
+        } else if escape {
+            escape = c != 109;
+        } else if (c & 192) != 128 {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+class Writer {
+    pub out: string,
+    /// The text that is not written yet.
+    pub line: string,
+    style: Style,
+}
+
+impl Writer {
+    /// Write the line, wrapped, after `indent` columns.
+    pub fn fill(int indent) {
+        let space = " ".repeat(indent);
+        let room = self.style.width - indent;
+        let used = 0;
+        for word in split_at_all(self.line.trim(), " ") {
+            if word == "" {
+                continue;
+            }
+            let n = visible(word);
+            if used > 0 && used + 1 + n > room {
+                self.out += "\n";
+                used = 0;
+            }
+            if used == 0 {
+                self.out += space;
+            } else {
+                self.out += " ";
+                used += 1;
+            }
+            self.out += word;
+            used += n;
+        }
+        self.line = "";
+    }
+
+    /// Blocks inside `depth` lists.
+    pub fn blocks(Vec<Block> list, int depth) {
+        for b in list {
+            match b {
+                Block::Plain(parts) => self.parts(parts),
+                Block::Paragraph(parts) => {
+                    self.parts(parts);
+                    self.fill(depth * 4);
+                    self.out += if depth > 0 {
+                        "\n"
+                    } else {
+                        "\n\n"
+                    };
+                },
+                Block::Heading(h) => {
+                    self.parts(h.text);
+                    self.out = self.out + self.style.paint("1;4", self.line.trim()) + "\n\n";
+                    self.line = "";
+                },
+                Block::Code(c) => self.code(c),
+                Block::Quote(body) => self.blocks(body, depth),
+                Block::List(l) => self.list(l, depth),
+                Block::Table(t) => self.table(t),
+                Block::Html(s) => {
+                    self.line += s;
+                },
+                Block::Rule => {},
+                Block::Note(n) => self.blocks(n.body, depth),
+            }
+        }
+    }
+
+    fn code(CodeText c) {
+        let text = c.text;
+        if is_coil(language(c.info ?? "")) {
+            text = "";
+            for p in pieces(c.text) {
+                text += self.style.paint(colour(p.kind), p.text);
+            }
+        }
+        for l in lines_of(text.trim_end()) {
+            self.out = self.out + "    " + l + "\n";
+        }
+        self.out += "\n";
+    }
+
+    fn list(ListOf l, int depth) {
+        if self.line.trim() != "" {
+            self.fill(depth * 4);
+            self.out += "\n";
+        }
+        for item in l.items {
+            self.line += "• ";
+            self.blocks(item, depth + 1);
+            if self.line.trim() != "" {
+                self.fill(depth * 4 + 2);
+                self.out += "\n";
+            }
+            self.line = "";
+        }
+        if depth == 0 {
+            self.out += "\n";
+        }
+    }
+
+    fn table(Grid t) {
+        let rows: Vec<Vec<string>> = Vec::new();
+        let widths: Vec<int> = Vec::new();
+        for row in t.rows {
+            let texts: Vec<string> = Vec::new();
+            for i in 0..row.len() {
+                self.parts(row[i]);
+                let s = self.line.trim();
+                self.line = "";
+                if i == widths.len() {
+                    widths.push(0);
+                }
+                if visible(s) > widths[i] {
+                    widths[i] = visible(s);
+                }
+                texts.push(s);
+            }
+            rows.push(texts);
+        }
+        for r in 0..rows.len() {
+            let line = "  ";
+            for i in 0..rows[r].len() {
+                let s = rows[r][i];
+                line += if r == 0 {
+                    self.style.paint("1", s)
+                } else {
+                    s
+                };
+                if i + 1 < rows[r].len() {
+                    line += " ".repeat(widths[i] - visible(s) + 2);
+                }
+            }
+            self.out = self.out + line.trim_end() + "\n";
+        }
+        self.out += "\n";
+    }
+
+    fn styled(string code, Vec<Inline> inner) {
+        self.line += self.style.code(code);
+        self.parts(inner);
+        self.line += self.style.code("0");
+    }
+
+    fn parts(Vec<Inline> list) {
+        for p in list {
+            match p {
+                Inline::Text(s) => {
+                    self.line += s;
+                },
+                Inline::Code(s) => {
+                    let t = swap(s, " ", NO_BREAK);
+                    self.line += if self.style.color {
+                        self.style.paint("36", t)
+                    } else {
+                        "`" + t + "`"
+                    };
+                },
+                Inline::Html(s) => {
+                    self.line += s;
+                },
+                Inline::Soft => {
+                    self.line += " ";
+                },
+                Inline::Hard => {
+                    self.line += "\n";
+                },
+                Inline::Emphasis(inner) => self.styled("3", inner),
+                Inline::Strong(inner) => self.styled("1", inner),
+                Inline::Struck(inner) => self.parts(inner),
+                Inline::Link(t) => self.parts(t.text),
+                Inline::Image(t) => self.parts(t.text),
+                Inline::NoteRef(_) => {},
+            }
+        }
+    }
+}

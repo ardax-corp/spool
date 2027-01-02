@@ -1,0 +1,937 @@
+// The command line of `coil-doc`; `coil doc` runs it.
+use collections::vec::VecEq;
+use config::{Config, LibraryConfig};
+use conv::parse_int;
+use env::{cwd, remove_var, set_var, var};
+use files::{is_absolute, join_path, name_of, parent_of, path_from, write};
+use io::fs::exists;
+use io::fs::is_dir;
+use io::fs::is_file;
+use io::fs::realpath;
+use io::fs::remove_dir_all;
+use io::sync::eprintln;
+use io::sync::print;
+use io::sync::println;
+use io::sync::write_all;
+use io::tty::is_tty;
+use io::tty::size;
+use io::close;
+use io::stdout;
+use markdown::ansi::{Style, to_ansi};
+use options::{CommandLine, Given, Opt, Positional, Times};
+use pages::{PageOptions, Renderer};
+use process::{Command, Stdio};
+use reference::assemble::VERSION;
+use reference::assemble::assemble;
+use reference::check::problems;
+use reference::find::Hit;
+use reference::find::all_of;
+use reference::find::find;
+use reference::find::search;
+use reference::library::Built;
+use reference::library::BuiltinsOf;
+use reference::library::Spec;
+use reference::library::build;
+use reference::model::DocSet;
+use reference::model::Origin;
+use string::{format, to_bytes};
+use target::os;
+use template::value::{Object, Value, json_pretty};
+use text::{Joined, Searchable, Text, find_at};
+use texts::{cut, is_digit, is_letter, is_word, lines_of, split_words, starts_at, tail};
+use theme::{builtin_theme, builtin_themes, load_theme, theme_names};
+
+const NOTES = "Examples:
+  coil doc                         HTML for ./src into target/doc
+  coil doc src --format markdown   Markdown pages
+  coil doc --format man            man pages (man3/*.3coil)
+  coil doc --format json -o -      the documentation model as JSON on stdout
+  coil doc --check                 report broken references and unparsed files
+  coil doc show Vec::push          read one item's docs in the terminal
+  coil doc search split            find items by name or summary
+
+A `coil-doc.toml` in the current directory (or --config FILE) configures
+libraries, the theme and its variables; flags override it.";
+
+fn flag(string long, string help) -> Opt {
+    return new Opt(long, "", "", Times::Flag, "", help);
+}
+
+fn one(string long, string value, string hint, string help) -> Opt {
+    return new Opt(long, "", value, Times::Once, hint, help);
+}
+
+fn many(string long, string value, string hint, string help) -> Opt {
+    return new Opt(long, "", value, Times::Many, hint, help);
+}
+
+/// What a command that looks things up has in common with the other one.
+fn lookup_options() -> Vec<Opt> {
+    return [
+        many(
+            "root",
+            "[NAME=]DIR",
+            "dir",
+            "Module roots of the project and its dependencies, `[NAME=]DIR` (repeatable)",
+        ),
+        many(
+            "dep",
+            "NAME:PREFIX",
+            "",
+            "A dependency the project imports under a prefix, `NAME:PREFIX` (repeatable): `PREFIX::io::sync::println` names an item of NAME",
+        ),
+        flag("no-builtins", "Leave out the compiler's builtin modules"),
+    ];
+}
+
+fn show_line() -> CommandLine {
+    let options = lookup_options();
+    options.push(flag("markdown", "Print Markdown instead of formatted text"));
+    options.push(flag("no-pager", "Do not page the output"));
+    options
+        .push(
+            one(
+                "color",
+                "WHEN",
+                "values:auto,always,never",
+                "Color; auto: on a terminal, unless NO_COLOR is set (default: auto)",
+            ),
+        );
+    return new CommandLine(
+        "show",
+        "Show one item's documentation in the terminal",
+        [
+            new Positional(
+                "NAME",
+                Times::Once,
+                true,
+                "",
+                "`Vec`, `Vec::push`, `io::fs::read_file`, `json::Json`, a keyword",
+            ),
+        ],
+        options,
+        Vec::new(),
+        "",
+    );
+}
+
+fn search_line() -> CommandLine {
+    let options = lookup_options();
+    options.push(one("limit", "LIMIT", "", "Most results to print (default: 30)"));
+    return new CommandLine(
+        "search",
+        "Search items by name and summary",
+        [
+            new Positional(
+                "QUERY",
+                Times::Many,
+                false,
+                "",
+                "Words to look for in names and summaries",
+            ),
+        ],
+        options,
+        Vec::new(),
+        "",
+    );
+}
+
+fn theme_line() -> CommandLine {
+    return new CommandLine(
+        "theme",
+        "List the built-in themes, or copy one to a directory to customize it",
+        [
+            new Positional("NAME", Times::Once, false, "", "Copy this built-in theme ..."),
+            new Positional("DIR", Times::Once, false, "dir", "... into this directory"),
+        ],
+        Vec::new(),
+        Vec::new(),
+        "",
+    );
+}
+
+fn command_line() -> CommandLine {
+    return new CommandLine(
+        "coil-doc",
+        "Generate documentation from `///` comments",
+        [
+            new Positional(
+                "PATH",
+                Times::Many,
+                false,
+                "file",
+                "Module roots (directories) or single `.coil` files; default `src`",
+            ),
+        ],
+        [
+            new Opt(
+                "out",
+                "o",
+                "DIR",
+                Times::Once,
+                "dir",
+                "Output directory (`-` with `--format json`: stdout)",
+            ),
+            new Opt(
+                "format",
+                "f",
+                "FORMAT",
+                Times::Once,
+                "values:html,markdown,man,json",
+                "Output format (default html, or the theme's)",
+            ),
+            one(
+                "theme",
+                "NAME|DIR",
+                "",
+                "A built-in theme (`coil doc theme` lists them) or a theme directory",
+            ),
+            one("templates", "DIR", "dir", "Templates that override the theme's (same file names)"),
+            many("css", "FILE", "file", "Extra stylesheet for HTML output (repeatable)"),
+            many(
+                "var",
+                "NAME=VALUE",
+                "",
+                "Theme variable `name=value` (repeatable; `vars.name` in templates)",
+            ),
+            one(
+                "config",
+                "FILE",
+                "file",
+                "Configuration file (default: ./coil-doc.toml when it exists)",
+            ),
+            one("title", "TITLE", "", "Title of the documentation (default: the library name)"),
+            one("name", "NAME", "", "Library name (default: the current directory's name)"),
+            new Opt(
+                "builtins",
+                "",
+                "DIR",
+                Times::Maybe,
+                "",
+                "Also document the compiler's builtin modules, primitive types and keywords (as the installed coil has them, or from a coil-lang checkout at DIR)",
+            ),
+            flag("all", "Document every declaration, not only documented ones"),
+            one(
+                "source-url",
+                "URL",
+                "",
+                "Link each item to its source: `https://host/repo/blob/{commit}/{path}#L{line}`",
+            ),
+            one("commit", "COMMIT", "", "Commit for `{commit}` in --source-url"),
+            flag("clean", "Empty the output directory first"),
+            flag(
+                "check",
+                "Check only: files that do not parse and `a::b` references in docs that name nothing; exit 1 when there are any",
+            ),
+            many(
+                "root",
+                "[NAME=]DIR",
+                "dir",
+                "A dependency's module root, `[NAME=]DIR` (repeatable): documented alongside, after the builtins and the roots before it, and linked from the documentation of the PATHs",
+            ),
+            many(
+                "dep",
+                "[FROM/]NAME:PREFIX",
+                "",
+                "A dependency imported under a prefix, `[FROM/]NAME:PREFIX` (repeatable): the library NAME (a `--root NAME=DIR`) as FROM's docs name it (`use PREFIX::io::sync`); FROM is a `--root` name, or the project when left out",
+            ),
+            flag("open", "Open the HTML index in a browser afterwards"),
+            new Opt("quiet", "q", "", Times::Flag, "", "Print only errors"),
+        ],
+        [show_line(), search_line(), theme_line()],
+        NOTES,
+    );
+}
+
+/// Run with the words behind the program's name; the exit code.
+fn run(Vec<string> words) -> int {
+    let line = command_line();
+    let name = "coil-doc";
+    if words.len() > 0 && words[0] == "--completion-spec" {
+        return said(line.completions());
+    }
+    let rest = words;
+    if words.len() > 0 {
+        for c in line.commands {
+            if c.name == words[0] {
+                line = c;
+                name = "coil-doc " + c.name;
+                rest.remove(0);
+                break;
+            }
+        }
+    }
+    for w in rest {
+        if w == "--" {
+            break;
+        }
+        if w == "--help" || w == "-h" {
+            return said(line.help(name));
+        }
+        if name == "coil-doc" && (w == "--version" || w == "-V") {
+            return said("coil-doc " + VERSION + "\n");
+        }
+    }
+    let given = match line.parse(rest) {
+        Result::Ok(g) => g,
+        Result::Err(why) => {
+            complain(why + "\n\n" + line.usage(name) + "\n\nFor more information, try `--help`.");
+            return 2;
+        },
+    };
+    let result = if line.name == "show" {
+        show(given)
+    } else if line.name == "search" {
+        search_for(given)
+    } else if line.name == "theme" {
+        copy_theme(given.words)
+    } else {
+        document(given)
+    };
+    return match result {
+        Result::Ok(code) => code,
+        Result::Err(why) => {
+            complain(why);
+            1
+        },
+    };
+}
+
+fn said(string text) -> int {
+    return match print(text) {
+        Result::Ok(_) => 0,
+        // Nobody reads it, such as `head`.
+        Result::Err(_) => 1,
+    };
+}
+
+fn complain(string text) {
+    warn("coil doc: " + text);
+}
+
+fn warn(string line) {
+    eprintln(line).unwrap_or(0);
+}
+
+// ---- documents ----
+/// How long a run may take is not the question here: everything is read
+/// first, so a page can link to any item.
+fn document(Given o) -> Result<int, string> {
+    let config = read_config(o.get("config"))?;
+    let libraries = if config.libraries.len() == 0 || o.words.len() > 0 {
+        libraries_of(o)?
+    } else {
+        config.libraries
+    };
+    let specs: Vec<Spec> = Vec::new();
+    for l in libraries {
+        if o.has("all") || config.all {
+            l.all = true;
+        }
+        specs.push(spec_of(l, libraries.len() == 1));
+    }
+    let built = build_all(specs)?;
+    let set = assemble(built);
+    let quiet = o.has("quiet");
+    if o.has("check") {
+        let found = problems(built, set);
+        for p in found {
+            warn(p);
+        }
+        if !quiet {
+            complain(found.len().show() + " problem(s)");
+        }
+        return if found.len() == 0 {
+            0
+        } else {
+            1
+        };
+    }
+    for b in built {
+        for (file, why) in b.errors {
+            warn(format("warning: %s does not parse, skipped: %s", file, why));
+        }
+    }
+    let form = (o.get("format") ?? config.format ?? "").to_lower();
+    let known: Vec<string> = ["", "html", "markdown", "man", "json"];
+    if !known.contains(form) {
+        raise format("unknown format `%s` (possible: html, markdown, man, json)", form);
+    }
+    let out = o.get("out") ?? config.dir ?? "target/doc";
+    if form == "json" {
+        let text = json_pretty(set.value(), "  ", "") + "\n";
+        if out == "-" {
+            return said(text);
+        }
+        let file = join_path(out, "docs.json");
+        write(file, text)?;
+        if !quiet {
+            said("wrote " + file + "\n");
+        }
+        return 0;
+    }
+    let theme = load_theme(
+        o.get("theme") ??
+        config.theme ??
+        if form == "" || form == "html" {
+            "default"
+        } else {
+            form
+        },
+        o.get("templates").or(config.templates),
+    )?;
+    let options = new PageOptions(config.vars, config.css, o.get("title").or(config.title));
+    for v in o.all("var") {
+        let at = find_at(v, "=", 0);
+        if at < 0 {
+            raise "--var " + v + ": expected NAME=VALUE";
+        }
+        options.vars.set(cut(v, 0, at), Value::Str(tail(v, at + 1)));
+    }
+    for c in o.all("css") {
+        options.css.push(c);
+    }
+    if o.has("clean") || config.clean {
+        clean(out)?;
+    }
+    for d in config.clean_dirs {
+        clean(join_path(out, d))?;
+    }
+    let renderer = Renderer::new(set, theme, options);
+    let n = renderer.write_all(out)?;
+    if !quiet {
+        said(format("wrote %i page(s) to %s\n", n, out));
+    }
+    if o.has("open") {
+        open(join_path(out, theme.meta.index_file + "." + theme.meta.extension));
+    }
+    return 0;
+}
+
+fn read_config(Option<string> path) -> Result<Config, string> {
+    return match path {
+        Option::Some(p) => Config::load(p)?,
+        Option::None => if is_file("coil-doc.toml").unwrap_or(false) {
+            Config::load("coil-doc.toml")?
+        } else {
+            Config::none()
+        },
+    };
+}
+
+fn build_all(Vec<Spec> specs) -> Result<Vec<Built>, string> {
+    let out: Vec<Built> = Vec::new();
+    for s in specs {
+        out.push(build(s)?);
+    }
+    return out;
+}
+
+/// The project of the command line, and then the libraries it depends on.
+fn libraries_of(Given o) -> Result<Vec<LibraryConfig>, string> {
+    let here = name_of(cwd().unwrap_or(""));
+    let name = o.get("name") ?? if here == "" {
+        "docs"
+    } else {
+        here
+    };
+    let project = LibraryConfig::named(key_of(name), name);
+    let roots = o.all("root");
+    let paths = o.words;
+    // `--builtins` alone documents them; with roots it is about a project
+    // that links to them.
+    if paths.len() == 0 && (!o.has("builtins") || roots.len() > 0) {
+        if !is_dir("src").unwrap_or(false) {
+            raise "nothing to document: give a module root or `.coil` files (no ./src here)";
+        }
+        paths.push("src");
+    }
+    for p in paths {
+        if is_dir(p).unwrap_or(false) {
+            if project.root.is_some() {
+                raise "give one module root (a directory); use coil-doc.toml for more libraries";
+            }
+            project.root = Option::Some(p);
+        } else if is_file(p).unwrap_or(false) {
+            project.files.push(p);
+        } else {
+            raise "not found: " + p;
+        }
+    }
+    project.source_url = o.get("source-url");
+    project.commit = o.get("commit");
+    let builtins = match o.get("builtins") {
+        Option::Some(dir) => if dir == "" {
+            BuiltinsOf::Coil
+        } else {
+            BuiltinsOf::Checkout(dir)
+        },
+        Option::None => BuiltinsOf::Nothing,
+    };
+    if roots.len() == 0 {
+        project.builtins = builtins;
+        return with_deps([project], o.all("dep"))?;
+    }
+    let out: Vec<LibraryConfig> = Vec::new();
+    if o.has("builtins") {
+        let lang = LibraryConfig::named("lang", "Coil");
+        lang.builtins = builtins;
+        project.deps.push("lang");
+        out.push(lang);
+    }
+    let taken: Vec<string> = [project.key, "lang"];
+    for i in 0..roots.len() {
+        let l = library_at(roots[i], i, taken)?;
+        l.deps = project.deps;
+        project.deps.push(l.key);
+        taken.push(l.key);
+        out.push(l);
+    }
+    // The project heads the index.
+    out.insert(0, project);
+    return with_deps(out, o.all("dep"))?;
+}
+
+/// The library of `--root [NAME=]DIR`. Without a name it is called like the
+/// directory the root is in, which is that of the repository.
+fn library_at(string arg, int i, Vec<string> taken) -> Result<LibraryConfig, string> {
+    let at = find_at(arg, "=", 0);
+    let given = if at > 0 && name_of(cut(arg, 0, at)) == cut(arg, 0, at) {
+        cut(arg, 0, at)
+    } else {
+        ""
+    };
+    let dir = if given == "" {
+        arg
+    } else {
+        tail(arg, at + 1)
+    };
+    if !is_dir(dir).unwrap_or(false) {
+        raise "not a directory: " + dir;
+    }
+    let name = if given == "" {
+        name_of(parent_of(realpath(dir).unwrap_or("")))
+    } else {
+        given
+    };
+    if name == "" {
+        name = "root" + i.show();
+    }
+    let key = key_of(name);
+    let out = LibraryConfig::named(
+        if taken.contains(key) {
+            key + "-" + i.show()
+        } else {
+            key
+        },
+        name,
+    );
+    out.root = Option::Some(dir);
+    return out;
+}
+
+fn key_of(string name) -> string {
+    let out = "";
+    for i in 0..name.len() {
+        let c = name[i];
+        if is_letter(c) || is_digit(c) {
+            out += cut(name, i, i + 1).to_lower();
+        } else if out != "" && ((c as int) & 192) != 128 {
+            out += "-";
+        }
+    }
+    while out.ends_with("-") {
+        out = cut(out, 0, out.len() - 1);
+    }
+    return if out == "" {
+        "lib"
+    } else {
+        out
+    };
+}
+
+/// What `--dep [FROM/]NAME:PREFIX` says.
+class Dep {
+    /// Empty for the project.
+    pub from: string,
+    pub name: string,
+    pub prefix: string,
+}
+
+fn read_dep(string arg) -> Result<Dep, string> {
+    let slash = find_at(arg, "/", 0);
+    let rest = tail(arg, slash + 1);
+    let at = find_at(rest, ":", 0);
+    let prefix = tail(rest, at + 1);
+    let good = at > 0 && prefix != "" && !is_digit(prefix[0]);
+    for i in 0..prefix.len() {
+        good = good && is_word(prefix[i]);
+    }
+    if !good {
+        raise "--dep " + arg + ": expected [FROM/]NAME:PREFIX, the prefix one identifier";
+    }
+    return new Dep(
+        if slash < 0 {
+            ""
+        } else {
+            cut(arg, 0, slash)
+        },
+        cut(rest, 0, at),
+        prefix,
+    );
+}
+
+/// Tell each library under which prefixes it imports others.
+fn with_deps(Vec<LibraryConfig> libraries, Vec<string> deps) -> Result<Vec<LibraryConfig>, string> {
+    for arg in deps {
+        let d = read_dep(arg)?;
+        let of = library_named(libraries, d.name, arg)?;
+        let key = libraries[of].key;
+        let at = if d.from == "" {
+            0
+        } else {
+            library_named(libraries, d.from, arg)?
+        };
+        if !libraries[at].deps.contains(key) {
+            libraries[at].deps.push(key);
+        }
+        libraries[at].add_prefix(d.prefix, key);
+    }
+    return libraries;
+}
+
+fn library_named(Vec<LibraryConfig> libraries, string name, string arg) -> Result<int, string> {
+    for i in 0..libraries.len() {
+        if is_called(libraries[i].key, libraries[i].name, name) {
+            return i;
+        }
+    }
+    raise format("--dep %s: no --root library named `%s`", arg, name);
+}
+
+fn is_called(string key, string own, string name) -> bool {
+    return own == name || key == name || key == key_of(name);
+}
+
+fn spec_of(LibraryConfig c, bool single) -> Spec {
+    let only_builtins = c.root.is_none() &&
+                        match c.builtins {
+        BuiltinsOf::Nothing => false,
+        default => true,
+    };
+    let repo_dir = c.repo_dir ??
+                   match c.root {
+        Option::Some(r) => parent_of(r),
+        Option::None => cwd().unwrap_or(""),
+    };
+    return new Spec(
+        c.key,
+        c.name,
+        c.origin ??
+        if only_builtins {
+            Origin::Builtin
+        } else {
+            Origin::Project
+        },
+        c.repo,
+        c.commit.or_else(fn () use (repo_dir) => git_head(repo_dir)),
+        c.root,
+        c.files,
+        repo_dir,
+        c.source_url,
+        c.intros,
+        c.deps,
+        c.prefixes,
+        c.builtins,
+        c.all,
+        c.auto_modules,
+        c.out ?? if single {
+            ""
+        } else {
+            c.key
+        },
+        c.base_url,
+        c.vars,
+    );
+}
+
+/// The commit that is checked out, if the directory is that of a repository.
+fn git_head(string dir) -> Option<string> {
+    if dir == "" || !exists(join_path(dir, ".git")).unwrap_or(false) {
+        return Option::None;
+    }
+    let git = Command::new("git");
+    git.args(["-C", dir, "rev-parse", "HEAD"]);
+    git.stderr(Stdio::Null);
+    return match git.output() {
+        Result::Ok(out) => {
+            let head = out.stdout.trim();
+            if out.status == 0 && head != "" {
+                Option::Some(head)
+            } else {
+                Option::None
+            }
+        },
+        Result::Err(_) => Option::None,
+    };
+}
+
+/// Whether a whole path may be output: not the root of a disk, the directory
+/// the program runs in, one above it, or the home of the user.
+fn is_output(string whole, string here, string home) -> bool {
+    let start = path_from("", whole) + "/";
+    return is_absolute(whole) &&
+           name_of(whole) != "" &&
+           !starts_at(path_from("", here) + "/", 0, start) &&
+           !starts_at(path_from("", home) + "/", 0, start);
+}
+
+/// Remove an output directory.
+fn clean(string dir) -> Result<(), string> {
+    if !exists(dir).unwrap_or(false) {
+        return;
+    }
+    let home = var(if os() == "windows" {
+        "USERPROFILE"
+    } else {
+        "HOME"
+    })
+        .unwrap_or("");
+    // What is not known is not removed.
+    let whole = realpath(dir).unwrap_or("");
+    let here = realpath(".").unwrap_or(whole);
+    if !is_output(whole, here, realpath(home).unwrap_or(home)) {
+        raise "refusing to clean " + dir;
+    }
+    if let Result::Err(e) = remove_dir_all(dir) {
+        raise format("%s: %v", dir, e);
+    }
+}
+
+fn open(string path) {
+    let program = if os() == "macos" {
+        "open"
+    } else if os() == "windows" {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let c = Command::new(program);
+    c.arg(path);
+    if let Result::Err(e) = c.spawn() {
+        complain(format("could not open %s: %v", path, e));
+    }
+}
+
+// ---- themes ----
+fn copy_theme(Vec<string> words) -> Result<int, string> {
+    if words.len() == 0 {
+        for t in builtin_themes() {
+            // The comment at the start of its `theme.toml` says what it is.
+            let about: Vec<string> = Vec::new();
+            for line in lines_of(t.file("theme.toml") ?? "") {
+                if !starts_at(line, 0, "#") {
+                    break;
+                }
+                about.push(tail(line, 1).trim());
+            }
+            said(t.name.pad_right(10, " ") + " " + about.join(" ") + "\n");
+        }
+        return 0;
+    }
+    let theme = match builtin_theme(words[0]) {
+        Option::Some(t) => t,
+        Option::None => raise format(
+            "no built-in theme `%s` (built-in: %s)",
+            words[0],
+            theme_names(),
+        ),
+    };
+    let dir = if words.len() > 1 {
+        words[1]
+    } else {
+        theme.name
+    };
+    for (name, _) in theme.files {
+        if exists(join_path(dir, name)).unwrap_or(false) {
+            raise join_path(dir, name) + " exists; not overwriting";
+        }
+    }
+    for (name, text) in theme.files {
+        write(join_path(dir, name), text)?;
+    }
+    return said(format("copied theme `%s` to %s (use it with --theme %s)\n", theme.name, dir, dir));
+}
+
+// ---- look up ----
+/// Everything a name may be found in: the builtins, then the roots, each
+/// with links to what is before it.
+fn lookup_set(Given o) -> Result<DocSet, string> {
+    let specs: Vec<Spec> = Vec::new();
+    let keys: Vec<string> = Vec::new();
+    if !o.has("no-builtins") {
+        let lang = LibraryConfig::named("lang", "Coil");
+        lang.builtins = BuiltinsOf::Coil;
+        specs.push(spec_of(lang, false));
+        keys.push("lang");
+    }
+    let roots = o.all("root");
+    for i in 0..roots.len() {
+        let l = library_at(roots[i], i, keys)?;
+        l.deps = keys;
+        keys.push(l.key);
+        specs.push(spec_of(l, false));
+    }
+    if specs.len() == 0 {
+        raise "nothing to search: give --root or keep the builtins";
+    }
+    return assemble(build_all(specs)?);
+}
+
+/// What a name means to the project: behind the prefix of a dependency, only
+/// what that library has.
+fn named(DocSet set, string name, Vec<string> deps) -> Result<Vec<Hit>, string> {
+    for arg in deps {
+        let d = read_dep(arg)?;
+        let start = d.prefix + "::";
+        if d.from != "" || !starts_at(name, 0, start) {
+            continue;
+        }
+        for l in set.libraries {
+            if is_called(l.key, l.name, d.name) {
+                let out: Vec<Hit> = Vec::new();
+                for h in find(set, tail(name, start.len())) {
+                    if starts_at(h.id, 0, l.key + "/") {
+                        out.push(h);
+                    }
+                }
+                return out;
+            }
+        }
+    }
+    return find(set, name);
+}
+
+fn show(Given o) -> Result<int, string> {
+    let set = lookup_set(o)?;
+    let name = o.words[0].trim();
+    let hits = named(set, name, o.all("dep"))?;
+    if hits.len() == 0 {
+        let near = search(set, name, 8);
+        let out = "nothing named `" + name + "`";
+        if near.len() > 0 {
+            out += "; did you mean:";
+        }
+        for h in near {
+            out += "\n  " + h.label;
+        }
+        raise out;
+    }
+    if hits.len() > 1 {
+        warn("`" + name + "` names more than one item:");
+        for h in hits {
+            warn("  " + h.label);
+        }
+        return 1;
+    }
+    let options = new PageOptions(Object::new(), Vec::new(), Option::None);
+    let renderer = Renderer::new(set, load_theme("markdown", Option::None)?, options);
+    let page = match renderer.page_of(hits[0].id) {
+        Option::Some(p) => p,
+        Option::None => raise "no page for " + hits[0].id,
+    };
+    let text = renderer.render(page)?;
+    let terminal = is_tty(stdout());
+    if !o.has("markdown") {
+        let when = o.get("color") ?? "auto";
+        let color = when == "always" ||
+                    (when == "auto" && terminal && var("NO_COLOR").unwrap_or("") == "");
+        let (columns, _) = screen();
+        text = to_ansi(
+            text,
+            new Style(
+                color,
+                if columns > 100 {
+                    100
+                } else {
+                    columns
+                },
+            ),
+        );
+    }
+    return if terminal && !o.has("no-pager") {
+        paged(text)
+    } else {
+        said(text)
+    };
+}
+
+/// The columns and rows of the terminal.
+fn screen() -> (int, int) {
+    let (columns, rows) = size(stdout()).unwrap_or((80, 40));
+    return (number_in("COLUMNS") ?? columns, number_in("LINES") ?? rows);
+}
+
+fn number_in(string name) -> Option<int> {
+    return parse_int(var(name).unwrap_or("")).ok();
+}
+
+/// Print through `$PAGER`, or `less`, what is longer than the screen.
+fn paged(string text) -> int {
+    let (_, rows) = screen();
+    if lines_of(text).len() <= rows {
+        return said(text);
+    }
+    let words = split_words(var("PAGER").unwrap_or(""));
+    if words.len() == 0 {
+        words = ["less", "-R"];
+    }
+    let c = Command::new(words[0]);
+    for i in 1..words.len() {
+        c.arg(words[i]);
+    }
+    if words[0] == "less" && var("LESS").is_err() {
+        c.env("LESS", "FRX");
+    }
+    c.stdin(Stdio::Pipe);
+    return match c.spawn() {
+        Result::Ok(child) => {
+            if let Option::Some(pipe) = child.stdin() {
+                // It may end before it has read everything.
+                write_all(pipe, to_bytes(text)).unwrap_or(0);
+                close(pipe).unwrap_or(());
+            }
+            child.wait().unwrap_or(1)
+        },
+        Result::Err(_) => said(text),
+    };
+}
+
+fn search_for(Given o) -> Result<int, string> {
+    let limit = match parse_int(o.get("limit") ?? "30") {
+        Result::Ok(n) => n,
+        Result::Err(_) => raise "`--limit` is not a number",
+    };
+    let set = lookup_set(o)?;
+    let query = o.words.join(" ");
+    let hits = search(set, query, limit);
+    if hits.len() == 0 {
+        warn("nothing matches `" + query + "`");
+        return 1;
+    }
+    let width = 0;
+    for h in hits {
+        if h.label.len() > width {
+            width = h.label.len();
+        }
+    }
+    if width > 40 {
+        width = 40;
+    }
+    let out = "";
+    for h in hits {
+        out += h.label.pad_right(width, " ") + "  " + h.kind.pad_right(14, " ") + " " + h.summary +
+               "\n";
+    }
+    return said(out);
+}

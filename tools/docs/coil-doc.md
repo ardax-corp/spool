@@ -25,6 +25,37 @@ Template context: `docset`, `library`, `module`, `item`, `member`, `file`, `root
 
 `coil doc show NAME` renders the Markdown theme's page for one item and formats it for the terminal (`markup::to_ansi`), through `$PAGER` (default `less -R`) when stdout is a terminal; `NO_COLOR` turns colors off. `coil doc search WORDS` ranks names and summaries. Both read the builtins plus `--root [NAME=]DIR` directories (spool passes the project's). A build takes `--root` too: each one is a dependency library documented beside the project (after the builtins, as `lang`, when `--builtins` is given), and the project's docs link into them; `spool doc` passes the stdlib and every package this way. `--dep [FROM/]NAME:PREFIX` marks a library FROM (the project when left out) imports under a prefix: FROM's docs link `PREFIX::path` into NAME and reach NAME through the prefix only, and `show` takes the prefixed spelling (coil-lang `docs/internals/packages.md`, "Tools").
 
+## The generator in Coil
+
+[`tools/doc`](../doc) is the same command in Coil, on the parser of coil-lang's
+`self-hosted/syntax`. It takes the same options, configuration and themes, and
+writes the same pages and the same JSON. Its modules:
+
+| Module | Holds |
+|--------|-------|
+| `reference::extract`, `reference::docs` | the declarations of a file; its `///` docs |
+| `reference::builtins`, `reference::library` | the built-ins; files to a library |
+| `reference::assemble`, `reference::model` | ids, pages and links; the model and its JSON |
+| `reference::check`, `reference::find` | `--check`; `show` and `search` |
+| `template::*` | the Jinja templates of themes: values, expressions, statements, filters |
+| `markdown::*` | Markdown to HTML, roff and terminal text |
+| `theme`, `config`, `settings` | themes, `coil-doc.toml`, and reading either |
+| `pages` | the model through a theme, to files |
+| `options`, `command` | the command line |
+
+What it does otherwise than the Rust one:
+
+- Messages about wrong arguments have their own wording, and a flag may be
+  given twice.
+- The templates have what Jinja themes use of minijinja: `if`, `for`, `set`,
+  `macro`, `call`, `filter`, `with`, `block`, `extends`, `include`, `import`,
+  and its filters and tests. A mistake in one names the page, the file and the
+  line.
+- HTML takes about 3 ms for a page, where the Rust one takes 0.5 ms. Most of it
+  is the sidebar, which each page of the default theme has in full.
+- `--clean` also refuses a directory that the home directory, or the one it runs
+  in, is somewhere under.
+
 ## Doc-tests
 
 Doc-tests stay in `coil test`. A ` ```compile_fail ` example passes when it does not compile (`parser::doc_examples::ExampleMode::CompileFail`).
