@@ -236,7 +236,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "coil-args"
 version = "0.1.0"
-source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#eb39f45b939765d9aeb5f178b00cb413727eb996"
+source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#4e370ed3dd0e02bcb83aa7eb4642ca32b528a65f"
 dependencies = [
  "clap",
  "clap_complete",
@@ -247,7 +247,7 @@ dependencies = [
 [[package]]
 name = "coil-build-id"
 version = "0.1.0"
-source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#eb39f45b939765d9aeb5f178b00cb413727eb996"
+source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#4e370ed3dd0e02bcb83aa7eb4642ca32b528a65f"
 
 [[package]]
 name = "coil-doc"
@@ -297,7 +297,7 @@ dependencies = [
 [[package]]
 name = "coil-runtime"
 version = "0.1.0"
-source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#eb39f45b939765d9aeb5f178b00cb413727eb996"
+source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#4e370ed3dd0e02bcb83aa7eb4642ca32b528a65f"
 dependencies = [
  "coil-build-id",
  "common",
@@ -320,7 +320,7 @@ dependencies = [
 [[package]]
 name = "coil-wasm"
 version = "0.1.0"
-source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#eb39f45b939765d9aeb5f178b00cb413727eb996"
+source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#4e370ed3dd0e02bcb83aa7eb4642ca32b528a65f"
 dependencies = [
  "coil-runtime",
  "common",
@@ -330,7 +330,7 @@ dependencies = [
 [[package]]
 name = "coil-wasm-interp"
 version = "0.1.0"
-source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#eb39f45b939765d9aeb5f178b00cb413727eb996"
+source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#4e370ed3dd0e02bcb83aa7eb4642ca32b528a65f"
 
 [[package]]
 name = "colorchoice"
@@ -341,7 +341,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 [[package]]
 name = "common"
 version = "0.1.0"
-source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#eb39f45b939765d9aeb5f178b00cb413727eb996"
+source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#4e370ed3dd0e02bcb83aa7eb4642ca32b528a65f"
 dependencies = [
  "rkyv",
  "stacker",
@@ -350,7 +350,7 @@ dependencies = [
 [[package]]
 name = "compiler"
 version = "0.1.0"
-source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#eb39f45b939765d9aeb5f178b00cb413727eb996"
+source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#4e370ed3dd0e02bcb83aa7eb4642ca32b528a65f"
 dependencies = [
  "common",
  "parser",
@@ -358,6 +358,7 @@ dependencies = [
  "rkyv",
  "rustc-hash",
  "serde",
+ "serde_json",
  "sha2",
  "smallvec",
  "stacker",
@@ -366,7 +367,7 @@ dependencies = [
 [[package]]
 name = "comptime"
 version = "0.1.0"
-source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#eb39f45b939765d9aeb5f178b00cb413727eb996"
+source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#4e370ed3dd0e02bcb83aa7eb4642ca32b528a65f"
 dependencies = [
  "coil-build-id",
  "coil-runtime",
@@ -766,7 +767,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "parser"
 version = "0.1.0"
-source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#eb39f45b939765d9aeb5f178b00cb413727eb996"
+source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#4e370ed3dd0e02bcb83aa7eb4642ca32b528a65f"
 dependencies = [
  "chumsky",
  "common",
@@ -889,7 +890,7 @@ dependencies = [
 [[package]]
 name = "reporting"
 version = "0.1.0"
-source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#eb39f45b939765d9aeb5f178b00cb413727eb996"
+source = "git+https://github.com/ardax-corp/coil-lang.git?branch=main#4e370ed3dd0e02bcb83aa7eb4642ca32b528a65f"
 dependencies = [
  "ariadne",
  "libc",
