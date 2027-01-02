@@ -1,0 +1,12 @@
+// `coil-fmt`: formats `.coil` sources.
+use env::{args, exit};
+use formatter::command::run;
+
+fn main() {
+    let words = args().unwrap_or(Vec::new());
+    let rest: Vec<string> = Vec::new();
+    for i in 1..words.len() {
+        rest.push(words[i]);
+    }
+    exit(run(rest)?);
+}

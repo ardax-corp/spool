@@ -161,6 +161,40 @@ fn wait(Vec<int> xs) -> int {
 - Orphan `///` (not immediately before a documentable item) is a **parse error**.
 - Attributes may follow docs: `/// …` then `#[…]` then the keyword.
 
+## The formatter in Coil
+
+[`tools/fmt`](../fmt) is the same command in Coil, on the parser of coil-lang's
+`self-hosted/syntax`. It takes the same options, writes the same messages and
+knows the same rewrites. Its modules:
+
+| Module | Holds |
+|--------|-------|
+| `formatter::layout` | `format_source`: the printer |
+| `formatter::comments` | the comments that are not printed yet |
+| `formatter::tree`, `formatter::words` | questions about nodes; what always stands on one line |
+| `formatter::idiom` | `suggestions` and `fix_source`: the rewrites |
+| `formatter::command` | the command line |
+| `formatter::meaning` | whether formatting kept the meaning, for tests |
+
+What it does otherwise than the Rust one:
+
+- The width of a number is that of its text. The Rust one counts the decimal
+  digits of `0xff`, so lists of such numbers are laid out anew.
+- A comment stays where it is in more places: after the `{`, `[` or `(` that
+  opens a list, in an empty body, between the links of a chain and between
+  operands.
+- Guards, alternatives and tuples in patterns, and bytes, which the Rust parser
+  does not read.
+- `--fix` also turns a `match` whose only arm ends in an `if` into an `if let`,
+  and `else { if … }` after an `if let` into `else if`.
+- Hidden directories (`.spool`, `.git`) are passed over, as `compile_fail` is.
+- A file that the formatter would break (a mistake of its own) fails with
+  `--skip-unparsed` too.
+
+`tools/fmt/tools/round_trip.coil` formats all sources in directories, as they
+are and with no indentation, and checks that each keeps its meaning and that a
+second run changes nothing. CI runs it on coil-lang's.
+
 ## Limitations
 
 - Style is fixed (4 spaces, 100 columns); there is no config file by design.

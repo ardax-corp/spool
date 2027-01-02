@@ -1,0 +1,63 @@
+// The formatter does not change what a program means, and formatting its own
+// result changes nothing: for operators next to each other, and for the
+// sources of the formatter itself.
+use formatter::layout::format_source;
+use formatter::meaning::dedented;
+use formatter::meaning::fault;
+use formatter::meaning::shape;
+use io::file::read_text;
+use io::fs::list_dir;
+use string::format;
+use tests::assert;
+
+// `- -a` is not `--a`, which is a decrement, and `+ +a` is not `++a`: every
+// operator before an operand against every kind of operand, and every one
+// between two on both sides of them.
+test("operators next to each other never join") {
+    let operands = [
+        "a", "-a", "+a", "!a", "~a", "--a", "++a", "- -a", "+ +a", "-1", "- -1", "(-a)", "a--",
+        "a++", "-a.b", "(-a).b", "-a[0]", "-f(a)",
+    ];
+    let cases = [
+        "- --a", "+ ++a", "-- -a", "++ +a", "- - -a", "-(-a)", "a-- - -b", "0..-1", "a..=-b",
+    ];
+    let all: Vec<string> = Vec::new();
+    for c in cases {
+        all.push(c);
+    }
+    for p in ["-", "+", "!", "~", "--", "++", "typeof", "comptime", "readonly", "mut"] {
+        for o in operands {
+            all.push(p + " " + o);
+        }
+    }
+    for b in [
+        "-", "+", "*", "/", "%", "**", "<<", ">>", "&", "|", "^", "&&", "||", "==", "!=", "<", ">",
+        "<=", ">=", "??", "..", "..=", "=", "-=", "+=",
+    ] {
+        for o in operands {
+            all.push("x " + b + " " + o);
+            all.push(o + " " + b + " x");
+        }
+    }
+    let read = 0;
+    for c in all {
+        let source = "fn main() {\n    let r = " + c + ";\n}\n";
+        if shape(source) != "" {
+            read += 1;
+            let wrong = fault(source);
+            assert!(wrong == "", "`" + c + "`: " + wrong);
+        }
+    }
+    assert!(read * 10 >= all.len() * 8, format("only %i of %i cases parse", read, all.len()));
+}
+
+test("the formatter's own sources") {
+    let dir = "src/formatter";
+    for name in list_dir(dir)? {
+        let source = read_text(dir + "/" + name)?;
+        let laid_out = format_source(source).unwrap_or("");
+        assert!(laid_out == source, name + " is not laid out");
+        let wrong = fault(dedented(source));
+        assert!(wrong == "", name + ", with no indentation: " + wrong);
+    }
+}
