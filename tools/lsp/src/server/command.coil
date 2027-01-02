@@ -1,0 +1,239 @@
+// The command line of `coil-lsp`; `coil lsp` runs it.
+use compiler::outside::Grant;
+use compiler::target::machine_of;
+use io::sync::{eprintln, print, println};
+use options::{CommandLine, Given, Opt, Times};
+use server::files::absolute;
+use server::files::here;
+use server::project::Package;
+use server::server::Options;
+use server::server::serve;
+use text::{Searchable, find_at};
+use texts::{cut, tail};
+
+const VERSION: string = "0.2.0";
+
+const NOTES: string = "`--root` is searched after `src`, `.` and `.deps/*/src`.
+`--workspace` is the project directory those resolve against; without it the
+client's root folder is used.
+`--stdio` is accepted for LSP clients; stdio is the only transport.
+The editor never writes files or connects for a macro, whatever is granted:
+build the project for that.";
+
+fn flag(string long, string help) -> Opt {
+    return new Opt(long, "", "", Times::Flag, "", help);
+}
+
+fn one(string long, string value, string hint, string help) -> Opt {
+    return new Opt(long, "", value, Times::Once, hint, help);
+}
+
+fn many(string long, string value, string hint, string help) -> Opt {
+    return new Opt(long, "", value, Times::Many, hint, help);
+}
+
+fn line() -> CommandLine {
+    return new CommandLine(
+        "coil-lsp",
+        "Start the Coil language server over stdin/stdout",
+        Vec::new(),
+        [
+            flag("allow-exit", "Allow env::exit"),
+            flag("allow-exec", "Allow running programs (the `process` module)"),
+            flag("allow-ffi-exec", "Allow FFI process-exec symbols (system, execve, …)"),
+            flag(
+                "allow-libc",
+                "Allow `extern \"c\"` blocks and the system libraries the OS ships, which reach past every other grant (not part of `--allow-all`)",
+            ),
+            new Opt(
+                "allow-memory",
+                "",
+                "MODULE",
+                Times::Attached,
+                "",
+                "Allow raw memory (`mem::raw`) in every module, or with `=MODULE` in that module and the modules under it (repeatable; not part of `--allow-all`)",
+            ),
+            flag("allow-read", "Allow opening files for reading and inspecting the file system"),
+            flag("allow-write", "Allow opening files for writing, creating, removing and renaming"),
+            flag("allow-net", "Allow connecting, listening on and binding sockets"),
+            flag(
+                "allow-env",
+                "Allow reading and changing environment variables and the working directory",
+            ),
+            new Opt("allow-all", "A", "", Times::Flag, "", "Allow everything above (not dload)"),
+            many("allow-dload", "STEM", "", "Allow dload of STEM (repeatable)"),
+            many(
+                "comptime-read",
+                "[MODULE=]PATH",
+                "",
+                "Let compile-time code read files under PATH; `MODULE=PATH` for code in MODULE and the modules under it only (repeatable)",
+            ),
+            many(
+                "comptime-env",
+                "[MODULE=]NAME",
+                "",
+                "Let compile-time code read environment variable NAME (repeatable, `MODULE=` as above)",
+            ),
+            many(
+                "comptime-write",
+                "[MODULE=]PATH",
+                "",
+                "Accepted, but not done: the editor says to build the project (repeatable)",
+            ),
+            many(
+                "comptime-net",
+                "[MODULE=]HOST[:PORT]",
+                "",
+                "Accepted, but not done: the editor says to build the project (repeatable)",
+            ),
+            one(
+                "comptime-steps",
+                "N",
+                "",
+                "Most steps (loop iterations + calls) one compile-time evaluation may run, such as a macro call",
+            ),
+            one(
+                "comptime-mem",
+                "MIB",
+                "",
+                "Most memory, in MiB, one compile-time evaluation may keep live (default 1024)",
+            ),
+            one(
+                "comptime-timeout",
+                "SECS",
+                "",
+                "Most seconds one compile-time evaluation may take, checked at each IO call",
+            ),
+            many(
+                "define",
+                "NAME[=VALUE]",
+                "",
+                "Define NAME for `comptime if` (repeatable): `target::defined(\"NAME\")` is true and `target::value(\"NAME\")` is VALUE (or \"\")",
+            ),
+            many("root", "DIR", "file", "Extra module search directory (repeatable)"),
+            many("package", "NAME=DIR", "", "Module root of dependency package NAME (repeatable)"),
+            many(
+                "dep",
+                "[FROM/]NAME[:PREFIX]",
+                "",
+                "The project imports package NAME, under PREFIX when given (`use PREFIX::module`). Repeatable",
+            ),
+            one("workspace", "DIR", "file", "Project directory (default: the client's root folder)"),
+            flag("stdio", "Accepted for LSP clients; stdio is the only transport"),
+            many("ffi-search-path", "DIR", "file", "Accepted, for a run only (repeatable)"),
+            many("dload-pin", "STEM=SHA256", "", "Accepted, for a run only (repeatable)"),
+            many("dload-trusted", "STEM", "", "Accepted, for a run only (repeatable)"),
+            one("clone-budget", "N", "", "Accepted, for a build only"),
+            one("comptime-cache", "DIR", "file", "Accepted, for a build only"),
+            flag("comptime-offline", "Accepted, for a build only"),
+            flag("comptime-refresh", "Accepted, for a build only"),
+        ],
+        Vec::new(),
+        NOTES,
+    );
+}
+
+/// `words` as the compiler reads them: each value a word of its own.
+fn plain(Given given) -> Vec<string> {
+    let out: Vec<string> = [];
+    for (name, value) in given.values {
+        // Of memory it takes `--allow-memory=MODULE` as one word.
+        if name == "allow-memory" && value != "" {
+            out.push("--allow-memory=" + value);
+            continue;
+        }
+        out.push("--" + name);
+        if value != "" {
+            out.push(value);
+        }
+    }
+    return out;
+}
+
+/// The packages and what the project calls their modules.
+fn packages(Given given, string base) -> Result<Vec<Package>, string> {
+    let out: Vec<Package> = [];
+    for p in given.all("package") {
+        let at = find_at(p, "=", 0);
+        if at < 1 {
+            raise "`--package " + p + "`: write `NAME=DIR`";
+        }
+        out.push(new Package(cut(p, 0, at), absolute(tail(p, at + 1), base), []));
+    }
+    for d in given.all("dep") {
+        // What a dependency imports is found in any of them.
+        if d.contains("/") {
+            continue;
+        }
+        let at = find_at(d, ":", 0);
+        let name = if at < 0 {
+            d
+        } else {
+            cut(d, 0, at)
+        };
+        let known = false;
+        for i in 0..out.len() {
+            if out[i].name == name {
+                known = true;
+                if at >= 0 {
+                    out[i].prefixes.push(tail(d, at + 1));
+                }
+            }
+        }
+        if !known {
+            raise "`--dep " + d + "`: there is no `--package " + name + "=DIR`";
+        }
+    }
+    return Result::Ok(out);
+}
+
+/// What the words behind the name say.
+fn options_of(Vec<string> words, string base) -> Result<Options, string> {
+    let given = line().parse(words)?;
+    let target = machine_of(plain(given), "");
+    // A check after each key must not write files or connect.
+    let may: Vec<Grant> = [];
+    let withheld: Vec<string> = [];
+    for g in target.grants {
+        if g.kind == "write" || g.kind == "net" {
+            withheld.push(g.kind);
+        } else {
+            may.push(g);
+        }
+    }
+    target.grants = may;
+    let roots: Vec<string> = [];
+    for r in given.all("root") {
+        roots.push(absolute(r, base));
+    }
+    let workspace: Option<string> = match given.get("workspace") {
+        Option::Some(w) => Option::Some(absolute(w, base)),
+        Option::None => Option::None,
+    };
+    return Result::Ok(new Options(roots, packages(given, base)?, workspace, target, withheld));
+}
+
+/// The exit code.
+fn run(Vec<string> words) -> int {
+    if words.len() > 0 && words[0] == "--completion-spec" {
+        let _ = print(line().completions());
+        return 0;
+    }
+    for w in words {
+        if w == "--version" || w == "-V" {
+            let _ = println("coil-lsp " + VERSION);
+            return 0;
+        }
+        if w == "--help" || w == "-h" {
+            let _ = print(line().help("coil lsp"));
+            return 0;
+        }
+    }
+    return match options_of(words, here()) {
+        Result::Ok(o) => serve(o).unwrap_or(1),
+        Result::Err(why) => {
+            let _ = eprintln("error: " + why + "\n\n" + line().usage("coil lsp"));
+            2
+        },
+    };
+}

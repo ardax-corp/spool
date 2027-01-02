@@ -1,0 +1,338 @@
+// What tests have run, from the file that `coil test --coverage` writes. It is only read:
+// no test runs for it. A file that changed since then has none, as its lines moved.
+use collections::map::HashMap;
+use collections::sort_by;
+use conv::parse_int;
+use io::file::read_text;
+use io::fs::metadata;
+use json::JsonValue;
+use server::files::absolute;
+use server::files::is_in;
+use server::out::list;
+use server::out::object;
+use server::out::quoted;
+use server::out::range;
+use server::outline::Entry;
+use server::outline::outline;
+use server::text::Source;
+use text::{Searchable, Text};
+
+/// Where the file is, seen from the project.
+const USUAL: string = "target/coverage/lcov.info";
+
+class Settings {
+    pub on: bool,
+    /// A function with a smaller part of its lines covered gets a hint.
+    pub least: float,
+    pub path: string,
+}
+
+/// `initializationOptions.coverage`: `false`, or `enabled`, `threshold` and `path`.
+fn settings(Option<JsonValue> options) -> Settings {
+    let out = new Settings(true, 0.8, USUAL);
+    let c = match options {
+        Option::Some(o) => match o.get("coverage") {
+            Option::Some(c) => c,
+            Option::None => {
+                return out;
+            },
+        },
+        Option::None => {
+            return out;
+        },
+    };
+    if let Option::Some(on) = c.as_bool() {
+        out.on = on;
+    }
+    if let Option::Some(v) = c.get("enabled") {
+        out.on = v.as_bool() ?? out.on;
+    }
+    if let Option::Some(v) = c.get("threshold") {
+        let least = v.as_float() ?? (v.as_int() ?? 1) as float;
+        out.least = if least < 0.0 {
+            0.0
+        } else if least > 1.0 {
+            1.0
+        } else {
+            least
+        };
+    }
+    if let Option::Some(v) = c.get("path") {
+        out.path = v.as_str() ?? out.path;
+    }
+    return out;
+}
+
+/// A line that code was made for, and how often it ran.
+class Line {
+    pub number: int,
+    pub hits: int,
+}
+
+/// A function and the lines of it that are known.
+class Ran {
+    pub name: string,
+    pub at: int,
+    pub to: int,
+    /// Its first and last line, from 1.
+    pub first: int,
+    pub last: int,
+    pub hit: int,
+    pub total: int,
+}
+
+impl Ran {
+    /// `7/9 lines (78%)`
+    pub fn summary() -> string {
+        let percent = (self.hit * 200 + self.total) / (self.total * 2);
+        return self.hit.show() + "/" + self.total.show() + " lines (" + percent.show() + "%)";
+    }
+
+    pub fn part() -> float {
+        return self.hit as float / self.total as float;
+    }
+}
+
+shared class Coverage {
+    pub settings: Settings,
+    pub workspace: string,
+    pub path: string,
+    /// When the file was written that was read last, or 0.
+    pub stamp: int,
+    pub size: int,
+    pub files: HashMap<string, Vec<Line>>,
+}
+
+fn coverage(Settings s, string workspace) -> Coverage {
+    return new Coverage(s, workspace, absolute(s.path, workspace), 0, 0, HashMap::new());
+}
+
+/// When a file was written and its size, 0 for none.
+fn written(string path) -> (int, int) {
+    return match metadata(path) {
+        Result::Ok(m) => (m.modified_unix, m.size),
+        Result::Err(_) => (0, 0),
+    };
+}
+
+impl Coverage {
+    /// Reads the file again if it changed. Whether it did.
+    pub fn refresh() -> bool {
+        if !self.settings.on || self.workspace == "" {
+            return false;
+        }
+        let (stamp, size) = written(self.path);
+        if stamp == self.stamp && size == self.size {
+            return false;
+        }
+        self.stamp = stamp;
+        self.size = size;
+        self.files = if stamp == 0 {
+            HashMap::new()
+        } else {
+            read_lcov(read_text(self.path).unwrap_or(""), self.workspace)
+        };
+        return true;
+    }
+
+    /// The lines of a file of the project, where its text is the one that the tests ran.
+    pub fn lines(string path, string text) -> Option<Vec<Line>> {
+        let list = self.files.get(path)?;
+        if !is_in(path, self.workspace) || path.contains("/.deps/") {
+            return Option::None;
+        }
+        let (stamp, size) = written(path);
+        if stamp == 0 ||
+           stamp > self.stamp ||
+           size != text.len() ||
+           read_text(path).unwrap_or("") != text {
+            return Option::None;
+        }
+        // Code that the compiler made may have the number of an empty line.
+        let out: Vec<Line> = [];
+        let all = text.split("\n");
+        for l in list {
+            if l.number >= 1 && l.number <= all.len() && all[l.number - 1].trim() != "" {
+                out.push(l);
+            }
+        }
+        return Option::Some(out);
+    }
+
+    /// The functions of a text with lines that are known.
+    pub fn functions(Source s, Vec<Line> lines) -> Vec<Ran> {
+        let out: Vec<Ran> = [];
+        for e in outline(s.text) {
+            add_function(s, e, lines, out);
+        }
+        return out;
+    }
+
+    /// The hints for functions below the limit and for lines that did not run, as JSON.
+    pub fn hints(string path, Source s) -> Vec<string> {
+        let out: Vec<string> = [];
+        let lines = match self.lines(path, s.text) {
+            Option::Some(l) => l,
+            Option::None => {
+                return out;
+            },
+        };
+        let functions = self.functions(s, lines);
+        for f in functions {
+            if f.part() < self.settings.least {
+                out.push(
+                    hint(
+                        range(s.range(f.at, f.to)),
+                        "`" + f.name + "` has low test coverage: " + f.summary() +
+                        ". Coverage could be improved.",
+                    ),
+                );
+            }
+        }
+        for (first, last) in bare_runs(lines, functions) {
+            let start = s.lines.starts[first - 1];
+            let end = s.end_of(last - 1);
+            while start < end && (s.text[start] as int == 32 || s.text[start] as int == 9) {
+                start += 1;
+            }
+            out.push(
+                hint(
+                    range(s.range(start, end)),
+                    if first == last {
+                        "Line not covered by tests."
+                    } else {
+                        "Lines " + first.show() + "-" + last.show() + " not covered by tests."
+                    },
+                ),
+            );
+        }
+        return out;
+    }
+
+    /// `textDocument/codeLens`
+    pub fn lenses(string path, Source s) -> string {
+        let out: Vec<string> = [];
+        if let Option::Some(lines) = self.lines(path, s.text) {
+            for f in self.functions(s, lines) {
+                let title = if f.hit == 0 {
+                    "not covered by tests"
+                } else {
+                    "covered " + f.summary()
+                };
+                out.push(
+                    object(
+                        [
+                            ("range", range(s.range(f.at, f.to))),
+                            ("command", object([("title", quoted(title)), ("command", "\"\"")])),
+                        ],
+                    ),
+                );
+            }
+        }
+        return list(out);
+    }
+
+    /// The row for the function whose name is at byte `at`, or "".
+    pub fn note(string path, Source s, int at) -> string {
+        if let Option::Some(lines) = self.lines(path, s.text) {
+            for f in self.functions(s, lines) {
+                if f.at == at {
+                    return "**Coverage:** " + f.summary();
+                }
+            }
+        }
+        return "";
+    }
+}
+
+fn hint(string range, string message) -> string {
+    return object(
+        [
+            ("range", range),
+            ("severity", "4"),
+            ("source", "\"coil coverage\""),
+            ("message", quoted(message)),
+        ],
+    );
+}
+
+fn add_function(Source s, Entry e, Vec<Line> lines, Vec<Ran> out) {
+    if e.kind == 12 || e.kind == 6 && e.name != "test" {
+        let first = s.lines.line(e.start) + 1;
+        let last = s.lines.line(e.end - 1) + 1;
+        let hit = 0;
+        let total = 0;
+        for l in lines {
+            if l.number >= first && l.number <= last {
+                total += 1;
+                if l.hits > 0 {
+                    hit += 1;
+                }
+            }
+        }
+        if total > 0 {
+            out.push(new Ran(e.name, e.at, e.to, first, last, hit, total));
+        }
+    }
+    for p in e.parts {
+        add_function(s, p, lines, out);
+    }
+}
+
+/// The lines in a row that did not run, without those of functions of which none did.
+/// Lines without code do not end a row.
+fn bare_runs(Vec<Line> lines, Vec<Ran> functions) -> Vec<(int, int)> {
+    let out: Vec<(int, int)> = [];
+    let open = false;
+    for l in lines {
+        let skipped = l.hits > 0;
+        for f in functions {
+            skipped = skipped || f.hit == 0 && l.number >= f.first && l.number <= f.last;
+        }
+        if skipped {
+            open = false;
+        } else if open {
+            let (first, _) = out[out.len() - 1];
+            out[out.len() - 1] = (first, l.number);
+        } else {
+            out.push((l.number, l.number));
+            open = true;
+        }
+    }
+    return out;
+}
+
+/// The lines of each file, sorted. A file may come more than once.
+fn read_lcov(string text, string base) -> HashMap<string, Vec<Line>> {
+    let counts: HashMap<string, HashMap<int, int>> = HashMap::new();
+    let path = "";
+    for l in text.split("\n") {
+        let line = l.trim();
+        if line.starts_with("SF:") {
+            path = absolute(line.slice(3, line.len()).unwrap_or(""), base);
+        } else if line.starts_with("DA:") && path != "" {
+            let parts = line.slice(3, line.len()).unwrap_or("").split(",");
+            if parts.len() < 2 {
+                continue;
+            }
+            if let Result::Ok(n) = parse_int(parts[0]) {
+                if let Result::Ok(hits) = parse_int(parts[1]) {
+                    let own = counts.get(path).unwrap_or(HashMap::new());
+                    own.insert(n, own.get(n).unwrap_or(0) + hits);
+                    counts.insert(path, own);
+                }
+            }
+        } else if line == "end_of_record" {
+            path = "";
+        }
+    }
+    let out: HashMap<string, Vec<Line>> = HashMap::new();
+    for f in counts {
+        let lines: Vec<Line> = [];
+        for l in f.value {
+            lines.push(new Line(l.key, l.value));
+        }
+        out.insert(f.key, sort_by(lines, fn (Line l) => l.number));
+    }
+    return out;
+}

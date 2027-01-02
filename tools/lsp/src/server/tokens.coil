@@ -1,0 +1,333 @@
+// What kind of word each word of a text is, for colours. The lexer has the words; what
+// the names stand for comes from the last program that was checked.
+use collections::map::HashMap;
+use collections::sort_by;
+use compiler::types::{Ty, bare};
+use server::names::Kind;
+use server::names::Names;
+use server::names::Symbol;
+use server::names::Use;
+use server::text::Source;
+use server::text::cut;
+use syntax::lexer::lex;
+use syntax::token::Tok;
+use syntax::token::is_word;
+
+const KEYWORD: int = 0;
+
+const FUNCTION: int = 1;
+
+const TYPE: int = 2;
+
+const VARIABLE: int = 3;
+
+const COMMENT: int = 4;
+
+const STRING: int = 5;
+
+const NUMBER: int = 6;
+
+const NAMESPACE: int = 7;
+
+const OPERATOR: int = 8;
+
+const MACRO: int = 9;
+
+/// The names of the kinds, in their order.
+const LEGEND: readonly Vec<string> = [
+    "keyword",
+    "function",
+    "type",
+    "variable",
+    "comment",
+    "string",
+    "number",
+    "namespace",
+    "operator",
+    "macro",
+];
+
+/// A word and its kind.
+class Mark {
+    pub start: int,
+    pub end: int,
+    pub kind: int,
+}
+
+/// What the names of a text are: by their place where the program is of this text, and by
+/// their name where it is of an older one.
+class Known {
+    pub places: HashMap<int, int>,
+    pub words: HashMap<string, int>,
+}
+
+fn nothing_known() -> Known {
+    return new Known(HashMap::new(), HashMap::new());
+}
+
+/// What `uses` says of `text`, which is the text it is of.
+fn known(Names n, Vec<Use> uses, string text) -> Known {
+    let k = nothing_known();
+    for u in uses {
+        let kind = kind_of(n.symbols[u.symbol]);
+        k.places.insert(u.start, kind);
+        k.words.insert(cut(text, u.start, u.end), kind);
+    }
+    return k;
+}
+
+fn kind_of(Symbol s) -> int {
+    if let Ty::Fn(_, _) = bare(s.ty) {
+        // A value that can be called looks like what it is called as.
+        return FUNCTION;
+    }
+    return match s.kind {
+        Kind::Module => NAMESPACE,
+        Kind::Function => FUNCTION,
+        Kind::Method => FUNCTION,
+        Kind::Class => TYPE,
+        Kind::Enum => TYPE,
+        Kind::Trait => TYPE,
+        Kind::Alias => TYPE,
+        Kind::TypeParam => TYPE,
+        Kind::Macro => MACRO,
+        default => VARIABLE,
+    };
+}
+
+/// The marks of a text in their order. `same` is whether `k` is of this very text.
+fn marks(string text, Known k, bool same) -> Vec<Mark> {
+    let all = lex(text);
+    let t = all.tokens;
+    let out: Vec<Mark> = [];
+    for i in 0..t.len() {
+        let start = t.start(i);
+        let end = t.end(i);
+        let tok = t.kinds[i];
+        let code: int = tok;
+        let kind = if is_word(tok) {
+            word(text, t.kinds, i, start, end, k, same)
+        } else if code >= 10 {
+            OPERATOR
+        } else {
+            match tok {
+                Tok::Int => NUMBER,
+                Tok::Float => NUMBER,
+                Tok::Str => STRING,
+                Tok::Byte => STRING,
+                Tok::Doc => COMMENT,
+                default => -1,
+            }
+        };
+        if kind >= 0 {
+            out.push(new Mark(start, end, kind));
+        }
+    }
+    if all.comments.len() == 0 {
+        return out;
+    }
+    for c in all.comments {
+        out.push(new Mark(c.start, c.end, COMMENT));
+    }
+    return sort_by(out, fn (Mark m) => m.start);
+}
+
+fn kind_at(Vec<Tok> kinds, int i) -> Tok {
+    return if i >= 0 && i < kinds.len() {
+        kinds[i]
+    } else {
+        Tok::Eof
+    };
+}
+
+fn word(string text, Vec<Tok> kinds, int i, int start, int end, Known k, bool same) -> int {
+    let name = cut(text, start, end);
+    let next = kind_at(kinds, i + 1);
+    let before = kind_at(kinds, i - 1);
+    if let Tok::Dot = before {
+        // What a value has is no keyword, whatever it is called.
+        return k
+            .places
+            .get(start)
+            .unwrap_or(
+                if next == Tok::LParen {
+                    FUNCTION
+                } else {
+                    VARIABLE
+                },
+            );
+    }
+    if same {
+        if let Option::Some(kind) = k.places.get(start) {
+            return if name == "self" {
+                KEYWORD
+            } else {
+                kind
+            };
+        }
+    }
+    if name == "self" {
+        return KEYWORD;
+    }
+    if is_used_as_keyword(kinds[i], before, next) {
+        return KEYWORD;
+    }
+    if let Option::Some(kind) = k.words.get(name) {
+        return kind;
+    }
+    if next == Tok::ColonColon {
+        return if is_upper(name) {
+            TYPE
+        } else {
+            NAMESPACE
+        };
+    }
+    return if next == Tok::Bang && kind_at(kinds, i + 2) == Tok::LParen {
+        MACRO
+    } else if is_upper(name) || is_primitive(name) {
+        TYPE
+    } else if next == Tok::LParen {
+        FUNCTION
+    } else {
+        VARIABLE
+    };
+}
+
+/// Whether a word with a meaning of its own has it here. Some have it only next to others.
+fn is_used_as_keyword(Tok word, Tok before, Tok next) -> bool {
+    return match word {
+        Tok::Name => false,
+        Tok::Underscore => false,
+        Tok::From => before == Tok::Yield,
+        Tok::With => next != Tok::Eq && next != Tok::Semi && before != Tok::Let,
+        Tok::Gen => next == Tok::Fn,
+        Tok::Async => next == Tok::Fn,
+        Tok::Pure => before == Tok::RParen || is_word(before),
+        Tok::Shared => next == Tok::Class || next == Tok::Readonly,
+        Tok::View => next == Tok::Class,
+        Tok::Mut => is_word(next) && next != Tok::In,
+        Tok::Region => next == Tok::LBrace,
+        Tok::Test => next == Tok::LParen,
+        Tok::Attr => next == Tok::Name,
+        Tok::Macro => is_word(next),
+        Tok::Derive => is_word(next) || next == Tok::LParen,
+        Tok::Quote => is_word(next) || next == Tok::LBrace,
+        Tok::Constraint => false,
+        Tok::Uses => next == Tok::LBrace,
+        Tok::Requires => before == Tok::RParen ||
+                         is_word(before) ||
+                         before == Tok::Gt ||
+                         next != Tok::LParen,
+        default => next != Tok::Eq && next != Tok::Dot && next != Tok::Colon,
+    };
+}
+
+fn is_upper(string s) -> bool {
+    return s != "" && s[0] as int >= 65 && s[0] as int <= 90;
+}
+
+fn is_primitive(string s) -> bool {
+    return s == "int" ||
+           s == "float" ||
+           s == "string" ||
+           s == "bool" ||
+           s == "byte" ||
+           s == "unit" ||
+           s == "void" ||
+           s == "float32" ||
+           s == "never";
+}
+
+/// The marks in `from..to` as the protocol sends them: for each the lines and columns
+/// since the last, its length, its kind and 0. What goes over lines has a mark on each.
+fn encoded(Source s, Vec<Mark> marks, int from, int to) -> Vec<int> {
+    let out: Vec<int> = [];
+    let line = 0;
+    let column = 0;
+    // Columns are counted on from the last place, for every line once.
+    let at_line = 0;
+    let at_byte = 0;
+    let at_column = 0;
+    for m in marks {
+        if m.end <= from || m.start >= to {
+            continue;
+        }
+        let start = m.start;
+        let n = s.lines.line(start);
+        while start < m.end {
+            let stop = s.end_of(n);
+            let end = if stop < m.end {
+                stop
+            } else {
+                m.end
+            };
+            if end > start {
+                if n != at_line || start < at_byte {
+                    at_line = n;
+                    at_byte = s.lines.starts[n];
+                    at_column = 0;
+                }
+                at_column += units(s.text, at_byte, start);
+                at_byte = start;
+                out.push(n - line);
+                out.push(
+                    if n == line {
+                        at_column - column
+                    } else {
+                        at_column
+                    },
+                );
+                out.push(units(s.text, start, end));
+                out.push(m.kind);
+                out.push(0);
+                line = n;
+                column = at_column;
+            }
+            n += 1;
+            if n >= s.lines.starts.len() {
+                break;
+            }
+            start = s.lines.starts[n];
+        }
+    }
+    return out;
+}
+
+/// How many UTF-16 units `start..end` has.
+fn units(string s, int start, int end) -> int {
+    let out = 0;
+    for i in start..end {
+        let b = s[i] as int;
+        if b & 192 != 128 {
+            out += if b >= 240 {
+                2
+            } else {
+                1
+            };
+        }
+    }
+    return out;
+}
+
+/// What makes `new` of `old`: how many numbers are the same at the start, how many of
+/// `old` go, and which come in their place.
+fn change(Vec<int> old, Vec<int> new_ones) -> (int, int, Vec<int>) {
+    let head = 0;
+    while head < old.len() && head < new_ones.len() && old[head] == new_ones[head] {
+        head += 1;
+    }
+    // Whole marks.
+    head -= head % 5;
+    let tail = 0;
+    while tail < old.len() - head &&
+          tail < new_ones.len() - head &&
+          old[old.len() - 1 - tail] == new_ones[new_ones.len() - 1 - tail] {
+        tail += 1;
+    }
+    tail -= tail % 5;
+    let data: Vec<int> = [];
+    for i in head..new_ones.len() - tail {
+        data.push(new_ones[i]);
+    }
+    return (head, old.len() - head - tail, data);
+}

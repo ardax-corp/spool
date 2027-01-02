@@ -10,3 +10,5 @@ out.hyc
 /.bootstrap/
 /tools/*/target/
 /tools/.coil-lang
+# Results for the docs of coil-lang that are fetched.
+/tools/lsp/.comptime/

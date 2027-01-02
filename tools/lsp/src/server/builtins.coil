@@ -1,0 +1,112 @@
+// What the compiler has itself, as its reference has it: declarations with their docs.
+// The compiler knows these modules without docs, and some types only by name.
+use compiler::load::Module;
+use compiler::stage::Stage;
+use io::file::read_text;
+use server::text::cut;
+use syntax::parser::parse_at;
+use text::{Searchable, Text, find_at};
+
+const FOLDER: string = "../.coil-lang/compiler/src/builtin_docs/";
+
+const NAMES: readonly Vec<string> = [
+    "types",
+    "prelude",
+    "prelude/ops",
+    "prelude/math",
+    "prelude/task",
+    "prelude/process",
+    "prelude/signal",
+    "prelude/thread",
+    "prelude/ffi",
+    "prelude/hash",
+    "prelude/num",
+    "mem/raw",
+    "mem/counting",
+    "mem/region",
+    "mem/host",
+    "mem/os",
+    "io",
+    "io/fs",
+    "io/tty",
+    "io/net/tcp",
+    "io/net/udp",
+    "string",
+    "thread",
+    "gc",
+    "env",
+    "clock",
+    "target",
+    "symbol",
+    "entropy",
+    "key_index",
+    "ffi",
+    "ffi/types",
+];
+
+/// The text of each, in the order of `NAMES`, which goes into the program.
+const TEXTS: readonly Vec<string> = texts();
+
+const KEYWORDS: string = read_text(FOLDER + "keywords.md").ok() ?? "";
+
+fn texts() -> Vec<string> {
+    let out: Vec<string> = [];
+    for name in NAMES {
+        out.push(read_text(FOLDER + name + ".coil").ok() ?? "");
+    }
+    return out;
+}
+
+/// The modules, read.
+fn library() -> Vec<Module> {
+    let out: Vec<Module> = [];
+    for i in 0..NAMES.len() {
+        let text = TEXTS[i];
+        let read = parse_at(text, 0, 0);
+        out.push(
+            new Module(
+                NAMES[i].replace_all("/", "::"),
+                text,
+                text,
+                0,
+                [],
+                read.tree,
+                [],
+                [],
+                true,
+                [],
+                new Stage(text, read.tokens, [], []),
+                false,
+                [],
+            ),
+        );
+    }
+    return out;
+}
+
+/// What the reference says of a keyword.
+fn keyword(string word) -> Option<string> {
+    let start = find(KEYWORDS, "\n## " + word + "\n", 0);
+    if start < 0 {
+        return Option::None;
+    }
+    let from = start + word.len() + 5;
+    let end = find(KEYWORDS, "\n## ", from);
+    return Option::Some(
+        cut(
+            KEYWORDS,
+            from,
+            if end < 0 {
+                KEYWORDS.len()
+            } else {
+                end
+            },
+        )
+            .trim(),
+    );
+}
+
+/// Where `what` is in `s` from `from` on, or -1.
+fn find(string s, string what, int from) -> int {
+    return find_at(s, what, from);
+}

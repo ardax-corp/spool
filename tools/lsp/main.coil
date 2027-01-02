@@ -1,0 +1,11 @@
+// `coil-lsp`: the language server.
+use env::{args, exit};
+use server::command::run;
+
+fn main() {
+    let words = args().unwrap_or(Vec::new());
+    if words.len() > 0 {
+        words.remove(0);
+    }
+    exit(run(words));
+}

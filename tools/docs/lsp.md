@@ -119,6 +119,45 @@ Leave these for a later LSP pass unless they block daily editing:
 The reporting crate exposes byte-to-LSP UTF-16 position conversion so other
 tools can share the same source-location behavior as this server.
 
+## The server in Coil
+
+[`tools/lsp`](../lsp) is the same server in Coil, on the compiler of coil-lang's
+`self-hosted/compiler`: `compile::examine` checks the open text with the files it uses. It
+takes the same flags. Its modules:
+
+| Module | Holds |
+|--------|-------|
+| `server::server`, `server::wire`, `server::out` | the requests and when a program is checked; messages in and out; JSON text |
+| `server::command` | the command line |
+| `server::project`, `server::files`, `server::uri` | open documents, roots and packages, and what the compiler finds in them |
+| `server::builtins` | the docs of the compiler's own modules and words, which go into the program |
+| `server::names`, `server::walk` | the declarations of a program; what each name in a module stands for |
+| `server::find` | definitions, references and renames, in the whole project |
+| `server::hover`, `server::signature` | what a name is, and how its declaration is shown |
+| `server::complete` | completion and the parameters of a call |
+| `server::hints`, `server::tokens`, `server::actions` | types and names in the lines; colours; fixes and rewrites |
+| `server::outline`, `server::text`, `server::diff` | what a text declares; places in it; the lines that changed |
+| `server::coverage` | what tests have run |
+
+What it does otherwise than the Rust one:
+
+- All of it asks one table of names, which the checker filled. So locals, fields, enum
+  cases, modules and the names in a `use` lead to their declarations as functions do, and
+  `self.x`, `a.b.c` and values of any type have completion.
+- References and renames look at every file of the workspace, tests and programs of their
+  own included, not only at those the open one uses.
+- Words in comments (`` `name` ``, `` `Type::name` ``) lead to what they name.
+- Hovers show what a function does beside its result: `**effects:** pure`.
+- A file that is opened or changed is checked at once for its types. What only a look into
+  the bodies shows, such as a local without a value, comes when nothing else is to be done.
+- Compile-time code runs in the editor, with the `--comptime-*` grants it has for reading
+  files and the environment. The self-hosted compiler keeps no results of it, so there are
+  none to take. It never writes or connects: that is told as a note, which says to build the
+  project.
+
+`scripts/ask_lsp.sh target/coil-lsp` asks a built server over its pipes. The tests in
+`tools/lsp/tests` drive one in their own process.
+
 ## Editor configuration
 
 Point an editor's Coil language client at `coil-lsp` and use `coil` as the

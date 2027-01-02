@@ -1,0 +1,180 @@
+// Messages of JSON-RPC on standard input and output.
+use clock::sleep_ms;
+use conv::parse_int;
+use io::IoError;
+use io::read;
+use io::stdin;
+use io::stdout;
+use io::wait_readable;
+use io::sync::write_all;
+use server::out::quoted;
+use string::{from_bytes, to_bytes};
+use text::{Searchable, Text};
+use thread::{Receiver, Sender, recv, send};
+
+/// How often files are looked at that tests write, in milliseconds.
+const BEAT: int = 2000;
+
+enum Event {
+    /// The text of a message.
+    Message(string),
+    /// Nothing more comes.
+    End,
+    /// The time that was asked for is over.
+    Tick,
+}
+
+/// Cuts the input into messages.
+class Cutter {
+    pub held: Vec<byte>,
+    /// How many of `held` are done with.
+    pub done: int,
+}
+
+impl Cutter {
+    /// The next message that is whole.
+    pub fn next() -> Option<string> {
+        let at = self.done;
+        let length = -1;
+        while true {
+            let end = at;
+            while end < self.held.len() && self.held[end] as int != 10 {
+                end += 1;
+            }
+            if end >= self.held.len() {
+                return Option::None;
+            }
+            let line = self.text(at, end).trim();
+            at = end + 1;
+            if line == "" {
+                if length >= 0 {
+                    break;
+                }
+                continue;
+            }
+            if let Option::Some(pair) = line.split_once(":") {
+                let (name, value) = pair;
+                if name.trim().to_lower() == "content-length" {
+                    length = parse_int(value.trim()).ok() ?? -1;
+                }
+            }
+        }
+        if at + length > self.held.len() {
+            return Option::None;
+        }
+        let body = self.text(at, at + length);
+        self.done = at + length;
+        self.tidy();
+        return Option::Some(body);
+    }
+
+    fn text(int start, int end) -> string {
+        let out: Vec<byte> = [];
+        for i in start..end {
+            out.push(self.held[i]);
+        }
+        return from_bytes(out).unwrap_or("");
+    }
+
+    fn tidy() {
+        let rest: Vec<byte> = [];
+        for i in self.done..self.held.len() {
+            rest.push(self.held[i]);
+        }
+        self.held = rest;
+        self.done = 0;
+    }
+}
+
+/// Sends each message of the input to `tx`.
+fn listen(Sender<Event> tx) -> int {
+    let c = new Cutter([], 0);
+    let buf: Vec<byte> = [];
+    for _ in 0..65536 {
+        buf.push(0 as byte);
+    }
+    while true {
+        match read(stdin(), buf) {
+            Result::Ok(Option::Some(n)) => {
+                for i in 0..n {
+                    c.held.push(buf[i]);
+                }
+                while let Option::Some(m) = c.next() {
+                    if send(tx, Event::Message(m)).is_err() {
+                        return 0;
+                    }
+                }
+            },
+            Result::Err(IoError::WouldBlock) => {
+                if wait_readable(stdin()).is_err() {
+                    break;
+                }
+            },
+            default => {
+                break;
+            },
+        }
+    }
+    let _ = send(tx, Event::End);
+    return 0;
+}
+
+/// Sends a tick after each time in milliseconds that it gets.
+fn count((Receiver<int>, Sender<Event>) ends) -> int {
+    let (rx, tx) = ends;
+    while let Result::Ok(ms) = recv(rx) {
+        sleep_ms(ms);
+        if send(tx, Event::Tick).is_err() {
+            break;
+        }
+    }
+    return 0;
+}
+
+/// Sends a tick again and again.
+fn beat(Sender<Event> tx) -> int {
+    while true {
+        sleep_ms(BEAT);
+        if send(tx, Event::Tick).is_err() {
+            break;
+        }
+    }
+    return 0;
+}
+
+/// The one that is spoken to.
+shared class Editor {
+    /// A test keeps what is said in place of writing it.
+    pub keeps: bool,
+    pub said: Vec<string>,
+}
+
+impl Editor {
+    pub fn say(string body) {
+        if self.keeps {
+            self.said.push(body);
+            return;
+        }
+        let _ = write_all(
+            stdout(),
+            to_bytes("Content-Length: " + body.len().show() + "\r\n\r\n" + body),
+        );
+    }
+
+    pub fn notify(string method, string params) {
+        self.say(
+            "{\"jsonrpc\":\"2.0\",\"method\":" + quoted(method) + ",\"params\":" + params + "}",
+        );
+    }
+
+    pub fn reply(string id, string result) {
+        self.say("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}");
+    }
+
+    pub fn refuse(string id, int code, string message) {
+        self.say(
+            "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":" + code.show() +
+            ",\"message\":" + quoted(message) + "}}",
+        );
+    }
+}

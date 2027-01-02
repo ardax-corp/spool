@@ -1,0 +1,95 @@
+// JSON text of what the server says.
+use server::text::{Extent, Position};
+use string::{from_bytes, to_bytes};
+use text::{Joined, Text};
+
+const DIGITS: string = "0123456789abcdef";
+
+/// `s` in quotes.
+fn quoted(string s) -> string {
+    let plain = true;
+    for i in 0..s.len() {
+        let b = s[i] as int;
+        if b < 32 || b == 34 || b == 92 {
+            plain = false;
+            break;
+        }
+    }
+    if plain {
+        return "\"" + s + "\"";
+    }
+    let out: Vec<byte> = to_bytes("\"");
+    for i in 0..s.len() {
+        let b = s[i] as int;
+        if b == 34 || b == 92 {
+            out.push(92 as byte);
+            out.push(s[i]);
+        } else if b == 10 {
+            add(out, "\\n");
+        } else if b == 13 {
+            add(out, "\\r");
+        } else if b == 9 {
+            add(out, "\\t");
+        } else if b < 32 {
+            add(out, "\\u00");
+            out.push(DIGITS[b / 16]);
+            out.push(DIGITS[b % 16]);
+        } else {
+            out.push(s[i]);
+        }
+    }
+    out.push(34 as byte);
+    return from_bytes(out).unwrap_or("\"\"");
+}
+
+fn add(Vec<byte> out, string s) {
+    for i in 0..s.len() {
+        out.push(s[i]);
+    }
+}
+
+/// `[…]` of values that are JSON already.
+fn list(Vec<string> items) -> string {
+    return "[" + items.join(",") + "]";
+}
+
+fn strings(Vec<string> items) -> string {
+    let out: Vec<string> = [];
+    for s in items {
+        out.push(quoted(s));
+    }
+    return list(out);
+}
+
+/// `{…}`: names and values that are JSON already. One whose value is "" is left out.
+fn object(Vec<(string, string)> fields) -> string {
+    let out: Vec<string> = [];
+    for (name, value) in fields {
+        if value != "" {
+            out.push("\"" + name + "\":" + value);
+        }
+    }
+    return "{" + out.join(",") + "}";
+}
+
+fn place(Position p) -> string {
+    return "{\"line\":" + p.line.show() + ",\"character\":" + p.character.show() + "}";
+}
+
+fn range(Extent r) -> string {
+    return "{\"start\":" + place(r.start) + ",\"end\":" + place(r.end) + "}";
+}
+
+fn location(string uri, Extent r) -> string {
+    return object([("uri", quoted(uri)), ("range", range(r))]);
+}
+
+/// A change of the text at `r`.
+fn edit(Extent r, string text) -> string {
+    return object([("range", range(r)), ("newText", quoted(text))]);
+}
+
+/// Text in Markdown.
+fn markdown(string text) -> string {
+    return object([("kind", "\"markdown\""), ("value", quoted(text))]);
+}

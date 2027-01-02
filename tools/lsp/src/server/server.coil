@@ -1,0 +1,1254 @@
+// The server: takes what the editor says, keeps its documents and answers.
+//
+// One thread does the work. Another one reads, so that what the editor says meanwhile is
+// known before the next answer: a request may be taken back, and while the editor still
+// sends changes nothing is checked.
+use clock::mono_nanos;
+use collections::map::HashMap;
+use compiler::target::Target;
+use io::sync::eprintln;
+use json::{Json, JsonValue};
+use server::actions::Mistake;
+use server::actions::code_actions;
+use server::complete::completion;
+use server::complete::signature_help;
+use server::coverage::Coverage;
+use server::coverage::coverage;
+use server::coverage::settings;
+use server::files::absolute;
+use server::files::here;
+use server::files::is_in;
+use server::files::roots_of;
+use server::find::definitions;
+use server::find::is_own;
+use server::find::meant;
+use server::find::references;
+use server::find::renamed;
+use server::find::spot;
+use server::hints::inlay_hints;
+use server::hover::hover;
+use server::hover::hover_word;
+use server::names::Kind;
+use server::names::Use;
+use server::out::edit;
+use server::out::list;
+use server::out::location;
+use server::out::markdown;
+use server::out::object;
+use server::out::quoted;
+use server::out::range;
+use server::out::strings;
+use server::outline::document_symbols;
+use server::outline::folds;
+use server::outline::format;
+use server::outline::format_range;
+use server::outline::found_in;
+use server::outline::selection;
+use server::project::Analysis;
+use server::project::Document;
+use server::project::Package;
+use server::project::Project;
+use server::project::Report;
+use server::project::guarded;
+use server::project::project;
+use server::text::Extent;
+use server::text::Position;
+use server::text::Source;
+use server::text::Span;
+use server::text::is_name;
+use server::tokens::Known;
+use server::tokens::LEGEND;
+use server::tokens::change;
+use server::tokens::encoded;
+use server::tokens::known;
+use server::tokens::marks;
+use server::tokens::nothing_known;
+use server::uri::path_of;
+use server::uri::uri_of;
+use server::walk::uses_of;
+use server::wire::Event;
+use server::wire::Editor;
+use server::wire::beat;
+use server::wire::count;
+use server::wire::listen;
+use syntax::diagnostic::{Diagnostic, Severity};
+use text::{Joined, Searchable, Text, find_at};
+use thread::{ChannelError, Receiver, Sender, channel, recv, send, spawn, try_recv};
+
+const OF_TEXT: readonly Vec<string> = [
+    "textDocument/completion",
+    "textDocument/signatureHelp",
+    "textDocument/semanticTokens/full",
+    "textDocument/semanticTokens/full/delta",
+    "textDocument/semanticTokens/range",
+    "textDocument/formatting",
+    "textDocument/rangeFormatting",
+    "textDocument/documentSymbol",
+    "textDocument/foldingRange",
+    "textDocument/selectionRange",
+    "workspace/symbol",
+];
+
+const VERSION: string = "0.2.0";
+
+/// How long after the last change a program is checked, in milliseconds.
+const PAUSE: int = 150;
+
+/// The errors of the protocol.
+const INVALID_PARAMS: int = -32602;
+
+const NO_METHOD: int = -32601;
+
+const PARSE_ERROR: int = -32700;
+
+const FAILED: int = -32603;
+
+const NOT_READY: int = -32002;
+
+const CANCELLED: int = -32800;
+
+enum Failure {
+    /// The editor asks for something the server does not have.
+    Unknown,
+    /// What it says does not fit.
+    Wrong(string),
+}
+
+/// What the command line says.
+class Options {
+    pub roots: Vec<string>,
+    pub packages: Vec<Package>,
+    pub workspace: Option<string>,
+    pub target: Target,
+    /// The grants for compile-time code that the editor makes no use of: `write`, `net`.
+    pub withheld: Vec<string>,
+}
+
+/// The colours of a document as they were sent last.
+class Sent {
+    pub id: int,
+    pub data: Vec<int>,
+}
+
+shared class Server {
+    pub options: Options,
+    pub project: Project,
+    pub coverage: Coverage,
+    /// The program of each open document, by its path. It may be of an older text.
+    pub programs: HashMap<string, Analysis>,
+    /// The documents whose program is of their text and of that of all it uses.
+    pub current: HashMap<string, bool>,
+    /// What is to be checked when there is time: documents that changed, those that use
+    /// them, and those whose bodies were not looked into.
+    pub changed: Vec<string>,
+    pub others: Vec<string>,
+    pub shallow: Vec<string>,
+    /// When the last change came, in milliseconds.
+    pub since: int,
+    /// What was said last of the mistakes of a file, and the document it came with.
+    pub told: HashMap<string, string>,
+    pub teller: HashMap<string, string>,
+    pub sent: HashMap<string, Sent>,
+    pub known: HashMap<string, Known>,
+    pub next: int,
+    pub queue: Vec<JsonValue>,
+    pub taken_back: HashMap<string, bool>,
+    pub ready: bool,
+    pub over: bool,
+    /// The editor asks again for lenses and colours when told to.
+    pub lens_refresh: bool,
+    pub token_refresh: bool,
+    pub editor: Editor,
+    pub ticks: Sender<int>,
+    /// Whether a tick is on its way.
+    pub waiting: bool,
+}
+
+/// One that nothing was said to yet. `ticks` takes the times to wait for.
+fn server(Options options, Editor editor, Sender<int> ticks) -> Server {
+    return new Server(
+        options,
+        project("", options.roots, options.packages, options.target),
+        coverage(settings(Option::None), ""),
+        HashMap::new(),
+        HashMap::new(),
+        [],
+        [],
+        [],
+        0,
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        0,
+        [],
+        HashMap::new(),
+        false,
+        false,
+        false,
+        false,
+        editor,
+        ticks,
+        false,
+    );
+}
+
+/// Runs until the editor says `exit` or the input ends.
+fn serve(Options options) -> Result<int, ChannelError> {
+    let events: (Sender<Event>, Receiver<Event>) = channel()?;
+    let times: (Sender<int>, Receiver<int>) = channel()?;
+    let (tx, rx) = events;
+    let (ask, asked) = times;
+    let _ = spawn(listen, tx);
+    let _ = spawn(count, (asked, tx));
+    let _ = spawn(beat, tx);
+    let s = server(options, new Editor(false, []), ask);
+    while !s.over {
+        while true {
+            if let Result::Ok(e) = try_recv(rx) {
+                s.take(e);
+            } else {
+                break;
+            }
+        }
+        if s.queue.len() > 0 {
+            s.message();
+            continue;
+        }
+        if s.over || s.idle() {
+            continue;
+        }
+        match recv(rx) {
+            Result::Ok(e) => s.take(e),
+            Result::Err(_) => {
+                break;
+            },
+        }
+    }
+    return Result::Ok(0);
+}
+
+fn now() -> int {
+    return mono_nanos() / 1000000;
+}
+
+/// `a.b.c` in a value.
+fn inner(JsonValue v, string path) -> Option<JsonValue> {
+    let at = v;
+    for name in path.split(".") {
+        at = at.get(name)?;
+    }
+    return Option::Some(at);
+}
+
+fn text_at(JsonValue v, string path) -> Option<string> {
+    let x = inner(v, path)?;
+    return x.as_str();
+}
+
+fn number_at(JsonValue v, string path) -> Option<int> {
+    let x = inner(v, path)?;
+    return x.as_int();
+}
+
+fn is_set(JsonValue v, string path) -> bool {
+    return match inner(v, path) {
+        Option::Some(x) => x.as_bool() ?? false,
+        Option::None => false,
+    };
+}
+
+fn position_at(JsonValue v, string path) -> Option<Position> {
+    return Option::Some(
+        new Position(number_at(v, path + ".line")?, number_at(v, path + ".character")?),
+    );
+}
+
+fn extent_at(JsonValue v, string path) -> Option<Extent> {
+    return Option::Some(
+        new Extent(position_at(v, path + ".start")?, position_at(v, path + ".end")?),
+    );
+}
+
+/// An id as it was written: a number or a string.
+fn id_text(JsonValue v) -> string {
+    return match v.as_int() {
+        Option::Some(n) => n.show(),
+        Option::None => match v.as_str() {
+            Option::Some(s) => quoted(s),
+            Option::None => "null",
+        },
+    };
+}
+
+/// Whether a request is about the program as it is now. The others read the text, or look
+/// at what is there.
+fn is_about_now(string method) -> bool {
+    for m in OF_TEXT {
+        if method == m {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn wrong(string what) -> Failure {
+    return Failure::Wrong(what);
+}
+
+/// The requests about one place.
+const OF_PLACE: readonly Vec<string> = [
+    "textDocument/hover",
+    "textDocument/completion",
+    "textDocument/signatureHelp",
+    "textDocument/definition",
+    "textDocument/typeDefinition",
+    "textDocument/references",
+    "textDocument/documentHighlight",
+    "textDocument/prepareRename",
+    "textDocument/rename",
+];
+
+impl Server {
+    pub fn take(Event e) {
+        match e {
+            Event::Message(text) => match Json::strict().decode_str(text) {
+                Result::Ok(v) => {
+                    if text_at(v, "method") == Option::Some("$/cancelRequest") {
+                        if let Option::Some(id) = inner(v, "params.id") {
+                            self.take_back(id_text(id));
+                        }
+                    } else {
+                        self.queue.push(v);
+                    }
+                },
+                Result::Err(_) => self.editor.refuse("null", PARSE_ERROR, "the message is not JSON"),
+            },
+            Event::End => {
+                self.queue.push(JsonValue::null());
+            },
+            Event::Tick => {
+                self.waiting = false;
+                if self.coverage.refresh() {
+                    self.show_coverage();
+                }
+            },
+        }
+    }
+
+    /// Only a request that waits can be taken back: the others are answered.
+    fn take_back(string id) {
+        for v in self.queue {
+            if let Option::Some(own) = v.get("id") {
+                if id_text(own) == id && v.get("method").is_some() {
+                    self.taken_back.insert(id, true);
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- messages
+
+    /// Does what the next message says.
+    pub fn message() {
+        let v = self.queue[0];
+        self.queue.remove(0);
+        if v.is_null() {
+            self.over = true;
+            return;
+        }
+        let method = match text_at(v, "method") {
+            Option::Some(m) => m,
+            Option::None => {
+                // An answer of the editor.
+                return;
+            },
+        };
+        let params = v.get("params") ?? JsonValue::null();
+        match v.get("id") {
+            Option::Some(id) => self.request(id_text(id), method, params),
+            Option::None => self.notification(method, params),
+        }
+    }
+
+    fn request(string id, string method, JsonValue params) {
+        if self.taken_back.contains(id) {
+            self.taken_back.remove(id);
+            self.editor.refuse(id, CANCELLED, "`" + method + "` was cancelled");
+            return;
+        }
+        if method == "initialize" {
+            self.begin(params);
+            self.editor.reply(id, capabilities());
+            return;
+        }
+        if method == "shutdown" {
+            self.catch_up();
+            self.editor.reply(id, "null");
+            return;
+        }
+        if !self.ready {
+            self.editor.refuse(id, NOT_READY, "the server is not initialized");
+            return;
+        }
+        if is_about_now(method) {
+            self.catch_up();
+        }
+        let done = guarded(fn () use (self, method, params) => self.answer(method, params));
+        match done {
+            Result::Ok(Result::Ok(text)) => self.editor.reply(id, text),
+            Result::Ok(Result::Err(Failure::Unknown)) => self
+                .editor
+                .refuse(id, NO_METHOD, "unsupported request `" + method + "`"),
+            Result::Ok(Result::Err(Failure::Wrong(why))) => self
+                .editor
+                .refuse(id, INVALID_PARAMS, method + ": " + why),
+            Result::Err(why) => self.editor.refuse(id, FAILED, method + ": " + why),
+        }
+    }
+
+    fn notification(string method, JsonValue params) {
+        if method == "exit" {
+            self.over = true;
+            return;
+        }
+        if !self.ready {
+            return;
+        }
+        if method != "textDocument/didChange" {
+            self.catch_up();
+        }
+        let done = guarded(fn () use (self, method, params) => self.note(method, params));
+        match done {
+            Result::Ok(Result::Ok(_)) => {},
+            Result::Ok(Result::Err(Failure::Wrong(why))) => {
+                let _ = eprintln("coil-lsp: " + method + ": " + why);
+            },
+            Result::Err(why) => {
+                let _ = eprintln("coil-lsp: " + method + ": " + why);
+            },
+            default => {},
+        }
+    }
+
+    fn begin(JsonValue params) {
+        let root = self.options.workspace;
+        if root.is_none() {
+            if let Option::Some(uri) = text_at(params, "rootUri") {
+                root = path_of(uri);
+            }
+        }
+        if root.is_none() {
+            if let Option::Some(folders) = inner(params, "workspaceFolders") {
+                if let Option::Some(f) = folders.at(0) {
+                    if let Option::Some(uri) = text_at(f, "uri") {
+                        root = path_of(uri);
+                    }
+                }
+            }
+        }
+        let workspace = match root {
+            Option::Some(r) => absolute(r, here()),
+            Option::None => "",
+        };
+        self.project = project(
+            workspace,
+            roots_of(workspace, self.options.roots),
+            self.options.packages,
+            self.options.target,
+        );
+        self.coverage = coverage(settings(params.get("initializationOptions")), workspace);
+        let _ = self.coverage.refresh();
+        self.lens_refresh = is_set(params, "capabilities.workspace.codeLens.refreshSupport");
+        self.token_refresh = is_set(params, "capabilities.workspace.semanticTokens.refreshSupport");
+        self.ready = true;
+    }
+
+    fn note(string method, JsonValue params) -> Result<unit, Failure> {
+        if method == "textDocument/didOpen" {
+            let uri = text_at(params, "textDocument.uri").ok_or(wrong("no `uri`"))?;
+            let path = path_of(uri) ?? uri;
+            let text = text_at(params, "textDocument.text").ok_or(wrong("no `text`"))?;
+            if self.project.workspace == "" {
+                self.beside(path);
+            }
+            // What was not there before may be a module that others miss.
+            let fresh = self.project.text(path).is_none();
+            self
+                .project
+                .open
+                .insert(
+                    path,
+                    new Document(
+                        uri,
+                        path,
+                        number_at(params, "textDocument.version") ?? 0,
+                        Source::of(text),
+                    ),
+                );
+            self.touched(path, fresh);
+            self.check(path);
+        } else if method == "textDocument/didChange" {
+            let d = self.document(params)?;
+            let text = d.source;
+            if let Option::Some(changes) = params.get("contentChanges") {
+                for c in changes.items() {
+                    let fresh = text_at(c, "text").ok_or(wrong("no `text`"))?;
+                    text = match extent_at(c, "range") {
+                        Option::Some(r) => {
+                            let s = text.span(r);
+                            Source::of(
+                                text.slice(0, s.start) + fresh + text.slice(s.end, text.text.len()),
+                            )
+                        },
+                        Option::None => Source::of(fresh),
+                    };
+                }
+            }
+            self
+                .project
+                .open
+                .insert(
+                    d.path,
+                    new Document(
+                        d.uri,
+                        d.path,
+                        number_at(params, "textDocument.version") ?? d.version + 1,
+                        text,
+                    ),
+                );
+            self.touched(d.path, false);
+            put(self.changed, d.path);
+            self.since = now();
+        } else if method == "textDocument/didSave" {
+            let d = self.document(params)?;
+            self.project.wide = HashMap::new();
+            self.check(d.path);
+        } else if method == "textDocument/didClose" {
+            let d = self.document(params)?;
+            self.project.open.remove(d.path);
+            self.programs.remove(d.path);
+            self.sent.remove(d.path);
+            self.known.remove(d.path);
+            drop_from(self.changed, d.path);
+            drop_from(self.others, d.path);
+            drop_from(self.shallow, d.path);
+            self.touched(d.path, false);
+            self.told.remove(d.path);
+            self
+                .editor
+                .notify(
+                    "textDocument/publishDiagnostics",
+                    object([("uri", quoted(d.uri)), ("diagnostics", "[]")]),
+                );
+        } else if method == "workspace/didChangeWatchedFiles" {
+            self.project.wide = HashMap::new();
+            self.current = HashMap::new();
+            for d in self.project.open {
+                put(self.others, d.key);
+            }
+        }
+        return Result::Ok(());
+    }
+
+    /// Without a project the modules of a file are those beside it.
+    fn beside(string path) {
+        let parts = path.split("/");
+        parts.pop();
+        let dir = parts.join("/");
+        for r in self.project.roots {
+            if r == dir {
+                return;
+            }
+        }
+        self.project.roots.push(dir);
+    }
+
+    /// Notes that the text of a file is another: what was checked with it is old. All is
+    /// where `fresh`.
+    fn touched(string path, bool fresh) {
+        self.project.wide = HashMap::new();
+        for d in self.project.open {
+            let uses = match self.programs.get(d.key) {
+                Option::Some(a) => fresh || a.module_in(path) >= 0,
+                Option::None => true,
+            };
+            if uses {
+                self.current.remove(d.key);
+                if d.key != path {
+                    put(self.others, d.key);
+                }
+            }
+        }
+    }
+
+    fn document(JsonValue params) -> Result<Document, Failure> {
+        let uri = text_at(params, "textDocument.uri").ok_or(wrong("no `uri`"))?;
+        return self.project.open.get(path_of(uri) ?? uri).ok_or(wrong("`" + uri + "` is not open"));
+    }
+
+    // ------------------------------------------------------------------ checks
+
+    /// One piece of the work that can wait. Whether there was any.
+    pub fn idle() -> bool {
+        if self.changed.len() > 0 {
+            let left = self.since + PAUSE - now();
+            if left > 0 {
+                if !self.waiting {
+                    self.waiting = true;
+                    let _ = send(self.ticks, left);
+                }
+                return false;
+            }
+            self.catch_up();
+            return true;
+        }
+        if self.others.len() > 0 {
+            let path = self.others[0];
+            self.others.remove(0);
+            if self.project.open.contains(path) && !self.current.contains(path) {
+                self.check(path);
+            }
+            return true;
+        }
+        if self.shallow.len() > 0 {
+            let path = self.shallow[0];
+            self.shallow.remove(0);
+            if let Option::Some(a) = self.programs.get(path) {
+                if self.current.contains(path) && !a.deep {
+                    a.deepen();
+                    self.tell(a);
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// Checks the documents that changed.
+    fn catch_up() {
+        let paths = self.changed;
+        self.changed = [];
+        for p in paths {
+            if !self.current.contains(p) {
+                self.check(p);
+            }
+        }
+    }
+
+    /// Checks the program of a document and says what is wrong with it.
+    fn check(string path) {
+        if let Option::Some(a) = self.program(path) {
+            self.tell(a);
+            put(self.shallow, path);
+            if self.token_refresh && self.sent.contains(path) {
+                self.ask("workspace/semanticTokens/refresh");
+            }
+        }
+    }
+
+    /// The program of an open document as it is now.
+    fn program(string path) -> Option<Analysis> {
+        if self.current.contains(path) {
+            return self.programs.get(path);
+        }
+        let d = self.project.open.get(path)?;
+        return match self.project.analyse(path, d.source.text) {
+            Result::Ok(a) => {
+                self.programs.insert(path, a);
+                self.current.insert(path, true);
+                self.known.insert(path, known(a.names, uses_of(a.names, 0), d.source.text));
+                Option::Some(a)
+            },
+            Result::Err(why) => {
+                let _ = eprintln("coil-lsp: " + path + ": " + why);
+                Option::None
+            },
+        };
+    }
+
+    /// Tells the editor what is wrong with the files of a program, where that is not what
+    /// it was told last.
+    fn tell(Analysis a) {
+        let found: HashMap<string, bool> = HashMap::new();
+        for r in a.reports {
+            found.insert(r.path, true);
+            // An open document has a program of its own, which says it.
+            if r.path != a.entry && self.project.open.contains(r.path) {
+                continue;
+            }
+            self.publish(r, a.entry);
+        }
+        let gone: Vec<string> = [];
+        for t in self.teller {
+            if t.value == a.entry && !found.contains(t.key) {
+                gone.push(t.key);
+            }
+        }
+        for path in gone {
+            self.teller.remove(path);
+            if self.told.get(path).unwrap_or("[]") != "[]" {
+                self.publish(new Report(path, "", []), a.entry);
+            }
+        }
+    }
+
+    fn publish(Report r, string entry) {
+        let source = Source::of(r.source);
+        let uri = uri_of(r.path);
+        let version = "";
+        if let Option::Some(d) = self.project.open.get(r.path) {
+            uri = d.uri;
+            version = d.version.show();
+        }
+        let out: Vec<string> = [];
+        for d in r.diagnostics {
+            out.push(diagnostic(uri, source, in_editor(d, self.options.withheld)));
+        }
+        for h in self.coverage.hints(r.path, source) {
+            out.push(h);
+        }
+        let text = list(out);
+        let before = self.told.get(r.path);
+        if before == Option::Some(text) && r.path != entry ||
+           before.is_none() && text == "[]" && r.path != entry {
+            return;
+        }
+        self.told.insert(r.path, text);
+        self.teller.insert(r.path, entry);
+        self
+            .editor
+            .notify(
+                "textDocument/publishDiagnostics",
+                object([("uri", quoted(uri)), ("version", version), ("diagnostics", text)]),
+            );
+    }
+
+    fn ask(string method) {
+        self.next += 1;
+        self
+            .editor
+            .say(
+                "{\"jsonrpc\":\"2.0\",\"id\":" + self.next.show() + ",\"method\":" + quoted(method) +
+                "}",
+            );
+    }
+
+    /// The tests ran again.
+    fn show_coverage() {
+        let open: Vec<string> = [];
+        for d in self.project.open {
+            open.push(d.key);
+        }
+        for path in open {
+            if let Option::Some(a) = self.program(path) {
+                self.tell(a);
+            }
+        }
+        if self.lens_refresh {
+            self.ask("workspace/codeLens/refresh");
+        }
+    }
+
+    // ---------------------------------------------------------------- requests
+
+    fn part(Document d, JsonValue params) -> Result<Span, Failure> {
+        return Result::Ok(d.source.span(extent_at(params, "range").ok_or(wrong("no `range`"))?));
+    }
+
+    fn answer(string method, JsonValue params) -> Result<string, Failure> {
+        if method == "workspace/symbol" {
+            let query = text_at(params, "query").ok_or(wrong("no `query`"))?;
+            return Result::Ok(self.symbols(query.to_lower()));
+        }
+        if method.starts_with("textDocument/semanticTokens/") {
+            return self.colours(method, params);
+        }
+        let known = false;
+        for m in OF_PLACE {
+            known = known || method == m;
+        }
+        if known {
+            let d = self.document(params)?;
+            let p = position_at(params, "position").ok_or(wrong("no `position`"))?;
+            return self.at_place(method, d, d.source.byte(p), params);
+        }
+        if method == "textDocument/documentSymbol" {
+            let d = self.document(params)?;
+            return Result::Ok(document_symbols(d.source));
+        }
+        if method == "textDocument/foldingRange" {
+            let d = self.document(params)?;
+            return Result::Ok(folds(d.source));
+        }
+        if method == "textDocument/formatting" {
+            let d = self.document(params)?;
+            return Result::Ok(format(d.source));
+        }
+        if method == "textDocument/rangeFormatting" {
+            let d = self.document(params)?;
+            return Result::Ok(format_range(d.source, self.part(d, params)?));
+        }
+        if method == "textDocument/selectionRange" {
+            return self.selections(params);
+        }
+        if method == "textDocument/codeLens" {
+            let d = self.document(params)?;
+            return Result::Ok(self.coverage.lenses(d.path, d.source));
+        }
+        if method == "textDocument/inlayHint" {
+            let d = self.document(params)?;
+            let r = self.part(d, params)?;
+            return Result::Ok(
+                match self.program(d.path) {
+                    Option::Some(a) => inlay_hints(a, 0, d.source, r),
+                    Option::None => "[]",
+                },
+            );
+        }
+        if method == "textDocument/codeAction" {
+            let d = self.document(params)?;
+            let r = self.part(d, params)?;
+            let own = mistakes(d.source, params);
+            return Result::Ok(
+                code_actions(
+                    self.project,
+                    self.program(d.path),
+                    d.uri,
+                    d.path,
+                    d.source,
+                    r.start,
+                    own,
+                ),
+            );
+        }
+        return Result::Err(Failure::Unknown);
+    }
+
+    /// The requests about byte `at` of a document.
+    fn at_place(string method, Document d, int at, JsonValue params) -> Result<string, Failure> {
+        if method == "textDocument/hover" {
+            return Result::Ok(self.hover(d, at));
+        }
+        if method == "textDocument/completion" {
+            return Result::Ok(completion(self.project, d.path, d.source, at));
+        }
+        if method == "textDocument/signatureHelp" {
+            return Result::Ok(signature_help(self.project, d.path, d.source, at));
+        }
+        if method == "textDocument/references" {
+            return Result::Ok(self.references(d, at, is_set(params, "context.includeDeclaration")));
+        }
+        if method == "textDocument/documentHighlight" {
+            return Result::Ok(self.highlights(d, at));
+        }
+        if method == "textDocument/prepareRename" {
+            if let Option::Some(pair) = self.renamable(d, at) {
+                let (_, u) = pair;
+                return Result::Ok(range(d.source.range(u.start, u.end)));
+            }
+            return Result::Ok("null");
+        }
+        if method == "textDocument/rename" {
+            return self.rename(d, at, text_at(params, "newName").ok_or(wrong("no `newName`"))?);
+        }
+        return Result::Ok(self.definition(d, at));
+    }
+
+    fn selections(JsonValue params) -> Result<string, Failure> {
+        let d = self.document(params)?;
+        let out: Vec<string> = [];
+        let places = params.get("positions").ok_or(wrong("no `positions`"))?;
+        for p in places.items() {
+            let line = number_at(p, "line").ok_or(wrong("no `line`"))?;
+            let column = number_at(p, "character").ok_or(wrong("no `character`"))?;
+            out.push(selection(d.source, d.source.byte(new Position(line, column))));
+        }
+        return Result::Ok(list(out));
+    }
+
+    fn hover(Document d, int at) -> string {
+        let word = match d.source.word(at) {
+            Option::Some(w) => w,
+            Option::None => {
+                return "null";
+            },
+        };
+        let text = "";
+        if let Option::Some(a) = self.program(d.path) {
+            if let Option::Some(pair) = meant(a, d.path, at) {
+                let (m, u) = pair;
+                text = hover(a.names, m, u, self.notes(a, u));
+            }
+        }
+        if text == "" {
+            text = hover_word(d.source.slice(word.start, word.end));
+        }
+        return if text == "" {
+            "null"
+        } else {
+            object(
+                [
+                    ("contents", markdown(text)),
+                    ("range", range(d.source.range(word.start, word.end))),
+                ],
+            )
+        };
+    }
+
+    /// What a function of the project does, and what the tests cover of it.
+    fn notes(Analysis a, Use u) -> string {
+        let s = a.names.symbols[u.symbol];
+        let is_function = match s.kind {
+            Kind::Function => true,
+            Kind::Method => true,
+            default => false,
+        };
+        if !is_function || s.module >= a.files.len() || a.files[s.module] == "" {
+            return "";
+        }
+        let out: Vec<string> = [];
+        let does = self.project.effects(a, u.symbol);
+        if does != "" {
+            out.push("**effects:** " + does);
+        }
+        let covered = self
+            .coverage
+            .note(a.files[s.module], Source::of(a.names.modules[s.module].source), s.start);
+        if covered != "" {
+            out.push(covered);
+        }
+        return out.join("\n\n");
+    }
+
+    fn definition(Document d, int at) -> string {
+        let out: Vec<string> = [];
+        if let Option::Some(a) = self.program(d.path) {
+            for p in definitions(a, d.path, at) {
+                out.push(self.location(p.path, p.start, p.end));
+            }
+        }
+        return list(out);
+    }
+
+    fn uri(string path) -> string {
+        return match self.project.open.get(path) {
+            Option::Some(d) => d.uri,
+            Option::None => uri_of(path),
+        };
+    }
+
+    fn location(string path, int start, int end) -> string {
+        let s = match self.project.open.get(path) {
+            Option::Some(d) => d.source,
+            Option::None => Source::of(self.project.text(path) ?? ""),
+        };
+        return location(self.uri(path), s.range(start, end));
+    }
+
+    fn references(Document d, int at, bool with_declaration) -> string {
+        let out: Vec<string> = [];
+        if let Option::Some(a) = self.program(d.path) {
+            if let Option::Some(pair) = meant(a, d.path, at) {
+                let (m, u) = pair;
+                for s in references(self.project, a, m, u.symbol) {
+                    if with_declaration || !s.declares {
+                        out.push(self.location(s.place.path, s.place.start, s.place.end));
+                    }
+                }
+            }
+        }
+        return list(out);
+    }
+
+    fn highlights(Document d, int at) -> string {
+        let out: Vec<string> = [];
+        if let Option::Some(a) = self.program(d.path) {
+            if let Option::Some(pair) = spot(a, d.path, at) {
+                let (m, u) = pair;
+                for o in uses_of(a.names, m) {
+                    if o.symbol == u.symbol || o.field == u.symbol {
+                        out.push(object([("range", range(d.source.range(o.start, o.end)))]));
+                    }
+                }
+            }
+        }
+        return list(out);
+    }
+
+    /// What can have another name: something of the project that is written by that name.
+    fn renamable(Document d, int at) -> Option<(int, Use)> {
+        let a = self.program(d.path)?;
+        let (m, u) = spot(a, d.path, at)?;
+        let s = a.names.symbols[u.symbol];
+        let own = s.module < a.files.len() &&
+                  a.files[s.module] != "" &&
+                  is_own(self.project, a.files[s.module]);
+        let fits = match s.kind {
+            Kind::Module => false,
+            Kind::SelfValue => false,
+            default => d.source.slice(u.start, u.end) == s.name,
+        };
+        return if own && fits {
+            Option::Some((m, u))
+        } else {
+            Option::None
+        };
+    }
+
+    fn rename(Document d, int at, string name) -> Result<string, Failure> {
+        if !is_name(name) {
+            return Result::Err(wrong("`" + name + "` is not a valid identifier"));
+        }
+        let (m, u) = match self.renamable(d, at) {
+            Option::Some(x) => x,
+            Option::None => {
+                return Result::Err(wrong("this cannot be renamed"));
+            },
+        };
+        let a = self.program(d.path).ok_or(wrong("the file cannot be checked"))?;
+        let old = a.names.symbols[u.symbol].name;
+        let files: Vec<string> = [];
+        let edits: HashMap<string, Vec<string>> = HashMap::new();
+        for s in references(self.project, a, m, u.symbol) {
+            // `use a::b as c` has the old name once, and what says `c` stays.
+            if s.text != old || !is_own(self.project, s.place.path) {
+                continue;
+            }
+            let source = match self.project.open.get(s.place.path) {
+                Option::Some(d) => d.source,
+                Option::None => Source::of(self.project.text(s.place.path) ?? ""),
+            };
+            let own = edits.get(s.place.path).unwrap_or(Vec::new());
+            if own.len() == 0 {
+                files.push(s.place.path);
+            }
+            own.push(edit(source.range(s.place.start, s.place.end), renamed(s, name)));
+            edits.insert(s.place.path, own);
+        }
+        let out: Vec<string> = [];
+        for f in files {
+            out.push(quoted(self.uri(f)) + ":" + list(edits.get(f).unwrap_or(Vec::new())));
+        }
+        return Result::Ok("{\"changes\":{" + out.join(",") + "}}");
+    }
+
+    /// The declarations of the project with `query` in their names, which is in lower case.
+    fn symbols(string query) -> string {
+        let out: Vec<string> = [];
+        for path in self.project.files() {
+            let text = self.project.text(path) ?? "";
+            if query == "" || text.to_lower().contains(query) {
+                for s in found_in(self.uri(path), text, query) {
+                    out.push(s);
+                }
+            }
+        }
+        return list(out);
+    }
+
+    /// The colours of a document. What its names are comes from the last program that was
+    /// checked, so they do not wait for the next.
+    fn colours(string what, JsonValue params) -> Result<string, Failure> {
+        let d = self.document(params)?;
+        let same = self.current.contains(d.path);
+        let all = marks(d.source.text, self.known.get(d.path) ?? nothing_known(), same);
+        if what == "textDocument/semanticTokens/range" {
+            let r = self.part(d, params)?;
+            return Result::Ok("{\"data\":" + numbers(encoded(d.source, all, r.start, r.end)) + "}");
+        }
+        let data = encoded(d.source, all, 0, d.source.text.len());
+        self.next += 1;
+        let id = self.next;
+        let before = self.sent.get(d.path);
+        self.sent.insert(d.path, new Sent(id, data));
+        if what == "textDocument/semanticTokens/full/delta" {
+            if let Option::Some(old) = before {
+                if text_at(params, "previousResultId") == Option::Some(old.id.show()) {
+                    let (start, gone, fresh) = change(old.data, data);
+                    let edits = if gone == 0 && fresh.len() == 0 {
+                        "[]"
+                    } else {
+                        "[" + object(
+                            [
+                                ("start", start.show()),
+                                ("deleteCount", gone.show()),
+                                ("data", numbers(fresh)),
+                            ],
+                        ) + "]"
+                    };
+                    return Result::Ok(
+                        "{\"resultId\":\"" + id.show() + "\",\"edits\":" + edits + "}",
+                    );
+                }
+            }
+        } else if what != "textDocument/semanticTokens/full" {
+            return Result::Err(Failure::Unknown);
+        }
+        return Result::Ok("{\"resultId\":\"" + id.show() + "\",\"data\":" + numbers(data) + "}");
+    }
+}
+
+fn numbers(Vec<int> list) -> string {
+    let out: Vec<string> = [];
+    for n in list {
+        out.push(n.show());
+    }
+    return "[" + out.join(",") + "]";
+}
+
+fn put(Vec<string> list, string s) {
+    for x in list {
+        if x == s {
+            return;
+        }
+    }
+    list.push(s);
+}
+
+fn drop_from(Vec<string> list, string s) {
+    let i = 0;
+    while i < list.len() {
+        if list[i] == s {
+            list.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// The mistakes that the editor asks for changes about.
+fn mistakes(Source s, JsonValue params) -> Vec<Mistake> {
+    let out: Vec<Mistake> = [];
+    if let Option::Some(all) = inner(params, "context.diagnostics") {
+        for d in all.items() {
+            if let Option::Some(code) = text_at(d, "code") {
+                if let Option::Some(r) = extent_at(d, "range") {
+                    out.push(
+                        new Mistake(code, s.span(r), Json::strict().encode_str(d).unwrap_or("")),
+                    );
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// What is said where compile-time code would write or connect and the command line lets
+/// it, which the editor does not do after each key.
+fn in_editor(Diagnostic d, Vec<string> withheld) -> Diagnostic {
+    for kind in withheld {
+        let at = find_at(d.message, " while compiling needs `--comptime-" + kind, 0);
+        if at >= 0 {
+            return new Diagnostic(
+                Severity::Note,
+                d.code,
+                d.message.slice(0, at).unwrap_or("") + " while compiling is not done in the editor: build the project to see what comes of it",
+                d.start,
+                d.end,
+                d.label,
+                d.related,
+                Option::None,
+            );
+        }
+    }
+    return d;
+}
+
+/// A mistake as the protocol has it. What helps comes behind the message.
+fn diagnostic(string uri, Source s, Diagnostic d) -> string {
+    let more: Vec<string> = [];
+    for l in d.related {
+        more.push(
+            object(
+                [
+                    ("location", location(uri, s.range(l.start, l.end))),
+                    ("message", quoted(l.message)),
+                ],
+            ),
+        );
+    }
+    let message = d.message;
+    if let Option::Some(h) = d.help {
+        message += "\nhelp: " + h;
+    }
+    return object(
+        [
+            ("range", range(s.range(d.start, d.end))),
+            (
+                "severity",
+                match d.severity {
+                    Severity::Error => "1",
+                    Severity::Warning => "2",
+                    default => "3",
+                },
+            ),
+            (
+                "code",
+                if d.code == "" {
+                    ""
+                } else {
+                    quoted(d.code)
+                },
+            ),
+            ("source", "\"coil\""),
+            ("message", quoted(message)),
+            (
+                "relatedInformation",
+                if more.len() == 0 {
+                    ""
+                } else {
+                    list(more)
+                },
+            ),
+        ],
+    );
+}
+
+fn capabilities() -> string {
+    let legend: Vec<string> = [];
+    for l in LEGEND {
+        legend.push(l);
+    }
+    return object(
+        [
+            (
+                "capabilities",
+                object(
+                    [
+                        ("textDocumentSync", "2"),
+                        ("hoverProvider", "true"),
+                        ("documentSymbolProvider", "true"),
+                        ("workspaceSymbolProvider", "true"),
+                        ("completionProvider", "{\"triggerCharacters\":[\".\",\":\"]}"),
+                        (
+                            "signatureHelpProvider",
+                            "{\"triggerCharacters\":[\"(\",\",\"],\"retriggerCharacters\":[\",\"]}",
+                        ),
+                        ("documentFormattingProvider", "true"),
+                        ("documentRangeFormattingProvider", "true"),
+                        ("documentHighlightProvider", "true"),
+                        ("referencesProvider", "true"),
+                        ("definitionProvider", "true"),
+                        ("typeDefinitionProvider", "true"),
+                        ("foldingRangeProvider", "true"),
+                        ("selectionRangeProvider", "true"),
+                        ("renameProvider", "{\"prepareProvider\":true}"),
+                        ("inlayHintProvider", "true"),
+                        ("codeLensProvider", "{\"resolveProvider\":false}"),
+                        (
+                            "codeActionProvider",
+                            "{\"codeActionKinds\":[\"quickfix\",\"refactor.rewrite\"]}",
+                        ),
+                        (
+                            "semanticTokensProvider",
+                            "{\"legend\":{\"tokenTypes\":" + strings(legend) +
+                            ",\"tokenModifiers\":[]},\"range\":true,\"full\":{\"delta\":true}}",
+                        ),
+                    ],
+                ),
+            ),
+            ("serverInfo", "{\"name\":\"coil-lsp\",\"version\":\"" + VERSION + "\"}"),
+        ],
+    );
+}

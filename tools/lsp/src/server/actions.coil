@@ -1,0 +1,301 @@
+// What the editor can change at a place: fixes for mistakes, and other ways to write it.
+use collections::sort_by;
+use compiler::stage::Stage;
+use formatter::idiom::suggestions;
+use formatter::layout::format_source;
+use json::JsonValue;
+use server::files::module_path;
+use server::find::has_word;
+use server::hints::hints_of;
+use server::out::edit;
+use server::out::list;
+use server::out::object;
+use server::out::quoted;
+use server::outline::outline;
+use server::project::Analysis;
+use server::project::Project;
+use server::text::Extent;
+use server::text::Position;
+use server::text::Source;
+use server::text::Span;
+use server::text::cut;
+use syntax::ast::ItemKind;
+use syntax::lexer::lex;
+use syntax::parser::parse;
+use text::{Joined, Searchable, Text};
+
+/// A change of one file, as the protocol has it. `mistake` is the JSON of what it fixes,
+/// or "".
+fn action(string title, string kind, string uri, string edit, string mistake) -> string {
+    return object(
+        [
+            ("title", quoted(title)),
+            ("kind", quoted(kind)),
+            (
+                "diagnostics",
+                if mistake == "" {
+                    ""
+                } else {
+                    "[" + mistake + "]"
+                },
+            ),
+            (
+                "isPreferred",
+                if mistake == "" {
+                    ""
+                } else {
+                    "true"
+                },
+            ),
+            ("edit", "{\"changes\":{" + quoted(uri) + ":[" + edit + "]}}"),
+        ],
+    );
+}
+
+/// A mistake that the editor asks about.
+class Mistake {
+    pub code: string,
+    pub span: Span,
+    pub json: string,
+}
+
+/// `textDocument/codeAction` with the cursor at byte `at`.
+fn code_actions(
+    Project p,
+    Option<Analysis> a,
+    string uri,
+    string path,
+    Source s,
+    int at,
+    Vec<Mistake> mistakes,
+) -> string {
+    let out: Vec<string> = [];
+    for m in mistakes {
+        if m.code == "E0100" || m.code == "E0101" || m.code == "E0110" {
+            if let Option::Some(w) = s.word(m.span.start) {
+                let name = s.slice(w.start, w.end);
+                for module in declaring(p, path, name) {
+                    out.push(
+                        action(
+                            "Import `" + name + "` from `" + module + "`",
+                            "quickfix",
+                            uri,
+                            add_use(s, module, name),
+                            m.json,
+                        ),
+                    );
+                }
+            }
+        } else if m.code == "E0209" {
+            if let Option::Some(change) = add_default(s, m.span) {
+                out.push(action("Add `default =>` arm", "quickfix", uri, change, m.json));
+            }
+        }
+    }
+    if let Option::Some(x) = a {
+        let line = s.lines.line(at);
+        let text = s.slice(s.lines.starts[line], s.end_of(line));
+        if text.trim().starts_with("#[") || calls_macro(text) {
+            if let Option::Some(whole) = expanded(x.names.modules[0].stage) {
+                if whole != s.text {
+                    out.push(
+                        action(
+                            "Expand macros in this file",
+                            "refactor.rewrite",
+                            uri,
+                            edit(s.range(0, s.text.len()), whole),
+                            "",
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    for r in suggestions(parse(s.text), s.text) {
+        // At its first line.
+        let end = r.start;
+        while end < r.end && s.text[end] as int != 10 {
+            end += 1;
+        }
+        if at >= r.start && at <= end {
+            let advice = r.rule.advice();
+            out.push(
+                action(
+                    cut(advice, 0, 1).to_upper() + cut(advice, 1, advice.len()),
+                    "refactor.rewrite",
+                    uri,
+                    edit(s.range(r.start, r.end), r.text),
+                    "",
+                ),
+            );
+        }
+    }
+    if let Option::Some(x) = a {
+        let word = s.word(at).unwrap_or(new Span(-1, -1));
+        for h in hints_of(x, 0) {
+            if h.is_type && h.at == word.end {
+                out.push(
+                    action(
+                        "Add type annotation `: " + h.text + "`",
+                        "refactor.rewrite",
+                        uri,
+                        edit(s.range(h.at, h.at), ": " + h.text),
+                        "",
+                    ),
+                );
+            }
+        }
+    }
+    return list(out);
+}
+
+/// Whether a line has `name!(`.
+fn calls_macro(string line) -> bool {
+    for i in 1..line.len() {
+        if line[i] as int == 33 && i + 1 < line.len() && line[i + 1] as int == 40 {
+            let b = line[i - 1] as int;
+            if b == 95 || b >= 48 && b <= 57 || (b | 32) >= 97 && (b | 32) <= 122 {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// The text with what macros wrote in the place of what it stands for, laid out. None
+/// where it cannot be.
+fn expanded(Stage stage) -> Option<string> {
+    let t = stage.tokens;
+    if stage.parts.len() == 0 {
+        return Option::None;
+    }
+    let out: Vec<string> = [];
+    let end = 0;
+    for i in 0..t.len() - 1 {
+        let start = t.start(i);
+        if start >= end && lex(cut(stage.whole, end, start)).tokens.len() == 1 {
+            // Nothing was taken out or put in between: what stands there stays.
+            out.push(cut(stage.whole, end, start));
+        } else {
+            out.push("\n");
+        }
+        end = t.end(i);
+        out.push(cut(stage.whole, start, end));
+    }
+    out.push("\n");
+    return format_source(out.join("")).ok();
+}
+
+/// The modules that declare `name`, as a `use` has them: those of the project, then those
+/// of the compiler.
+fn declaring(Project p, string from, string name) -> Vec<string> {
+    let out: Vec<string> = [];
+    for path in p.files() {
+        if path == from {
+            continue;
+        }
+        let text = p.text(path) ?? "";
+        let module = module_path(path, p.roots);
+        if module != "" && has_word(text, name) && declares(text, name) {
+            add(out, module);
+        }
+    }
+    let sorted = sort_by(out, fn (string s) => s);
+    for m in p.library {
+        if m.path != "types" &&
+           m.path != "prelude" &&
+           !m.path.starts_with("prelude::") &&
+           declares(m.source, name) {
+            add(sorted, m.path);
+        }
+    }
+    return sorted;
+}
+
+fn add(Vec<string> list, string s) {
+    for x in list {
+        if x == s {
+            return;
+        }
+    }
+    list.push(s);
+}
+
+fn declares(string text, string name) -> bool {
+    for e in outline(text) {
+        if e.name == name && e.kind != 3 {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The change that imports `name` from `module`: in the braces of a `use` of it, or a
+/// line behind the last `use`.
+fn add_use(Source s, string module, string name) -> string {
+    let last = -1;
+    for x in parse(s.text).tree.items {
+        if let ItemKind::Use(u) = x.kind {
+            last = x.end;
+            let path: Vec<string> = [];
+            for p in u.prefix {
+                path.push(p.text);
+            }
+            if u.braced && path.join("::") == module {
+                let close = x.end;
+                while close > x.start && s.text[close] as int != 125 {
+                    close -= 1;
+                }
+                let end = close;
+                while end > x.start && is_space(s.text[end - 1] as int) {
+                    end -= 1;
+                }
+                let mark = if s.text[end - 1] as int == 44 || s.text[end - 1] as int == 123 {
+                    if s.text[end - 1] as int == 44 {
+                        " "
+                    } else {
+                        ""
+                    }
+                } else {
+                    ", "
+                };
+                return edit(s.range(end, end), mark + name);
+            }
+        }
+    }
+    let line = "use " + module + "::{" + name + "};";
+    if last < 0 {
+        return edit(new Extent(new Position(0, 0), new Position(0, 0)), line + "\n\n");
+    }
+    let end = s.end_of(s.lines.line(last));
+    return edit(s.range(end, end), "\n" + line);
+}
+
+fn is_space(int b) -> bool {
+    return b == 32 || b >= 9 && b <= 13;
+}
+
+/// An arm for the rest of a `match` that is a statement. One with a value needs an arm
+/// with a value, which nobody can know.
+fn add_default(Source s, Span m) -> Option<string> {
+    let line = s.lines.starts[s.lines.line(m.start)];
+    let indent = s.slice(line, m.start);
+    if indent.trim() != "" {
+        return Option::None;
+    }
+    let close = m.end - 1;
+    while close > m.start && s.text[close] as int != 125 {
+        close -= 1;
+    }
+    if close <= m.start {
+        return Option::None;
+    }
+    let own = s.lines.starts[s.lines.line(close)];
+    return Option::Some(
+        if s.slice(own, close).trim() == "" {
+            edit(s.range(own, own), indent + "    default => {},\n")
+        } else {
+            edit(s.range(close, close), " default => {}, ")
+        },
+    );
+}

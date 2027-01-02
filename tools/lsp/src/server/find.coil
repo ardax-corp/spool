@@ -1,0 +1,403 @@
+// Where a name is declared and where it is used, in the whole project.
+use collections::map::HashMap;
+use server::files::MOST_FILES;
+use server::files::is_in;
+use server::files::module_path;
+use server::files::sources;
+use server::names::Kind;
+use server::names::Names;
+use server::names::Use;
+use server::names::last;
+use server::outline::outline;
+use server::project::Analysis;
+use server::project::Project;
+use server::text::cut;
+use server::text::is_word;
+use server::walk::use_at;
+use server::walk::uses_of;
+use syntax::ast::Ident;
+use syntax::ast::ItemKind;
+use syntax::ast::Path;
+use syntax::lexer::lex;
+use text::{Searchable, Text, find_at};
+
+/// A place in a file.
+class Place {
+    pub path: string,
+    pub start: int,
+    pub end: int,
+}
+
+/// Where a name is used, and how it is written there.
+class Site {
+    pub place: Place,
+    pub declares: bool,
+    /// As `{ x }` that names a field and binds a local: 1 for the field, 2 for the local.
+    pub short: int,
+    pub text: string,
+}
+
+/// What is used at byte `at` of a file.
+fn spot(Analysis a, string path, int at) -> Option<(int, Use)> {
+    let m = a.module_in(path);
+    if m < 0 {
+        return Option::None;
+    }
+    return match use_at(a.names, m, at) {
+        Option::Some(u) => Option::Some((m, u)),
+        Option::None => Option::None,
+    };
+}
+
+/// Where the name of a symbol is declared, none for one of the compiler.
+fn place_of(Analysis a, int symbol) -> Option<Place> {
+    let s = a.names.symbols[symbol];
+    if s.module >= a.files.len() || a.files[s.module] == "" {
+        return Option::None;
+    }
+    if let Kind::Module = s.kind {
+        return Option::Some(new Place(a.files[s.module], 0, 0));
+    }
+    if let Option::Some(pair) = a.names.in_source(s.module, s.start, s.end) {
+        let (start, end) = pair;
+        if end > start {
+            return Option::Some(new Place(a.files[s.module], start, end));
+        }
+    }
+    return Option::None;
+}
+
+/// What a word in a comment names: `name`, `Type::name` or `module::name`.
+fn mentioned(Analysis a, string path, int at) -> Option<(int, Use)> {
+    let m = a.module_in(path);
+    if m < 0 {
+        return Option::None;
+    }
+    let text = a.names.modules[m].source;
+    let line = at;
+    while line > 0 && text[line - 1] as int != 10 {
+        line -= 1;
+    }
+    // Documentation is a part of what it is about, and no comment.
+    let inside = cut(text, line, at).trim().starts_with("///");
+    for c in lex(text).comments {
+        inside = inside || c.start <= at && at <= c.end;
+    }
+    if !inside {
+        return Option::None;
+    }
+    let (start, end) = word_around(text, at);
+    if start == end {
+        return Option::None;
+    }
+    let n = a.names;
+    let name = cut(text, start, end);
+    let found = -1;
+    let before: Vec<Ident> = [];
+    let from = start;
+    while from > 2 && cut(text, from - 2, from) == "::" {
+        let (x, y) = word_around(text, from - 2);
+        before.insert(0, new Ident(x, y, cut(text, x, y)));
+        from = x;
+    }
+    if before.len() > 0 {
+        let of = n.in_scope(m, before[before.len() - 1].text, 1);
+        if of >= 0 {
+            found = n.member_of(of, name);
+            if found < 0 {
+                found = n.method_of(of, name);
+            }
+        } else {
+            let module = n.module_of(m, new Path(0, 0, before), before.len());
+            for what in 0..3 {
+                if found < 0 {
+                    found = n.in_module(module, name, what);
+                }
+            }
+        }
+    } else {
+        for what in [1, 0, 2] {
+            if found < 0 {
+                found = n.in_scope(m, name, what);
+            }
+        }
+        // `name` or `name()`, a method.
+        let next = cut(text, end, end + 1);
+        if found < 0 && (next == "(" || next == "`" && cut(text, start - 1, start) == "`") {
+            for i in 0..n.symbols.len() {
+                if n.symbols[i].module == m && n.symbols[i].name == name {
+                    if let Kind::Method = n.symbols[i].kind {
+                        found = i;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return if found < 0 {
+        Option::None
+    } else {
+        Option::Some((m, new Use(start, end, found, false, -1)))
+    };
+}
+
+/// What is used at byte `at` or what a word there means, in a comment.
+fn meant(Analysis a, string path, int at) -> Option<(int, Use)> {
+    return match spot(a, path, at) {
+        Option::Some(x) => Option::Some(x),
+        Option::None => mentioned(a, path, at),
+    };
+}
+
+/// The word that `at` is in or at the end of.
+fn word_around(string text, int at) -> (int, int) {
+    let start = at;
+    while start > 0 && is_word(text[start - 1] as int) {
+        start -= 1;
+    }
+    let end = at;
+    while end < text.len() && is_word(text[end] as int) {
+        end += 1;
+    }
+    return (start, end);
+}
+
+/// Where a `use` of module `m` names `symbol`.
+fn brought_in(Analysis a, int m, int symbol) -> Option<Place> {
+    let n = a.names;
+    for x in n.modules[m].tree.items {
+        if let ItemKind::Use(_) = x.kind {
+            if let Option::Some(pair) = n.in_source(m, x.start, x.end) {
+                let (from, to) = pair;
+                for u in uses_of(n, m) {
+                    if u.symbol == symbol && u.start >= from && u.end <= to {
+                        return Option::Some(new Place(a.files[m], u.start, u.end));
+                    }
+                }
+            }
+        }
+    }
+    return Option::None;
+}
+
+/// The declarations of what is at byte `at` of a file.
+fn definitions(Analysis a, string path, int at) -> Vec<Place> {
+    let out: Vec<Place> = [];
+    if let Option::Some(pair) = meant(a, path, at) {
+        let (m, u) = pair;
+        if let Option::Some(p) = place_of(a, u.symbol) {
+            out.push(p);
+        } else if let Option::Some(p) = brought_in(a, m, u.symbol) {
+            // One of the compiler is in no file.
+            out.push(p);
+        }
+        // `{ x }` also names a field.
+        if u.field >= 0 {
+            if let Option::Some(p) = place_of(a, u.field) {
+                out.push(p);
+            }
+        }
+    }
+    return out;
+}
+
+/// Whether a symbol can only be used in its own file.
+fn is_local(Names n, int symbol) -> bool {
+    return match n.symbols[symbol].kind {
+        Kind::Local => true,
+        Kind::SelfValue => true,
+        Kind::TypeParam => true,
+        default => false,
+    };
+}
+
+/// Where the symbol is used. The sites of each file are in their order.
+fn references(Project p, Analysis a, int m, int symbol) -> Vec<Site> {
+    let out: Vec<Site> = [];
+    let n = a.names;
+    if is_local(n, symbol) {
+        sites(a, m, [symbol], out);
+        return out;
+    }
+    // By their places, the same in every program that has the file.
+    let ids: Vec<(string, int)> = [];
+    for s in n.family(symbol) {
+        if let Option::Some(place) = place_of(a, s) {
+            ids.push((place.path, place.start));
+        }
+    }
+    let done: HashMap<string, bool> = HashMap::new();
+    for x in everywhere(p, a, n.symbols[symbol].name) {
+        let own: Vec<int> = [];
+        for (path, start) in ids {
+            let at = symbol_at(x, path, start);
+            if at >= 0 {
+                own.push(at);
+            }
+        }
+        if own.len() == 0 {
+            continue;
+        }
+        for i in 0..x.files.len() {
+            if x.files[i] != "" && !done.contains(x.files[i]) {
+                done.insert(x.files[i], true);
+                sites(x, i, own, out);
+            }
+        }
+    }
+    return out;
+}
+
+fn symbol_at(Analysis a, string path, int start) -> int {
+    let m = a.module_in(path);
+    if m < 0 {
+        return -1;
+    }
+    let at = a.names.at_place(m, start);
+    if at < 0 {
+        // The text that macros wrote has places of its own.
+        for s in 0..a.names.symbols.len() {
+            if a.names.symbols[s].module == m {
+                if let Option::Some(p) = place_of(a, s) {
+                    if p.start == start && p.end > start {
+                        return s;
+                    }
+                }
+            }
+        }
+    }
+    return at;
+}
+
+/// Adds where module `m` uses one of `symbols`.
+fn sites(Analysis a, int m, Vec<int> symbols, Vec<Site> out) {
+    let text = a.names.modules[m].source;
+    for u in uses_of(a.names, m) {
+        let own = false;
+        let field = false;
+        for s in symbols {
+            own = own || u.symbol == s;
+            field = field || u.field == s;
+        }
+        if own || field {
+            out.push(
+                new Site(
+                    new Place(a.files[m], u.start, u.end),
+                    u.declares && own,
+                    if field {
+                        1
+                    } else if u.field >= 0 {
+                        2
+                    } else {
+                        0
+                    },
+                    cut(text, u.start, u.end),
+                ),
+            );
+        }
+    }
+}
+
+/// Programs that together have every file of the project with the word `name` in it: `a`,
+/// then one that names the files that `a` does not.
+fn everywhere(Project p, Analysis a, string name) -> Vec<Analysis> {
+    if let Option::Some(known) = p.wide.get(a.entry + ":" + name) {
+        return known;
+    }
+    let out: Vec<Analysis> = [a];
+    let missing: Vec<string> = [];
+    for path in all_files(p) {
+        if a.module_in(path) < 0 {
+            if let Option::Some(text) = p.text(path) {
+                if has_word(text, name) {
+                    missing.push(path);
+                }
+            }
+        }
+    }
+    let uses = "";
+    for path in missing {
+        let text = p.text(path) ?? "";
+        let module = module_path(path, p.roots);
+        // A test is only checked in the file that a program begins with.
+        if module == "" || text.contains("\ntest(") || text.starts_with("test(") {
+            continue;
+        }
+        for e in outline(text) {
+            if e.kind != 3 && e.name != "impl" && e.name != "test" {
+                uses += "use " + module + "::" + e.name + ";\n";
+                break;
+            }
+        }
+    }
+    if uses != "" {
+        if let Result::Ok(x) = p.analyse(p.workspace + "/.coil-lsp.coil", uses) {
+            out.push(x);
+        }
+    }
+    for path in missing {
+        let known = false;
+        for x in out {
+            known = known || x.module_in(path) >= 0;
+        }
+        if !known {
+            if let Result::Ok(x) = p.analyse(path, p.text(path) ?? "") {
+                out.push(x);
+            }
+        }
+    }
+    p.wide.insert(a.entry + ":" + name, out);
+    return out;
+}
+
+/// The files of the project, with those that are only open.
+fn all_files(Project p) -> Vec<string> {
+    let out: Vec<string> = [];
+    let known: HashMap<string, bool> = HashMap::new();
+    if p.workspace != "" {
+        for path in sources(p.workspace, MOST_FILES) {
+            known.insert(path, true);
+            out.push(path);
+        }
+    }
+    for d in p.open {
+        if !known.contains(d.key) {
+            out.push(d.key);
+        }
+    }
+    return out;
+}
+
+/// Whether `word` is in `text`, not as a part of another.
+fn has_word(string text, string word) -> bool {
+    let at = find_at(text, word, 0);
+    while at >= 0 {
+        let end = at + word.len();
+        if (at == 0 || !is_word(text[at - 1] as int)) &&
+           (end >= text.len() || !is_word(text[end] as int)) {
+            return true;
+        }
+        at = find_at(text, word, at + 1);
+    }
+    return false;
+}
+
+/// Whether the project may change a file: its own, not a package's.
+fn is_own(Project p, string path) -> bool {
+    return if p.workspace == "" {
+        p.open.contains(path)
+    } else {
+        is_in(path, p.workspace) && !path.contains("/.deps/")
+    };
+}
+
+/// What to write at a site so that the name there is `name`.
+fn renamed(Site s, string name) -> string {
+    return if s.short == 1 {
+        name + ": " + s.text
+    } else if s.short == 2 {
+        s.text + ": " + name
+    } else {
+        name
+    };
+}

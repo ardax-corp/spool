@@ -1,0 +1,237 @@
+// What the editor shows of a declaration: how it is written, its documentation and its
+// parameters.
+use compiler::types::{Ty, ty_text};
+use server::names::Kind;
+use server::names::Names;
+use server::names::last;
+use server::text::cut;
+use text::{Joined, Searchable, Text};
+
+const WEBSITE: string = "https://github.com/ardax-corp/coil-website/blob/main/src/content/reference/";
+
+/// The declaration of a symbol in one line, without its body: `fn f(int a) -> int`.
+fn signature(Names n, int symbol) -> string {
+    let s = n.symbols[symbol];
+    return match s.kind {
+        Kind::Module => "module " + n.modules[s.module].path,
+        Kind::Case => n.symbols[s.owner].name + "::" + tidy(written(n, symbol)),
+        Kind::Param => named(n, symbol),
+        Kind::Local => named(n, symbol),
+        Kind::SelfValue => named(n, symbol),
+        Kind::Const => binding(n, symbol),
+        Kind::Static => binding(n, symbol),
+        default => tidy(written(n, symbol)),
+    };
+}
+
+/// The text of its head, without what documents it.
+fn written(Names n, int symbol) -> string {
+    let s = n.symbols[symbol];
+    let text = n.modules[s.module].whole.slice(s.head, s.body).unwrap_or("");
+    let lines: Vec<string> = [];
+    for l in text.split("\n") {
+        let line = l.trim();
+        if line.starts_with("///") || line.starts_with("#[") || line.starts_with("//") || line == "" {
+            continue;
+        }
+        lines.push(line);
+    }
+    let all = lines.join(" ");
+    return match s.kind {
+        Kind::Class => before(all, " {"),
+        Kind::Enum => before(all, " {"),
+        Kind::Trait => before(all, " {"),
+        default => all,
+    };
+}
+
+fn before(string s, string what) -> string {
+    return match s.split_once(what) {
+        Option::Some(pair) => pair[0],
+        Option::None => s,
+    };
+}
+
+/// Without the marks that end it and without what stands between brackets and their
+/// first and last items where those had lines of their own.
+fn tidy(string s) -> string {
+    let t = s.trim();
+    while t.ends_with("{") || t.ends_with(";") || t.ends_with(",") {
+        t = cut(t, 0, t.len() - 1).trim();
+    }
+    return t.replace_all("( ", "(").replace_all(", )", ")").replace_all(" )", ")");
+}
+
+/// `name: type`.
+fn named(Names n, int symbol) -> string {
+    let t = type_of(n, symbol);
+    return n.symbols[symbol].name + (if t == "" {
+        ""
+    } else {
+        ": " + t
+    });
+}
+
+/// The type of a value, or "" where it is not known.
+fn type_of(Names n, int symbol) -> string {
+    let s = n.symbols[symbol];
+    if let Ty::Unknown = s.ty {
+        if let Kind::Param = s.kind {
+            let t = tidy(written(n, symbol));
+            return if t.ends_with(s.name) {
+                cut(t, 0, t.len() - s.name.len()).trim()
+            } else {
+                ""
+            };
+        }
+        return "";
+    }
+    return ty_text(s.ty);
+}
+
+/// A constant with its value where that is short.
+fn binding(Names n, int symbol) -> string {
+    let all = tidy(written(n, symbol));
+    return if all.len() > 100 {
+        before(all, " =")
+    } else {
+        all
+    };
+}
+
+/// The names of the parameters of a function or macro.
+fn parameters(Names n, int symbol) -> Vec<string> {
+    let out: Vec<string> = [];
+    for m in n.symbols[symbol].members {
+        if let Kind::Param = n.symbols[m].kind {
+            out.push(n.symbols[m].name);
+        }
+    }
+    return out;
+}
+
+/// Lines of documentation as Markdown: examples are in Coil, without the lines they hide.
+fn rendered(Vec<string> docs) -> string {
+    let out: Vec<string> = [];
+    let inside = false;
+    let coil = false;
+    for l in docs {
+        let line = l.trim_end();
+        if line.trim().starts_with("```") {
+            if inside {
+                inside = false;
+                out.push("```");
+                continue;
+            }
+            inside = true;
+            let kind = line.trim().replace_all("`", "").trim();
+            coil = kind == "" ||
+                   kind == "coil" ||
+                   kind.starts_with("coil,") ||
+                   kind == "compile_fail" ||
+                   kind == "no_run" ||
+                   kind == "ignore" ||
+                   kind == "should_panic";
+            out.push(
+                if coil {
+                    "```coil"
+                } else {
+                    "```" + kind
+                },
+            );
+            continue;
+        }
+        if inside && coil && (line == "#" || line.starts_with("# ")) {
+            continue;
+        }
+        out.push(line);
+    }
+    return out.join("\n").trim();
+}
+
+/// The documentation of a symbol, or "".
+fn docs_of(Names n, int symbol) -> string {
+    let at = n.documented(symbol);
+    let s = n.symbols[at];
+    if let Kind::Module = s.kind {
+        return rendered(module_docs(n.modules[s.module].source));
+    }
+    let out = rendered(s.docs);
+    let lines: Vec<string> = [];
+    for m in s.members {
+        let p = n.symbols[m];
+        if let Kind::Param = p.kind {
+            if p.docs.len() > 0 {
+                lines.push("- `" + p.name + "` (`" + type_of(n, m) + "`): " + p.docs.join(" "));
+            }
+        }
+    }
+    if lines.len() > 0 {
+        out = (out + "\n\n**Parameters**\n\n" + lines.join("\n")).trim();
+    }
+    let path = n.modules[s.module].path;
+    return if n.modules[s.module].native {
+        (out + "\n\n[Read the `" + path + "` reference](" + reference(path) + ")").trim()
+    } else {
+        out
+    };
+}
+
+/// The `//!` lines a file begins with.
+fn module_docs(string source) -> Vec<string> {
+    let out: Vec<string> = [];
+    for l in source.split("\n") {
+        let line = l.trim();
+        if line.starts_with("//!") {
+            let text = cut(line, 3, line.len());
+            out.push(
+                if text.starts_with(" ") {
+                    cut(text, 1, text.len())
+                } else {
+                    text
+                },
+            );
+        } else if line != "" {
+            break;
+        }
+    }
+    return out;
+}
+
+/// The page of a module of the compiler.
+fn reference(string path) -> string {
+    let page = if path == "" {
+        "types"
+    } else if path == "prelude::task" || path == "prelude::process" {
+        "prelude"
+    } else {
+        path.replace_all("::", "/")
+    };
+    return WEBSITE + page + "/index.md";
+}
+
+/// The `use` that brings in a symbol, or "" where none does or every module has it.
+fn import_of(Names n, int symbol) -> string {
+    let s = n.symbols[symbol];
+    let path = n.modules[s.module].path;
+    if s.owner >= 0 ||
+       s.of != "" ||
+       path == "" ||
+       path == "types" ||
+       path == "prelude" ||
+       path.starts_with("prelude::") && n.modules[s.module].native {
+        return "";
+    }
+    return match s.kind {
+        Kind::Module => "",
+        Kind::Param => "",
+        Kind::Local => "",
+        Kind::SelfValue => "",
+        Kind::TypeParam => "",
+        default => "use " + (if last(path) == s.name {
+            path
+        } else {
+            path + "::" + s.name
+        }) + ";",
+    };
+}

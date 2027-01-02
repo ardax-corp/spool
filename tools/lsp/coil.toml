@@ -1,0 +1,30 @@
+[package]
+name = "coil-lsp"
+version = "0.2.0"
+
+# coil-lang's compiler, the formatter and coil-doc's command line are module roots too.
+# scripts/fetch_syntax.sh gets those of coil-lang.
+[module]
+roots = ["./src", "../.coil-lang/self-hosted/compiler/src", "../.coil-lang/self-hosted/syntax/src", "../.coil-lang/self-hosted/mir/src", "../fmt/src", "../doc/src"]
+
+[entry]
+file = "main.coil"
+
+# The compiler can run macros, which may be given files and the network.
+[permissions]
+read = true
+write = true
+net = true
+exec = true
+env = true
+
+[env]
+allow_exit = true
+
+# What the compiler's own modules and words are for goes into the program.
+[comptime]
+read = ["../.coil-lang/compiler/src/builtin_docs"]
+
+[dependencies]
+stdlib = { git = "https://github.com/ardax-corp/coil-stdlib.git", rev = "597d093c9d316048b9e3587e828ef391006555b1" }
+json = { git = "https://github.com/ardax-corp/coil-json.git", rev = "08aaef4ced0cbc74105e1ec6a371a670e95cb56c" }

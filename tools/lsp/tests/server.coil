@@ -1,0 +1,976 @@
+// @flags --comptime-read ../.coil-lang/compiler/src/builtin_docs
+// The language server asked as an editor asks it, without one.
+use collections::vec::VecEq;
+use compiler::target::this_target;
+use io::file::write_text;
+use io::fs::create_dir_all;
+use io::fs::remove_dir_all;
+use json::{Json, JsonValue};
+use server::command::options_of;
+use server::out::quoted;
+use server::server::Options;
+use server::server::Server;
+use server::server::server;
+use server::text::Position;
+use server::text::Source;
+use server::tokens::LEGEND;
+use server::wire::Editor;
+use server::wire::Event;
+use tests::assert;
+use text::{Joined, Searchable, Text, find_at};
+use thread::{ChannelError, Receiver, Sender, channel};
+
+/// An editor with its documents open.
+shared class Desk {
+    pub server: Server,
+    pub root: string,
+    /// The document that is asked about.
+    pub file: string,
+    pub text: string,
+    pub version: int,
+    pub id: int,
+}
+
+fn json(string text) -> JsonValue {
+    return Json::strict().decode_str(text).unwrap_or(JsonValue::null());
+}
+
+fn shown(JsonValue v) -> string {
+    return Json::strict().encode_str(v).unwrap_or("");
+}
+
+/// Takes the times that the server would wait for.
+fn nobody() -> Sender<int> {
+    let ends: Result<(Sender<int>, Receiver<int>), ChannelError> = channel();
+    return match ends {
+        Result::Ok(both) => both[0],
+        Result::Err(_) => panic "no channel",
+    };
+}
+
+/// Begins with `files` open in `root`, and asks about the first. Nothing need be there.
+fn desk_in(string root, Vec<string> flags, Vec<(string, string)> files) -> Desk {
+    let ticks = nobody();
+    let options = match options_of(flags, root) {
+        Result::Ok(o) => o,
+        Result::Err(why) => panic why,
+    };
+    let (file, text) = files[0];
+    let d = new Desk(server(options, new Editor(true, []), ticks), root, file, text, 1, 0);
+    let _ = d.ask(
+        "initialize",
+        "{\"rootUri\":" + quoted("file://" + root) + ",\"capabilities\":{}}",
+    );
+    d.tell("initialized", "{}");
+    for i in 0..files.len() {
+        let (f, t) = files[files.len() - 1 - i];
+        d.open(f, t);
+    }
+    return d;
+}
+
+fn desk(Vec<(string, string)> files) -> Desk {
+    return desk_in("/nowhere", [], files);
+}
+
+fn one(string text) -> Desk {
+    return desk([("main.coil", text)]);
+}
+
+impl Desk {
+    fn hand(string body) {
+        self.server.take(Event::Message(body));
+        while self.server.queue.len() > 0 {
+            self.server.message();
+        }
+    }
+
+    pub fn tell(string method, string params) {
+        self.hand(
+            "{\"jsonrpc\":\"2.0\",\"method\":" + quoted(method) + ",\"params\":" + params + "}",
+        );
+    }
+
+    /// The whole answer.
+    pub fn answer(string method, string params) -> JsonValue {
+        self.id += 1;
+        self.hand(
+            "{\"jsonrpc\":\"2.0\",\"id\":" + self.id.show() + ",\"method\":" + quoted(method) +
+            ",\"params\":" + params + "}",
+        );
+        for text in self.server.editor.said {
+            let v = json(text);
+            if (v.get("id") ?? JsonValue::null()).as_int() == Option::Some(self.id) &&
+               v.get("method").is_none() {
+                return v;
+            }
+        }
+        panic "no answer";
+    }
+
+    pub fn ask(string method, string params) -> JsonValue {
+        let v = self.answer(method, params);
+        return match v.get("result") {
+            Option::Some(r) => r,
+            Option::None => panic method + ": " + shown(v),
+        };
+    }
+
+    pub fn uri(string file) -> string {
+        return "file://" + self.root + "/" + file;
+    }
+
+    pub fn open(string file, string text) {
+        self.tell(
+            "textDocument/didOpen",
+            "{\"textDocument\":{\"uri\":" + quoted(self.uri(file)) +
+            ",\"languageId\":\"coil\",\"version\":1,\"text\":" + quoted(text) + "}}",
+        );
+    }
+
+    /// Gives the document the text `text`.
+    pub fn change(string text) {
+        self.text = text;
+        self.version += 1;
+        self.tell(
+            "textDocument/didChange",
+            "{\"textDocument\":{\"uri\":" + quoted(self.uri(self.file)) + ",\"version\":" +
+            self.version.show() + "},\"contentChanges\":[{\"text\":" + quoted(text) + "}]}",
+        );
+    }
+
+    pub fn document() -> string {
+        return "\"textDocument\":{\"uri\":" + quoted(self.uri(self.file)) + "}";
+    }
+
+    /// The place at `^` of `what`, which the text has without it.
+    pub fn place(string what) -> string {
+        let at = find_at(what, "^", 0);
+        let found = find_at(self.text, what.replace_all("^", ""), 0);
+        if at < 0 || found < 0 {
+            panic "`" + what + "` is not there";
+        }
+        return position(Source::of(self.text).position(found + at));
+    }
+
+    /// Asks about the document.
+    pub fn whole(string method, string more) -> JsonValue {
+        return self.ask("textDocument/" + method, "{" + self.document() + more + "}");
+    }
+
+    /// Asks about the place at `^`.
+    pub fn at(string method, string what, string more) -> JsonValue {
+        return self.whole(method, ",\"position\":" + self.place(what) + more);
+    }
+
+    pub fn hover(string what) -> string {
+        return text_in(self.at("hover", what, ""), "contents.value");
+    }
+
+    /// `file:text` of each place, the text from there to the end of the line.
+    fn places(JsonValue v, Vec<(string, string)> files) -> string {
+        let out: Vec<string> = [];
+        for x in v.items() {
+            let uri = text_in(x, "uri");
+            for (file, text) in files {
+                if uri == self.uri(file) {
+                    let start = number_in(x, "range.start.line");
+                    let line = text.split("\n")[start];
+                    out.push(
+                        file + ":" + (start + 1).show() + ":" + line
+                            .slice(
+                                number_in(x, "range.start.character"),
+                                number_in(x, "range.end.character"),
+                            )
+                            .unwrap_or("?"),
+                    );
+                }
+            }
+        }
+        return out.join(" ");
+    }
+
+    /// Where the editor is sent for what is at `^`.
+    pub fn defined(string what, Vec<(string, string)> files) -> string {
+        return self.places(self.at("definition", what, ""), files);
+    }
+
+    pub fn used(string what, Vec<(string, string)> files) -> string {
+        return self.places(
+            self.at("references", what, ",\"context\":{\"includeDeclaration\":true}"),
+            files,
+        );
+    }
+
+    pub fn proposals(string what) -> Vec<JsonValue> {
+        return self.at("completion", what, "").items();
+    }
+
+    pub fn labels(string what) -> string {
+        let out: Vec<string> = [];
+        for x in self.proposals(what) {
+            out.push(text_in(x, "label"));
+        }
+        return out.join(" ");
+    }
+
+    /// The messages that stand for a file, the last time it was told of.
+    pub fn mistakes(string file) -> string {
+        let uri = self.uri(file);
+        // Until there is nothing to do.
+        self.server.since = -1000000;
+        while self.server.idle() {}
+        let last = "nothing was said";
+        for text in self.server.editor.said {
+            let v = json(text);
+            if text_in(v, "method") == "textDocument/publishDiagnostics" &&
+               text_in(v, "params.uri") == uri {
+                let out: Vec<string> = [];
+                for d in (inner(v, "params.diagnostics") ?? JsonValue::null()).items() {
+                    out.push(number_in(d, "severity").show() + " " + text_in(d, "message"));
+                }
+                last = out.join("\n");
+            }
+        }
+        return last;
+    }
+
+    /// The text with the changes that `v` has for it.
+    pub fn changed(JsonValue v) -> string {
+        let edits = if v.get("changes").is_some() {
+            inner(v, "changes") ?? v
+        } else {
+            v
+        };
+        let of_file = edits.get(self.uri(self.file)) ?? edits;
+        let s = Source::of(self.text);
+        let all: Vec<(int, int, string)> = [];
+        for e in of_file.items() {
+            all.push(
+                (
+                    s.byte(position_in(e, "range.start")),
+                    s.byte(position_in(e, "range.end")),
+                    text_in(e, "newText"),
+                ),
+            );
+        }
+        let out = self.text;
+        // From the end, so that the places before stay.
+        while all.len() > 0 {
+            let last = 0;
+            for i in 0..all.len() {
+                if all[i][0] >= all[last][0] {
+                    last = i;
+                }
+            }
+            let (start, end, new_) = all[last];
+            out = out.slice(0, start).unwrap_or("") + new_ +
+                  out.slice(end, out.len()).unwrap_or("");
+            all.remove(last);
+        }
+        return out;
+    }
+
+    /// The changes offered at `^`: each title, and what the text is then.
+    pub fn actions(string what) -> Vec<(string, string)> {
+        let place = self.place(what);
+        let said: Vec<string> = [];
+        let _ = self.mistakes(self.file);
+        for text in self.server.editor.said {
+            let v = json(text);
+            if text_in(v, "params.uri") == self.uri(self.file) {
+                said = [];
+                for d in (inner(v, "params.diagnostics") ?? JsonValue::null()).items() {
+                    said.push(shown(d));
+                }
+            }
+        }
+        let v = self.whole(
+            "codeAction",
+            ",\"range\":{\"start\":" + place + ",\"end\":" + place +
+            "},\"context\":{\"diagnostics\":[" + said.join(",") + "]}",
+        );
+        let out: Vec<(string, string)> = [];
+        for a in v.items() {
+            out.push((text_in(a, "title"), self.changed(a.get("edit") ?? JsonValue::null())));
+        }
+        return out;
+    }
+
+    /// The colours: `word:kind` of each part.
+    pub fn colours() -> string {
+        let data = (self.whole("semanticTokens/full", "").get("data") ?? JsonValue::null()).items();
+        let out: Vec<string> = [];
+        let s = Source::of(self.text);
+        let line = 0;
+        let column = 0;
+        for i in 0..data.len() / 5 {
+            let n: Vec<int> = [];
+            for k in 0..5 {
+                n.push(data[i * 5 + k].as_int() ?? -1);
+            }
+            if n[0] > 0 {
+                column = 0;
+            }
+            line += n[0];
+            column += n[1];
+            out.push(
+                s.slice(
+                    s.byte(new Position(line, column)),
+                    s.byte(new Position(line, column + n[2])),
+                ) + ":" + LEGEND[n[3]],
+            );
+        }
+        return " " + out.join(" ") + " ";
+    }
+}
+
+fn position(Position p) -> string {
+    return "{\"line\":" + p.line.show() + ",\"character\":" + p.character.show() + "}";
+}
+
+/// `a.b.c` in a value.
+fn inner(JsonValue v, string path) -> Option<JsonValue> {
+    let at = v;
+    for name in path.split(".") {
+        at = at.get(name)?;
+    }
+    return Option::Some(at);
+}
+
+fn text_in(JsonValue v, string path) -> string {
+    return match inner(v, path) {
+        Option::Some(x) => x.as_str() ?? "",
+        Option::None => "",
+    };
+}
+
+fn number_in(JsonValue v, string path) -> int {
+    return match inner(v, path) {
+        Option::Some(x) => x.as_int() ?? -1,
+        Option::None => -1,
+    };
+}
+
+fn position_in(JsonValue v, string path) -> Position {
+    return new Position(number_in(v, path + ".line"), number_in(v, path + ".character"));
+}
+
+/// Whether all of `parts` are in `text`, which is shown where one is not.
+fn holds(string text, Vec<string> parts) -> bool {
+    for p in parts {
+        if !text.contains(p) {
+            panic "no `" + p + "` in:\n" + text;
+        }
+    }
+    return true;
+}
+
+fn same(string got, string wanted) -> bool {
+    if got != wanted {
+        panic "got:\n" + got + "\nwanted:\n" + wanted;
+    }
+    return true;
+}
+
+// -------------------------------------------------------------- what is wrong
+
+test("mistakes are told, those with the types first") {
+    let d = one("fn main() {\n    let x: int = true;\n}\n");
+    assert!(holds(d.mistakes("main.coil"), ["1 Type mismatch: expected `int`, found `bool`"]));
+    d.change("fn main() {\n    let s: string;\n    let t = s;\n}\n");
+    // Only a look into the body shows that.
+    assert!(holds(d.mistakes("main.coil"), ["`s`"]));
+    d.change(
+        "static let HITS: int = 0;\npure fn bump(int x) -> int {\n    HITS = HITS + 1;\n    return x;\n}\n",
+    );
+    assert!(holds(d.mistakes("main.coil"), ["`bump` is declared `pure` but needs read, mutate"]));
+    d.change("pure fn add(int a, int b) -> int {\n    return a + b;\n}\n");
+    assert!(same(d.mistakes("main.coil"), ""));
+}
+
+test("a mistake in a file that is used is told for that file alone") {
+    let d = desk(
+        [
+            ("main.coil", "use util::{helper};\n\nfn main() {\n    let _ = helper(1);\n}\n"),
+            ("util.coil", "fn helper(int a) -> int {\n    return a +;\n}\n"),
+        ],
+    );
+    assert!(same(d.mistakes("main.coil"), ""));
+    assert!(d.mistakes("util.coil") != "");
+}
+
+test("a change in a file shows in those that use it") {
+    let d = desk(
+        [
+            ("lib.coil", "fn helper() -> int {\n    return 1;\n}\n"),
+            ("main.coil", "use lib::helper;\nfn main() {\n    let x: int = helper();\n}\n"),
+        ],
+    );
+    assert!(same(d.mistakes("main.coil"), ""));
+    d.change("fn helper() -> bool {\n    return true;\n}\n");
+    assert!(holds(d.mistakes("main.coil"), ["expected `int`, found `bool`"]));
+}
+
+test("files that are not open are read, and packages are found by their prefix") {
+    let root = "/tmp/coil_lsp_tests/packages";
+    let _ = remove_dir_all(root);
+    assert!(create_dir_all(root + "/pkgs/shapes").is_ok());
+    assert!(
+        write_text(
+            root + "/pkgs/shapes/point.coil",
+            "//! Points and their areas.\n\n/// The area.\nfn area() -> int {\n    return 4;\n}\n",
+        )
+            .is_ok(),
+    );
+    let d = desk_in(
+        root,
+        ["--package", "shapes=pkgs/shapes", "--dep", "shapes:sh"],
+        [("main.coil", "use sh::point::{area};\nfn main() {\n    let x = area();\n}\n")],
+    );
+    assert!(same(d.mistakes("main.coil"), ""));
+    assert!(
+        text_in(d.at("definition", "^area()", "").items()[0], "uri")
+            .ends_with("/pkgs/shapes/point.coil"),
+    );
+    assert!(holds(d.hover("^point"), ["Points and their areas."]));
+    let _ = remove_dir_all("/tmp/coil_lsp_tests");
+}
+
+test("compile-time code neither writes nor connects in the editor") {
+    let gen_ = "use macro::{Code, lit};\nuse io::fs::create_dir;\nmacro note() -> Code {\n    return lit(if create_dir(\"/tmp/coil_lsp_tests_no\").is_ok() { \"1\" } else { \"2\" });\n}\n";
+    let main = "use gen_::{note};\nfn main() {\n    let n: string = note!();\n}\n";
+    let d = desk_in(
+        "/nowhere",
+        ["--comptime-write", "/tmp"],
+        [("main.coil", main), ("gen_.coil", gen_)],
+    );
+    assert!(holds(d.mistakes("main.coil"), ["3 ", "is not done in the editor: build the project"]));
+    let bare = desk([("main.coil", main), ("gen_.coil", gen_)]);
+    assert!(holds(bare.mistakes("main.coil"), ["1 ", "--comptime-write"]));
+}
+
+// ------------------------------------------------------------------ messages
+
+test("requests are answered in any state") {
+    let ticks = nobody();
+    let s = server(
+        new Options([], [], Option::None, this_target(), []),
+        new Editor(true, []),
+        ticks,
+    );
+    for m in [
+        "{\"id\":1,\"method\":\"textDocument/hover\",\"params\":{}}",
+        "{\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"rootUri\":null}}",
+        "{\"id\":2,\"method\":\"coil/none\",\"params\":{}}",
+        "{\"id\":3,\"method\":\"textDocument/hover\",\"params\":{}}",
+        "{",
+        "{\"method\":\"$/cancelRequest\",\"params\":{\"id\":4}}",
+        "{\"id\":4,\"method\":\"shutdown\"}",
+    ] {
+        s.take(Event::Message(m));
+    }
+    while s.queue.len() > 0 {
+        s.message();
+    }
+    let out: Vec<string> = [];
+    for text in s.editor.said {
+        let v = json(text);
+        out.push(shown(v.get("id") ?? v) + ":" + number_in(v, "error.code").show());
+    }
+    // What is no message is refused as it comes.
+    assert!(same(out.join(" "), "null:-32700 1:-32002 \"a\":-1 2:-32601 3:-32602 4:-1"));
+    s.take(Event::Message("{\"id\":5,\"method\":\"shutdown\"}"));
+    s.take(Event::Message("{\"id\":6,\"method\":\"shutdown\"}"));
+    s.take(Event::Message("{\"method\":\"$/cancelRequest\",\"params\":{\"id\":6}}"));
+    s.take(Event::End);
+    while s.queue.len() > 0 {
+        s.message();
+    }
+    assert!(s.over);
+    assert!(holds(s.editor.said[s.editor.said.len() - 1], ["\"id\":6", "-32800"]));
+}
+
+test("changes of a part are put in where they are, in their order") {
+    let d = one("fn main() {\n    let a = 1;\n}\n");
+    d.tell(
+        "textDocument/didChange",
+        "{\"textDocument\":{\"uri\":" + quoted(d.uri("main.coil")) +
+        ",\"version\":2},\"contentChanges\":[" + "{\"range\":{\"start\":{\"line\":1,\"character\":12},\"end\":{\"line\":1,\"character\":13}},\"text\":\"\\\"α😀\\\" + 4\"}," + "{\"range\":{\"start\":{\"line\":1,\"character\":17},\"end\":{\"line\":1,\"character\":21}},\"text\":\";\"}," + "{\"range\":{\"start\":{\"line\":1,\"character\":8},\"end\":{\"line\":1,\"character\":9}},\"text\":\"answer\"}]}",
+    );
+    let text = d.server.project.text("/nowhere/main.coil") ?? "";
+    assert!(same(text, "fn main() {\n    let answer = \"α😀\";;\n}\n"));
+}
+
+// --------------------------------------------------------------------- hover
+
+const FIB: string = "/// Compute fibonacci
+fn fib(
+    /// Zero-based index.
+    int n,
+) -> int {
+    if n <= 2 {
+        return 1;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+";
+
+test("the pointer over a name shows what it is") {
+    let d = one(FIB + "fn main() {\n    fi\n}\n");
+    assert!(
+        holds(
+            d.hover("fn ^fib"),
+            [
+                "fn fib(int n) -> int",
+                "Compute fibonacci",
+                "**Parameters**",
+                "- `n` (`int`): Zero-based index.",
+            ],
+        ),
+    );
+    assert!(holds(d.hover("int ^n,"), ["n: int", "Zero-based index."]));
+    assert!(holds(d.hover("if ^n"), ["n: int"]));
+    d.change(
+        "fn half(int n) -> int\n    requires n >= 0, \"negative\"\n    ensures result * 2 <= n\n{\n    return n / 2;\n}\n",
+    );
+    assert!(holds(d.hover("^half"), ["requires n >= 0, \"negative\"", "ensures result * 2 <= n"]));
+    d.change(
+        "class Point {\n    pub x: int,\n}\n\nfn total(readonly Point p) -> readonly Point {\n    let q = p;\n    return q;\n}\n",
+    );
+    assert!(holds(d.hover("^total"), ["(readonly Point p) -> readonly Point"]));
+    assert!(holds(d.hover("= ^p"), ["p: readonly Point"]));
+    assert!(holds(d.hover("^q = p"), ["q: readonly Point"]));
+    d.change(
+        "fn f(Option<int> x) -> int {\n    return match x {\n        Option::Some(y) => y,\n        Option::None => 0,\n    };\n}\n",
+    );
+    assert!(holds(d.hover("match ^x"), ["x: Option<int>"]));
+    assert!(holds(d.hover("=> ^y"), ["y: int"]));
+}
+
+test("the pointer over a function shows what it does beside its result") {
+    let d = one(
+        "static let HITS: int = 0;\nfn bump(int x) -> int {\n    HITS = HITS + 1;\n    return x;\n}\nfn twice(int x, int -> int f) -> int {\n    return f(f(x));\n}\nfn add2(int x) -> int {\n    return twice(x, fn (int y) => y + 1);\n}\n",
+    );
+    assert!(holds(d.hover("^bump"), ["**effects:** uses {read, mutate}: writes static `HITS`"]));
+    assert!(
+        holds(
+            d.hover("^twice"),
+            ["**effects:** pure apart from its parameters: calls parameter `f`"],
+        ),
+    );
+    assert!(d.hover("^add2").ends_with("**effects:** pure"));
+}
+
+test("the pointer over a name of the compiler shows its reference") {
+    let d = one(
+        "use io::stdout;\nuse clock::wall_nanos;\nfn main() {\n    let v: Vec<int> = [];\n    v.push(1);\n    let _ = stdout();\n    let s = \"\";\n    for x in v {\n        let _ = x;\n    }\n}\n",
+    );
+    assert!(
+        holds(
+            d.hover("io::^stdout"),
+            ["standard output", "reference/io/index.md", "**Import:** `use io::stdout;`"],
+        ),
+    );
+    assert!(holds(d.hover("clock::^wall"), ["fn wall_nanos() -> int", "reference/clock/index.md"]));
+    assert!(holds(d.hover("^push"), ["impl Vec<T>", "pub fn push("]));
+    assert!(!d.hover("^push").contains("Import:"));
+    assert!(holds(d.hover("^for x"), ["```coil\nfor\n```", "---"]));
+    assert!(holds(d.hover("^int>"), ["class int"]));
+    assert!(same(d.hover("^{"), ""));
+}
+
+const AREAS: string = "/// Things with an area.
+trait Area {
+    /// The area.
+    fn size() -> int;
+}
+/// Things with a weight.
+trait Weight {
+    fn size() -> int;
+}
+class Sq {
+    pub w: int,
+}
+impl Area for Sq {
+    fn size() -> int {
+        return self.w;
+    }
+}
+impl Weight for Sq {
+    fn size() -> int {
+        return 1;
+    }
+}
+fn main() {
+    let q = new Sq(3);
+    let a = Area::size(q);
+}
+";
+
+test("traits and their functions are found from a call by the trait") {
+    let d = one(AREAS);
+    let files: Vec<(string, string)> = [("main.coil", AREAS)];
+    assert!(holds(d.hover("^Area::size"), ["trait Area", "Things with an area."]));
+    assert!(holds(d.hover("Area::^size"), ["The area."]));
+    assert!(same(d.defined("= ^Area", files), "main.coil:2:Area"));
+    assert!(holds(d.defined("Area::^size", files), ["main.coil:4:size"]));
+    let one_ = "trait Area {\n    fn size() -> int;\n}\nclass Sq {\n    pub w: int,\n}\nimpl Area for Sq {\n    fn size() -> int {\n        return self.w;\n    }\n}\nfn main() {\n    let q = new Sq(3);\n    let a = q.size();\n}\n";
+    d.change(one_);
+    assert!(same(d.defined("q.^size", [("main.coil", one_)]), "main.coil:8:size"));
+}
+
+// --------------------------------------------------------- places and names
+
+const LIB: string = "/// A switch. See `flip` and `Switch::On`.
+enum Switch {
+    On,
+    Off,
+}
+
+fn flip(Switch s) -> Switch {
+    return match s {
+        On => Switch::Off,
+        Off => Switch::On,
+    };
+}
+";
+
+const USER: string = "use lib::{Switch, flip};
+fn main() {
+    let s = flip(Switch::On);
+    let t = match s {
+        On => 1,
+        Off => 2,
+    };
+    let text = \"flip\"; // flip
+    let u = fn (int s) => s + t;
+}
+";
+
+test("names lead to where they are declared and used") {
+    let files: Vec<(string, string)> = [("main.coil", USER), ("lib.coil", LIB)];
+    let d = desk(files);
+    assert!(same(d.defined("= ^flip", files), "lib.coil:7:flip"));
+    assert!(same(d.defined("^On =>", files), "lib.coil:3:On"));
+    assert!(same(d.defined("match ^s", files), "main.coil:3:s"));
+    assert!(same(d.defined("// ^flip", files), "lib.coil:7:flip"));
+    assert!(same(d.used("= ^flip", files), "main.coil:1:flip main.coil:3:flip lib.coil:7:flip"));
+    assert!(
+        same(
+            d.used("^On =>", files),
+            "main.coil:3:On main.coil:5:On lib.coil:3:On lib.coil:9:On lib.coil:10:On",
+        ),
+    );
+    // That of the lambda is another one.
+    assert!(same(d.used("let ^s", files), "main.coil:3:s main.coil:4:s"));
+    let lib = desk([("lib.coil", LIB), ("main.coil", USER)]);
+    assert!(same(lib.defined("`^flip`", files), "lib.coil:7:flip"));
+    assert!(same(lib.defined("`Switch::^On`", files), "lib.coil:3:On"));
+}
+
+test("a name of the compiler leads to what brings it in") {
+    let text = "use io::stdout;\nfn main() {\n    let _ = stdout();\n}\n";
+    assert!(same(one(text).defined("^stdout()", [("main.coil", text)]), "main.coil:1:stdout"));
+}
+
+test("another name goes to all files and to nothing else") {
+    let d = desk([("main.coil", USER), ("lib.coil", LIB)]);
+    let v = d.at("rename", "= ^flip", ",\"newName\":\"turn\"");
+    assert!(
+        same(
+            d.changed(v),
+            USER.replace_all("{Switch, flip}", "{Switch, turn}").replace_all("flip(", "turn("),
+        ),
+    );
+    d.file = "lib.coil";
+    d.text = LIB;
+    assert!(same(d.changed(v), LIB.replace_all("fn flip", "fn turn")));
+    // Not one of the language, and no other word.
+    for bad in ["let", "a b", "", "1a"] {
+        let w = d.answer(
+            "textDocument/rename",
+            "{" + d.document() + ",\"position\":" + d.place("fn ^flip") + ",\"newName\":" +
+            quoted(bad) + "}",
+        );
+        assert!(number_in(w, "error.code") == -32602);
+    }
+    assert!(d.at("prepareRename", "-> ^Switch", "").is_null() == false);
+    assert!(d.at("prepareRename", "^return", "").is_null());
+}
+
+test("a short field keeps its name, and so does what it binds") {
+    let text = "enum Shape {\n    Rect { width: int },\n}\nfn f(Shape p) -> int {\n    return match p {\n        Shape::Rect { width } => width,\n    };\n}\n";
+    let d = one(text);
+    assert!(same(d.mistakes("main.coil"), ""));
+    let field = d.changed(d.at("rename", "{ ^width: int", ",\"newName\":\"w\""));
+    assert!(holds(field, ["Rect { w: int }", "{ w: width } => width"]));
+    let bound = d.changed(d.at("rename", "=> ^width", ",\"newName\":\"w\""));
+    assert!(holds(bound, ["Rect { width: int }", "{ width: w } => w"]));
+    for changed in [field, bound] {
+        d.change(changed);
+        assert!(same(d.mistakes("main.coil"), ""));
+    }
+}
+
+test("what is used is marked in the document alone") {
+    let d = desk([("lib.coil", LIB), ("main.coil", USER)]);
+    assert!(d.at("documentHighlight", "fn ^flip", "").items().len() == 1);
+    assert!(d.at("documentHighlight", "flip(Switch ^s", "").items().len() == 2);
+}
+
+// --------------------------------------------------------------- completion
+
+test("proposals are what can stand there") {
+    let d = one(
+        FIB + "class P {\n    pub x: int,\n}\nimpl P {\n    pub fn get() -> int {\n        return self.x;\n    }\n}\nenum Color {\n    Red,\n    Green,\n}\nfn main() {\n    let p = new P(1);\n    fi\n    p.\n}\n",
+    );
+    let fib = JsonValue::null();
+    for x in d.proposals("    fi^\n") {
+        if text_in(x, "label") == "fib" {
+            fib = x;
+        }
+    }
+    assert!(
+        holds(
+            shown(fib),
+            ["Compute fibonacci", "fib(${1:n})$0", "\"insertTextFormat\":2", "command"],
+        ),
+    );
+    assert!(same(d.labels("p.^"), "x get"));
+    d.change(d.text.replace_all("    p.\n", "    let c = Color::\n"));
+    assert!(same(d.labels("Color::^"), "Red Green"));
+    d.change("use clock::wa;\n");
+    assert!(holds(d.labels("wa^"), ["wall_nanos"]));
+    d.change("fn main() {\n    let s = \"\";\n    s.tri\n}\n");
+    assert!(d.proposals("s.tri^").len() == 0);
+}
+
+test("a call shows its parameters") {
+    let d = one(
+        "use io::stdout;\nfn add(int a, int b) -> int {\n    return a + b;\n}\nfn main() {\n    add(1, \n}\n",
+    );
+    let v = d.at("signatureHelp", "add(1, ^", "");
+    assert!(number_in(v, "activeParameter") == 1);
+    assert!(holds(shown(v), ["add(int a, int b) -> int"]));
+    d.change(d.text.replace_all("add(1, \n", "add(add(1, 2), (3), \"),\"\n"));
+    assert!(number_in(d.at("signatureHelp", "(3), \"),\"^", ""), "activeParameter") == 2);
+    d.change(d.text.replace_all("add(add(1, 2), (3), \"),\"\n", "stdout(\n"));
+    assert!(holds(shown(d.at("signatureHelp", "stdout(^", "")), ["stdout() -> Stream"]));
+}
+
+// ------------------------------------------------------------------- outline
+
+test("the outline has what a file declares") {
+    let d = one(
+        "use io::stdout as out;\ntype Id = int;\nstatic let hits = 0;\nenum Color {\n    Red,\n}\nclass Point {\n    pub x: int,\n}\nfn add(int a) -> int {\n    return a;\n}\nmacro twice(Expr e) -> Code {\n    return quote expr { ${e} };\n}\nderive Answer(TypeDecl t) -> Code {\n    return quote items {};\n}\ntest(\"adds\") {}\n",
+    );
+    let out: Vec<string> = [];
+    for x in d.whole("documentSymbol", "").items() {
+        out.push(text_in(x, "name") + ":" + number_in(x, "kind").show());
+    }
+    assert!(
+        holds(
+            " " + out.join(" ") + " ",
+            [
+                " Id:26 ",
+                " hits:13 ",
+                " Color:10 ",
+                " Point:5 ",
+                " add:12 ",
+                " twice:12 ",
+                " Answer:12 ",
+            ],
+        ),
+    );
+    let found = d.ask("workspace/symbol", "{\"query\":\"poi\"}");
+    assert!(same(text_in(found.items()[0], "name"), "Point"));
+}
+
+test("a part is laid out by itself, and selections grow") {
+    let d = one("fn a(){return;}\nfn b(){return;}\n");
+    let v = d.whole(
+        "rangeFormatting",
+        ",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":5}},\"options\":{\"tabSize\":4,\"insertSpaces\":true}",
+    );
+    assert!(same(d.changed(v), "fn a() {\n    return;\n}\nfn b(){return;}\n"));
+    let all = d.changed(
+        d.whole("formatting", ",\"options\":{\"tabSize\":4,\"insertSpaces\":true}"),
+    );
+    assert!(same(all, "fn a() {\n    return;\n}\n\nfn b() {\n    return;\n}\n"));
+    d.change(all);
+    assert!(
+        d.whole("formatting", ",\"options\":{\"tabSize\":4,\"insertSpaces\":true}").items().len() ==
+        0,
+    );
+    let s = d.whole("selectionRange", ",\"positions\":[" + d.place("re^turn") + "]").items()[0];
+    assert!(inner(s, "parent.parent").is_some());
+    assert!(d.whole("foldingRange", "").items().len() == 2);
+}
+
+// ------------------------------------------------------------------- colours
+
+test("words have the colour of what they are") {
+    let d = one(
+        "//// banner\nuse macro::{Code, Expr};\nmacro twice(Expr e) -> Code {\n    return quote expr { ${e} };\n}\nstatic let Point = 1;\ntype Id = int;\nfn fib(int n) -> int {\n    let f = fib;\n    return f(n) + twice!(Point) + 3.14;\n}\n",
+    );
+    assert!(
+        holds(
+            d.colours(),
+            [
+                " //// banner:comment ",
+                " macro:keyword twice:macro ",
+                " quote:keyword ",
+                " Point:variable ",
+                " Id:type ",
+                " int:type ",
+                " fn:keyword fib:function ",
+                " f:function =:operator fib:function ",
+                " ->:operator ",
+                " 3.14:number ",
+                "+:operator twice:macro ",
+                " Point:variable ",
+            ],
+        ),
+    );
+    d.change(
+        "/* outer /* inner */ still */\nuse io::stdout as out;\nfn main() {\n    let s = \"a\\\"//α\";\n}\n",
+    );
+    assert!(
+        holds(
+            d.colours(),
+            [" /* outer /* inner */ still */:comment ", " \"a\\\"//α\":string ", " ::", " out:"],
+        ),
+    );
+    // Words of the language only where they stand for it.
+    d.change(
+        "shared class Log {\n    pub n: int,\n}\ngen fn g() -> int {\n    yield from g();\n}\nfn main() {\n    let shared = 1;\n    let gen = shared;\n    let from = gen;\n}\n",
+    );
+    assert!(
+        holds(
+            d.colours(),
+            [
+                " shared:keyword class:keyword Log:type ",
+                " gen:keyword fn:keyword ",
+                " yield:keyword from:keyword ",
+                " shared:variable =",
+                " gen:variable =",
+                " from:variable =",
+            ],
+        ),
+    );
+    d.change("// broken\nfn {{{ \"hi\" 2.5\n");
+    assert!(holds(d.colours(), [" // broken:comment fn:keyword ", " \"hi\":string 2.5:number "]));
+}
+
+test("colours are told as what changed") {
+    let d = one("fn main() {\n    let a = 1;\n    let b = 2;\n}\n");
+    let first = d.whole("semanticTokens/full", "");
+    d.change("fn main() {\n    let a = 1;\n    let b = 2; let c = b;\n}\n");
+    let second = d.whole(
+        "semanticTokens/full/delta",
+        ",\"previousResultId\":" + quoted(text_in(first, "resultId")),
+    );
+    let edits = (second.get("edits") ?? JsonValue::null()).items();
+    assert!(edits.len() == 1);
+    assert!(
+        (edits[0].get("data") ?? JsonValue::null()).items().len() <
+        (first.get("data") ?? JsonValue::null()).items().len(),
+    );
+    let part = d.whole(
+        "semanticTokens/range",
+        ",\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":2,\"character\":0}}",
+    );
+    // `let a = 1 ;`
+    assert!((part.get("data") ?? JsonValue::null()).items().len() == 25);
+}
+
+test("hints show types and parameter names") {
+    let d = one(
+        "fn add(int a, int b) -> int {\n    return a + b;\n}\nfn main() {\n    let b = 2;\n    let n = add(1, b);\n}\n",
+    );
+    let v = d.whole(
+        "inlayHint",
+        ",\"range\":{\"start\":{\"line\":4,\"character\":0},\"end\":{\"line\":9,\"character\":0}}",
+    );
+    let out: Vec<string> = [];
+    for h in v.items() {
+        out.push(text_in(h, "label"));
+    }
+    // `b` says itself what it is.
+    assert!(same(out.join(" "), ": int : int a:"));
+}
+
+// ------------------------------------------------------------------- changes
+
+/// What the change with `title` in it makes of the text.
+fn after(Vec<(string, string)> all, string title) -> string {
+    let names: Vec<string> = [];
+    for (t, text) in all {
+        if t.contains(title) {
+            return text;
+        }
+        names.push(t);
+    }
+    panic "no `" + title + "` among: " + names.join(", ");
+}
+
+test("a name that is not known can be brought in") {
+    let geo = (
+        "geo.coil",
+        "fn helper() -> int {\n    return 1;\n}\nfn area() -> int {\n    return 2;\n}\n",
+    );
+    let d = desk([("main.coil", "fn main() {\n    let _ = helper();\n}\n"), geo]);
+    assert!(
+        same(
+            after(d.actions("^helper"), "geo"),
+            "use geo::{helper};\n\nfn main() {\n    let _ = helper();\n}\n",
+        ),
+    );
+    d.change("use geo::{area};\n\nfn main() {\n    let _ = helper();\n}\n");
+    assert!(holds(after(d.actions("^helper"), "geo"), ["use geo::{area, helper};\n"]));
+    d.change("use clock::{wall_nanos};\n\nfn main() {\n    let _ = helper();\n}\n");
+    assert!(
+        holds(
+            after(d.actions("^helper"), "geo"),
+            ["use clock::{wall_nanos};\nuse geo::{helper};\n"],
+        ),
+    );
+    d.change("fn main() {\n    let _ = wall_nanos();\n}\n");
+    assert!(holds(after(d.actions("^wall_nanos"), "clock"), ["use clock::{wall_nanos};\n"]));
+}
+
+const TWICE: string = "use macro::{Code, Expr};
+/// Two times `e`.
+macro twice(Expr e) -> Code {
+    return quote expr { ${e} * 2 };
+}
+";
+
+test("macros are known by their names") {
+    let main = "use gen_::{twice};\nfn main() {\n    let x = twice!(21);\n}\n";
+    let files: Vec<(string, string)> = [("main.coil", main), ("gen_.coil", TWICE)];
+    let d = desk(files);
+    assert!(holds(d.hover("^twice!("), ["macro twice(Expr e) -> Code", "Two times `e`."]));
+    assert!(same(d.defined("^twice!(", files), "gen_.coil:3:twice"));
+    assert!(
+        same(d.used("^twice!(", files), "main.coil:1:twice main.coil:3:twice gen_.coil:3:twice"),
+    );
+    assert!(holds(shown(d.at("signatureHelp", "twice!(^", "")), ["twice(Expr e) -> Code"]));
+    assert!(holds(d.labels("= tw^ice"), ["twice"]));
+    let own = desk([("gen_.coil", TWICE)]);
+    assert!(holds(own.hover("macro ^twice"), ["macro twice(Expr e) -> Code"]));
+    assert!(holds(own.hover("${^e}"), ["e: macro::Expr"]));
+}
+
+test("code can be written out and filled in") {
+    let d = desk(
+        [
+            ("main.coil", "use gen_::{twice};\nfn main() {\n    let x = twice!(21);\n}\n"),
+            ("gen_.coil", TWICE),
+        ],
+    );
+    assert!(holds(after(d.actions("^twice!(21"), "xpand"), ["let x = 21 * 2;"]));
+    d.change("fn f() -> int {\n    let n = 1;\n    return n;\n}\n");
+    assert!(holds(after(d.actions("let ^n"), "type"), ["let n: int = 1;"]));
+}

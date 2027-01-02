@@ -12,6 +12,8 @@ enum Times {
     /// The value may be left out.
     Maybe,
     Many,
+    /// Any number; a value comes behind `=` and may be left out.
+    Attached,
 }
 
 class Opt {
@@ -92,6 +94,7 @@ fn takes_value(Times t) -> bool {
 fn is_many(Times t) -> bool {
     return match t {
         Times::Many => true,
+        Times::Attached => true,
         default => false,
     };
 }
@@ -99,6 +102,14 @@ fn is_many(Times t) -> bool {
 fn may_lack_value(Times t) -> bool {
     return match t {
         Times::Maybe => true,
+        Times::Attached => true,
+        default => false,
+    };
+}
+
+fn is_attached(Times t) -> bool {
+    return match t {
+        Times::Attached => true,
         default => false,
     };
 }
@@ -111,7 +122,9 @@ fn is_option(string word) -> bool {
 impl Opt {
     /// `--out <DIR>`
     pub fn shown() -> string {
-        return if may_lack_value(self.times) {
+        return if is_attached(self.times) {
+            format("--%s[=<%s>]", self.long, self.value)
+        } else if may_lack_value(self.times) {
             format("--%s [<%s>]", self.long, self.value)
         } else if takes_value(self.times) {
             format("--%s <%s>", self.long, self.value)
@@ -208,7 +221,7 @@ impl CommandLine {
                 continue;
             }
             let value = rest ??
-                        (if i < words.len() && !is_option(words[i]) {
+                        (if !is_attached(o.times) && i < words.len() && !is_option(words[i]) {
                 i += 1;
                 words[i - 1]
             } else if may_lack_value(o.times) {

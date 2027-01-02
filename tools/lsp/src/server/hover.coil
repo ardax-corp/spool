@@ -1,0 +1,68 @@
+// What a name is, for the pointer over it.
+use server::builtins::keyword;
+use server::names::Kind;
+use server::names::Names;
+use server::names::Use;
+use server::signature::docs_of;
+use server::signature::import_of;
+use server::signature::rendered;
+use server::signature::signature;
+use server::walk::use_at;
+use text::Searchable;
+
+/// A block of code, its `use`, a note and the documentation. An empty one is left out.
+fn card(string code, string import, string note, string docs) -> string {
+    let out = "```coil\n" + code + "\n```";
+    if import != "" {
+        out += "\n\n**Import:** `" + import + "`";
+    }
+    if note != "" {
+        out += "\n\n" + note;
+    }
+    if docs != "" {
+        out += "\n\n---\n\n" + docs;
+    }
+    return out;
+}
+
+/// What the editor shows of `u` in module `m`; `note` is what the tests cover of it.
+fn hover(Names n, int m, Use u, string note) -> string {
+    let s = n.symbols[u.symbol];
+    let import = if s.module == m {
+        ""
+    } else {
+        import_of(n, u.symbol)
+    };
+    // The reference says it as a reader wants it, where there is one.
+    let shown = match s.kind {
+        Kind::Module => u.symbol,
+        Kind::Param => u.symbol,
+        Kind::Local => u.symbol,
+        Kind::SelfValue => u.symbol,
+        default => n.documented(u.symbol),
+    };
+    let code = signature(n, shown);
+    if n.symbols[shown].on != "" {
+        code = n.symbols[shown].on + "\n" + code;
+    }
+    if let Kind::Macro = s.kind {
+        // A macro may have several forms.
+        for i in 0..n.symbols.len() {
+            let o = n.symbols[i];
+            if i != shown && o.module == n.symbols[shown].module && o.name == s.name {
+                if let Kind::Macro = o.kind {
+                    code += "\n" + signature(n, i);
+                }
+            }
+        }
+    }
+    return card(code, import, note, docs_of(n, u.symbol));
+}
+
+/// The same for a word that names nothing: one of the language.
+fn hover_word(string word) -> string {
+    return match keyword(word) {
+        Option::Some(text) => card(word, "", "", rendered(text.split("\n"))),
+        Option::None => "",
+    };
+}
