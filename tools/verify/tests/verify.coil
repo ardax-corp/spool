@@ -1,0 +1,829 @@
+// @flags --comptime-read ../.coil-lang/compiler/src/builtin_docs
+// The prover on small programs, through a real solver. Without `z3` on PATH these tests
+// say nothing, except in CI, which installs it.
+use collections::vec::VecEq;
+use env::var;
+use io::file::read_text;
+use io::fs::create_dir_all;
+use io::fs::remove_dir_all;
+use prover::command::prove;
+use prover::command::wanted;
+use prover::proof::hash;
+use prover::solver::Answer;
+use prover::solver::Solver;
+use prover::solver::answer;
+use prover::solver::in_coil;
+use prover::terms::number;
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+/// What the prover reports.
+shared class Said {
+    pub lines: Vec<string>,
+}
+
+fn is_ready() -> bool {
+    return match new Solver("z3", 10).refusal() {
+        Option::Some(why) => {
+            if var("CI").is_ok() {
+                panic why;
+            }
+            false
+        },
+        Option::None => true,
+    };
+}
+
+/// The exit code for a program, and what is reported.
+fn told(string source, Vec<string> flags) -> (int, string) {
+    let words: Vec<string> = ["a.coil", "--no-proof"];
+    for f in flags {
+        words.push(f);
+    }
+    return reported(words, source);
+}
+
+fn reported(Vec<string> words, string source) -> (int, string) {
+    let said = new Said([]);
+    let w = match wanted(words) {
+        Result::Ok(w) => w,
+        Result::Err(why) => panic why,
+    };
+    let code = prove(w, source, fn (string text) use (said) {
+        said.lines.push(text);
+    });
+    return (code, said.lines.join("\n"));
+}
+
+/// What came of each clause, by lines: `proved f: ensures result > 0`.
+fn clauses(string source) -> string {
+    let (_, text) = told(source, ["-v"]);
+    let out: Vec<string> = [];
+    for l in text.split("\nnot proved:")[0].split("\n") {
+        let at = l.split("  [");
+        if at.len() > 1 {
+            out.push(at[0].replace_all("   ", " ").replace_all("  ", " "));
+        }
+    }
+    return out.join("\n");
+}
+
+/// Whether the clauses come out as `want` says, where there is a solver.
+fn comes_out(string source, string want) -> bool {
+    return !is_ready() || clauses(source) == want;
+}
+
+test("every clause that holds is proved") {
+    assert!(
+        comes_out(
+            "// Every clause here holds for every input.
+
+fn clamp(int x, int lo, int hi) -> int
+    requires lo <= hi
+    ensures result >= lo && result <= hi
+{
+    if x < lo {
+        return lo;
+    }
+    if x > hi {
+        return hi;
+    }
+    return x;
+}
+
+fn abs_small(int x) -> int
+    requires x > -1000 && x < 1000
+    ensures result >= 0 && (result == x || result == -x)
+{
+    if x < 0 {
+        return -x;
+    }
+    return x;
+}
+
+fn clamp_twice(int x) -> int
+    ensures result >= 0 && result <= 10
+{
+    return clamp(clamp(x, 0, 100), 0, 10);
+}
+
+fn last(Vec<int> v) -> int
+    requires v.len() > 0
+{
+    return v[v.len() - 1];
+}
+
+fn push_then_last(Vec<int> v, int x) -> int {
+    v.push(x);
+    return last(v);
+}
+
+fn count_up(int n) -> int
+    requires n >= 0 && n < 1000000
+    ensures result == n
+{
+    let i = 0;
+    while i < n
+        invariant i >= 0 && i <= n
+    {
+        i = i + 1;
+    }
+    return i;
+}
+",
+            "proved clamp: ensures result >= lo && result <= hi
+proved abs_small: ensures result >= 0 && (result == x || result == -x)
+proved clamp_twice: ensures result >= 0 && result <= 10
+proved clamp_twice: call to clamp: requires lo <= hi
+proved clamp_twice: call to clamp: requires lo <= hi
+proved push_then_last: call to last: requires v.len() > 0
+proved count_up: ensures result == n
+proved count_up: invariant i >= 0 && i <= n",
+        ),
+    );
+}
+
+test("a clause that some input breaks fails") {
+    assert!(
+        comes_out(
+            "fn wrong_max(int a, int b) -> int
+    ensures result >= a && result >= b
+{
+    if a > b {
+        return b;
+    }
+    return a;
+}
+
+fn half(int x) -> int
+    requires x >= 0
+{
+    return x / 2;
+}
+
+fn calls_half(int x) -> int {
+    return half(x - 1);
+}
+
+fn aliased(int a) -> int
+    requires a >= 0 && a < 1000
+    ensures result == a
+{
+    let p = { x: a };
+    let q = p;
+    q.x = q.x + 1;
+    return p.x;
+}
+",
+            "FAILED wrong_max: ensures result >= a && result >= b
+FAILED calls_half: call to half: requires x >= 0
+FAILED aliased: ensures result == a",
+        ),
+    );
+}
+
+static let WRONG: string = "fn wrong(int x) -> int\n    ensures result > 0\n{\n    return if x == 7 { 0 } else { 1 };\n}\n";
+
+test("a failure names an input that breaks the clause, where it stands, and ends with 1") {
+    if is_ready() {
+        let (code, text) = told(WRONG, []);
+        assert!(code == 1);
+        assert!(
+            text == "FAILED   wrong: ensures result > 0  [a.coil:2:5]\n         counterexample: x = 7\n\n0 proved, 1 failed, 0 not proved",
+        );
+    }
+}
+
+test("an invariant that says too little is not proved") {
+    assert!(
+        comes_out(
+            "// True, but the loop invariant is too weak to show it.
+
+fn sum_to(int n) -> int
+    requires n >= 0 && n < 1000
+    ensures result >= 0
+{
+    let s = 0;
+    let i = 0;
+    while i < n
+        invariant s >= 0
+    {
+        i = i + 1;
+        s = s + i;
+    }
+    return s;
+}
+",
+            "proved sum_to: ensures result >= 0
+unknown sum_to: invariant s >= 0",
+        ),
+    );
+}
+
+static let WEAK: string = "// True, but the loop invariant is too weak to show it.
+
+fn sum_to(int n) -> int
+    requires n >= 0 && n < 1000
+    ensures result >= 0
+{
+    let s = 0;
+    let i = 0;
+    while i < n
+        invariant s >= 0
+    {
+        i = i + 1;
+        s = s + i;
+    }
+    return s;
+}
+";
+
+test("what is not proved fails only with --strict") {
+    if is_ready() {
+        let (code, text) = told(WEAK, []);
+        assert!(code == 0);
+        assert!(
+            text.contains(
+                "unknown  sum_to: invariant s >= 0  [a.coil:10:9] (possible counterexample",
+            ),
+        );
+        assert!(!text.contains("proved   sum_to"));
+        let (strict, _) = told(WEAK, ["--strict"]);
+        assert!(strict == 1);
+    }
+}
+
+test("records, tuples, classes and enums are seen into") {
+    assert!(
+        comes_out(
+            "// Records, tuples, classes and enums the verifier sees into.
+
+enum Shape {
+    Circle(int),
+    Rect { w: int, h: int },
+    Empty,
+}
+
+class Counter {
+    pub n: int,
+}
+
+impl Counter {
+    pub fn add(int k) -> int
+        requires self.n >= 0 && self.n < 1000 && k >= 0 && k < 1000
+        ensures result >= k
+    {
+        self.n = self.n + k;
+        return self.n;
+    }
+}
+
+fn area(Shape s) -> int
+    requires match s { Shape::Circle(r) => r >= 0 && r < 1000, Shape::Rect { w, h } => w >= 0 && h >= 0 && w < 1000 && h < 1000, Shape::Empty => true }
+    ensures result >= 0
+{
+    return match s {
+        Shape::Circle(r) => r + r + r,
+        Shape::Rect { w, h } => w * h,
+        Shape::Empty => 0,
+    };
+}
+
+fn unwrap_or(Option<int> o, int d) -> int
+    ensures match o { Option::Some(v) => result == v, Option::None => result == d }
+{
+    return match o {
+        Option::Some(v) => v,
+        Option::None => d,
+    };
+}
+
+fn some_back(int x) -> int
+    ensures result == x
+{
+    let o = Some(x);
+    return match o {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+}
+
+fn swap((int, int) p) -> (int, int)
+{
+    let (a, b) = p;
+    return (b, a);
+}
+
+fn sum_pair(int a, int b) -> int
+    requires a >= 0 && b >= 0 && a < 1000 && b < 1000
+    ensures result == a + b
+{
+    let p = { x: a, y: b };
+    let q = p;
+    q.x = q.x + 0;
+    return p.x + p.y;
+}
+
+fn bump(Counter c) -> int
+    requires c.n >= 0 && c.n < 1000
+    ensures result > 0
+{
+    c.n = c.n + 1;
+    return c.n;
+}
+
+fn add_four(Counter c) -> int
+    requires c.n == 3
+    ensures result >= 4
+{
+    return c.add(4);
+}
+",
+            "proved Counter::add: ensures result >= k
+proved area: ensures result >= 0
+proved unwrap_or: ensures match o { Option::Some(v) => result == v, Option::None => result == d }
+proved some_back: ensures result == x
+proved sum_pair: ensures result == a + b
+proved bump: ensures result > 0
+proved add_four: ensures result >= 4
+proved add_four: call to Counter::add: requires self.n >= 0 && self.n < 1000 && k >= 0 && k < 1000",
+        ),
+    );
+}
+
+test("a list and a class are values: writing to a copy leaves the first as it is") {
+    assert!(
+        comes_out(
+            "fn grow(Vec<int> v) -> int
+    requires v.len() == 2
+    ensures result == 3
+{
+    let w = v;
+    w.push(1);
+    return v.len() + (w.len() - 3);
+}
+
+class C {
+    pub n: int,
+}
+
+fn field(C c) -> int
+    requires c.n == 0
+    ensures result == 5
+{
+    let d = c;
+    d.n = 5;
+    return c.n + (d.n - 5);
+}
+
+fn kept(C c) -> int
+    requires c.n == 0
+    ensures result == 0
+{
+    let d = c;
+    d.n = 5;
+    return c.n;
+}
+",
+            "FAILED grow: ensures result == 3
+FAILED field: ensures result == 5
+proved kept: ensures result == 0",
+        ),
+    );
+}
+
+test("two shared objects may be one, unless the function made one of them") {
+    assert!(
+        comes_out(
+            "shared class Node {
+    pub n: int,
+    pub const id: int,
+}
+
+fn tell(Node c) {
+    c.n = 9;
+}
+
+fn same(Node c, Node d) -> int
+    requires c.n == 0
+    ensures result == 0
+{
+    d.n = 5;
+    return c.n;
+}
+
+fn made(Node c) -> int
+    requires c.n == 0
+    ensures result == 0
+{
+    let d = new Node(1, 2);
+    d.n = 5;
+    return c.n;
+}
+
+fn keeps_id(Node c) -> int
+    ensures result == 0
+{
+    let i = c.id;
+    tell(c);
+    return c.id - i;
+}
+",
+            "unknown same: ensures result == 0
+proved made: ensures result == 0
+proved keeps_id: ensures result == 0",
+        ),
+    );
+}
+
+test("what a call may write to is forgotten, and the rest is kept") {
+    assert!(
+        comes_out(
+            "readonly class Bounds {
+    pub lo: int,
+    pub hi: int,
+}
+
+class Box {
+    pub n: int,
+}
+
+fn note(Vec<int> out, int x) {
+    out.push(x);
+}
+
+fn reset(Box b) {
+    b.n = -1;
+}
+
+fn span_after_note(Bounds r, Vec<int> out) -> int {
+    note(out, r.hi);
+    if r.lo >= 0 && r.lo <= r.hi {
+        out.push(r.lo);
+        return span(r);
+    }
+    return 0;
+}
+
+fn span(Bounds r) -> int
+    requires r.lo >= 0 && r.lo <= r.hi
+    ensures result >= 0
+{
+    return r.hi - r.lo;
+}
+
+fn fill(Bounds r, Vec<int> out) -> int
+    requires r.lo >= 0 && r.lo <= r.hi && r.hi < 1000
+    ensures result == r.hi - r.lo
+{
+    let i = r.lo;
+    let k = 0;
+    while i < r.hi
+        invariant r.lo <= i && i <= r.hi && k == i - r.lo
+    {
+        note(out, i);
+        i = i + 1;
+        k = k + 1;
+    }
+    return k;
+}
+
+fn box_after_reset(Box b) -> int
+    requires b.n >= 0 && b.n < 1000
+    ensures result >= 0
+{
+    reset(b);
+    return b.n;
+}
+
+fn box_after_note(Box b, Vec<int> out) -> int
+    requires b.n >= 0 && b.n < 1000
+    ensures result >= 0
+{
+    note(out, b.n);
+    return b.n;
+}
+",
+            "proved span_after_note: call to span: requires r.lo >= 0 && r.lo <= r.hi
+proved span: ensures result >= 0
+proved fill: ensures result == r.hi - r.lo
+proved fill: invariant r.lo <= i && i <= r.hi && k == i - r.lo
+unknown box_after_reset: ensures result >= 0
+proved box_after_note: ensures result >= 0",
+        ),
+    );
+}
+
+test("what a call ensures holds after it, with what it was given before") {
+    assert!(
+        comes_out(
+            "fn grow(Vec<int> v)
+    ensures v.len() == old(v.len()) + 1
+{ v.push(1); }
+
+fn twice(Vec<int> v) -> int
+    requires v.len() == 1
+    ensures result == 3
+{ grow(v); grow(v); return v.len(); }
+",
+            "proved grow: ensures v.len() == old(v.len()) + 1
+proved twice: ensures result == 3",
+        ),
+    );
+}
+
+test("loops over ranges, lists and conditions") {
+    assert!(
+        comes_out(
+            "fn sum(Vec<int> v) -> int
+    requires v.len() < 100
+    ensures result >= 0
+{
+    let s = 0;
+    for x in v invariant s >= 0 { if x > 0 && x < 1000 { s = (s + x) & 65535; } }
+    return s;
+}
+
+fn count(int n) -> int
+    requires n >= 0
+    ensures result == n
+{
+    let k = 0;
+    for i in 0..n invariant k >= 0 { k = i + 1; }
+    return k;
+}
+
+fn filled(int n) -> Vec<int>
+    requires n >= 0 && n < 1000
+    ensures result.len() == n
+{
+    let out: Vec<int> = [];
+    while out.len() < n invariant out.len() <= n decreases n - out.len() { out.push(out.len()); }
+    return out;
+}
+",
+            "proved sum: ensures result >= 0
+proved sum: invariant s >= 0
+proved count: ensures result == n
+proved count: invariant k >= 0
+proved filled: ensures result.len() == n
+proved filled: invariant out.len() <= n
+proved filled: decreases n - out.len()",
+        ),
+    );
+}
+
+test("a loop over a list that it adds to goes over what was there") {
+    assert!(
+        comes_out(
+            "fn add(Vec<int> v) {
+    v.push(1);
+}
+
+fn grown(Vec<int> v) -> int
+    ensures v.len() == 1
+{
+    v.clear();
+    v.push(1);
+    add(v);
+    v.pop();
+    for x in v {
+        v.push(x);
+    }
+    return 0;
+}
+",
+            "unknown grown: ensures v.len() == 1",
+        ),
+    );
+}
+
+test("a measure that does not become less, or is below zero") {
+    assert!(
+        comes_out(
+            "fn down(int n) -> int
+    requires n > 0
+{
+    let i = n;
+    while i != 0
+        decreases i
+    {
+        i = i - 2;
+    }
+    return i;
+}
+
+fn stuck(int n) {
+    let i = 0;
+    while i < n
+        decreases n
+    {
+        i = i;
+    }
+}
+",
+            "unknown down: decreases i
+FAILED stuck: decreases n",
+        ),
+    );
+}
+
+test("what a closure or a borrow may change is not taken as it was") {
+    assert!(
+        comes_out(
+            "fn lent(int n) -> int
+    ensures result == n
+{ let v: Vec<int> = [n]; let w = mut v; w[0] = 3; return v[0]; }
+
+fn counted(int n) -> int
+    ensures result == n
+{
+    let k = { x: n };
+    let f = fn () use (k) {
+        k.x = 3;
+    };
+    f();
+    return k.x;
+}
+
+fn late(int n) -> int
+    ensures result == n
+{
+    let k = { x: n };
+    {
+        defer use (k) {
+            k.x = 3;
+        }
+    }
+    return k.x;
+}
+",
+            "unknown lent: ensures result == n
+unknown counted: ensures result == n
+unknown late: ensures result == n",
+        ),
+    );
+}
+
+test("a generic function is checked for any type") {
+    assert!(
+        comes_out(
+            "fn first<T>(Vec<T> v, T other) -> int
+    requires v.len() > 0
+    ensures result == v.len()
+{
+    let n = v.len();
+    return n;
+}
+
+fn short<T>(Vec<T> v) -> int
+    ensures result > 0
+{
+    return v.len();
+}
+
+fn uses() -> int
+    ensures result == 2
+{
+    return first([1, 2], 3);
+}
+",
+            "proved first: ensures result == v.len()
+FAILED short: ensures result > 0
+proved uses: ensures result == 2
+proved uses: call to first: requires v.len() > 0",
+        ),
+    );
+}
+
+test("only some values of a class with private fields are ever made, so none is said to break a clause") {
+    assert!(
+        comes_out(
+            "class Purse {
+    coins: int,
+}
+
+impl Purse {
+    pub fn count() -> int
+        ensures result >= 0
+    {
+        return self.coins;
+    }
+}
+
+class Open {
+    pub coins: int,
+}
+
+fn count(Open o) -> int
+    ensures result >= 0
+{
+    return o.coins;
+}
+",
+            "unknown Purse::count: ensures result >= 0
+FAILED count: ensures result >= 0",
+        ),
+    );
+}
+
+test("what overflows or divides by zero ends the program and breaks no clause") {
+    assert!(
+        comes_out(
+            "fn more(int n) -> int
+    ensures result > n
+{
+    return n + 1;
+}
+
+fn part(int n, int by) -> int
+    ensures by != 0
+{
+    return n / by;
+}
+",
+            "proved more: ensures result > n
+proved part: ensures by != 0",
+        ),
+    );
+}
+
+test("the bounds of indexes are counted, and listed with --bounds") {
+    if is_ready() {
+        let source = "fn at(Vec<int> v, int i) -> int\n    requires i >= 0 && i < v.len()\n{\n    return v[i] + v[i + 1];\n}\n";
+        let (code, text) = told(source, ["-v"]);
+        assert!(code == 0);
+        assert!(text == "\n0 proved, 0 failed, 0 not proved\n1 of 2 index bounds checks proved");
+        let (_, all) = told(source, ["-v", "--bounds"]);
+        assert!(all.contains("proved   at: index in bounds  [a.coil:4:12]"));
+        assert!(all.contains("FAILED   at: index in bounds  [a.coil:4:19]"));
+    }
+}
+
+test("--fn takes the functions with the text in their names") {
+    if is_ready() {
+        let (code, text) = told(
+            WRONG + "\nfn right() -> int\n    ensures result == 1\n{\n    return 1;\n}\n",
+            ["--fn", "right"],
+        );
+        assert!(code == 0);
+        assert!(text == "\n1 proved, 0 failed, 0 not proved");
+    }
+}
+
+test("a program with a mistake is not looked at") {
+    let (code, text) = told("fn f() -> int {\n    return \"a\";\n}\n", []);
+    assert!(code == 1);
+    assert!(text == "");
+}
+
+test("a solver that is not there is a refusal") {
+    let why = new Solver("/nonexistent/z3", 10).refusal().unwrap_or("");
+    assert!(why.starts_with("cannot run `/nonexistent/z3`"));
+}
+
+test("what the solver says") {
+    assert!(answer("unsat\n(error \"line 9\")\n") == Answer::No);
+    assert!(answer("unknown\n") == Answer::Unknown("unknown"));
+    assert!(answer("") == Answer::Unknown("no answer"));
+    assert!(
+        answer("sat\n((p_x #xffffffffffffffff)\n (p_b true))\n") ==
+        Answer::Yes([("p_x", "#xffffffffffffffff"), ("p_b", "true")]),
+    );
+    assert!(in_coil("#xfffffffffffffffe") == "-2");
+    assert!(in_coil("false") == "false");
+}
+
+test("the proof file lists what builds may leave out") {
+    if is_ready() {
+        let dir = "target/verify-proof";
+        let _ = create_dir_all(dir);
+        let source = "fn up(int x) -> int\n    requires x >= 0\n    ensures result > 0\n{\n    return x + 1;\n}\n\nfn at(Vec<int> v) -> int\n    requires v.len() > 2\n{\n    return v[2];\n}\n";
+        let (code, text) = reported([dir + "/a.coil"], source);
+        assert!(code == 0);
+        assert!(
+            text.ends_with(
+                "wrote target/verify-proof/a.coil.proof: builds drop 1 proved checks and 1 index bounds checks",
+            ),
+        );
+        let proof = read_text(dir + "/a.coil.proof").unwrap_or("");
+        assert!(
+            proof == "coil-proof 1\ncompiler 0.1.0+1\nsource " +
+                     number(hash(source)).slice(2, 18).unwrap_or("") +
+                     "\ncomplete true\ncheck up\t44\t62\tensures result > 0\nbounds at\t149\t153\n",
+        );
+        let _ = remove_dir_all(dir);
+    }
+}
+
+test("the hash of a source is FNV-1a") {
+    assert!(number(hash("")) == "#xcbf29ce484222325");
+    assert!(number(hash("a")) == "#xaf63dc4c8601ec8c");
+}
+
+test("the words of a command line") {
+    assert!(wanted([]).is_err());
+    assert!(wanted(["a.coil", "--timeout", "x"]).is_err());
+    assert!(wanted(["a.coil", "--entry", "b.coil"]).is_err());
+    assert!(wanted(["--entry", "b.coil"]).is_ok());
+}

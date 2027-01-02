@@ -149,6 +149,18 @@ jobs:
           ../fmt/target/coil-fmt --fix --check main.coil src tests
           ../../scripts/ask_lsp.sh target/coil-lsp
 
+      # coil-verify in Coil, with a real solver.
+      - name: coil-verify in Coil
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+          cd tools/verify
+          ../../target/spool install --locked
+          ../../target/spool test
+          ../../target/spool build
+          ../fmt/target/coil-fmt --fix --check main.coil src tests
+          target/coil-verify --strict --no-proof ../coil-verify/tests/fixtures/proved.coil
+
   # The musl build edge.yml publishes, inside Alpine (JavaScript actions
   # cannot run in an Alpine job container): coil from its musl archive.
   musl:

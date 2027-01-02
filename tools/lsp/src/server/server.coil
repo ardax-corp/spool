@@ -46,7 +46,7 @@ use server::outline::found_in;
 use server::outline::selection;
 use server::project::Analysis;
 use server::project::Document;
-use server::project::Package;
+use server::flags::Package;
 use server::project::Project;
 use server::project::Report;
 use server::project::guarded;

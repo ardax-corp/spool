@@ -1,0 +1,231 @@
+// The questions for the solver: terms of SMT-LIB, each with a name of its own, so that
+// a value used twice is written once.
+use collections::map::HashMap;
+use string::from_bytes;
+use text::{Joined, Searchable, Text};
+
+/// A number of 64 bits, as Coil has them.
+const WORD: string = "(_ BitVec 64)";
+
+/// The elements of a `Vec` by their index.
+const TABLE: string = "(Array (_ BitVec 64) (_ BitVec 64))";
+
+const ZERO: string = "#x0000000000000000";
+
+const ONE: string = "#x0000000000000001";
+
+const DIGITS: string = "0123456789abcdef";
+
+/// The number as the solver writes it.
+fn number(int n) -> string {
+    let out: Vec<byte> = Vec::new();
+    let at = 60;
+    while at >= 0 {
+        out.push(DIGITS[(n >> at) & 15]);
+        at -= 4;
+    }
+    return "#x" + from_bytes(out).unwrap_or("");
+}
+
+/// Whether `a` and `b` are numbers and not names of some.
+fn is_number(string a) -> bool {
+    return a.starts_with("#x");
+}
+
+/// A line of the question: what it is the name of, and the lines it needs.
+class Line {
+    pub name: string,
+    pub text: string,
+    pub uses: Vec<int>,
+    /// Whether it is any value of what only the code of a class sees, which may never
+    /// make each of them.
+    pub inner: bool,
+}
+
+class Terms {
+    pub lines: Vec<Line>,
+    at: HashMap<string, int>,
+    next: int,
+    /// Whether what is made now is `Line.inner`.
+    pub inner: bool,
+}
+
+fn terms() -> Terms {
+    return new Terms(Vec::new(), HashMap::new(), 0, false);
+}
+
+fn is_word(byte c) -> bool {
+    return c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 46;
+}
+
+impl Terms {
+    /// The lines that `text` names.
+    fn named(string text) -> Vec<int> {
+        let out: Vec<int> = Vec::new();
+        let start = -1;
+        for i in 0..text.len() + 1 {
+            let inside = i < text.len() && is_word(text[i]);
+            if inside {
+                if start < 0 {
+                    start = i;
+                }
+            } else if start >= 0 {
+                // A number begins with `#`.
+                if start == 0 || text[start - 1] != 35 {
+                    if let Option::Some(x) = self.at.get(text.slice(start, i).unwrap_or("")) {
+                        out.push(x);
+                    }
+                }
+                start = -1;
+            }
+        }
+        return out;
+    }
+
+    fn add(string name, string text) {
+        let uses = self.named(text);
+        self.at.insert(name, self.lines.len());
+        self.lines.push(new Line(name, text, uses, self.inner && text.starts_with("(declare")));
+    }
+
+    /// A name for `term`, which has the sort `sort`.
+    pub fn name(string sort, string term) -> string {
+        let name = "t" + self.next.show();
+        self.next += 1;
+        self.add(name, "(define-fun " + name + " () " + sort + " " + term + ")");
+        return name;
+    }
+
+    /// Any value of this sort. `name` is "" where nobody is to see it.
+    pub fn any(string sort, string name) -> string {
+        let n = if name == "" {
+            "v" + self.next.show()
+        } else if self.at.contains(name) {
+            name + "." + self.next.show()
+        } else {
+            name
+        };
+        self.next += 1;
+        self.add(n, "(declare-const " + n + " " + sort + ")");
+        return n;
+    }
+
+    /// Says `fact` of `name`, which is any value: it has to hold for some.
+    pub fn is_so(string name, string fact) {
+        if let Option::Some(i) = self.at.get(name) {
+            self.lines[i].text += "\n(assert " + fact + ")";
+        }
+    }
+
+    pub fn both(string a, string b) -> string {
+        return if a == "true" || a == b {
+            b
+        } else if b == "true" {
+            a
+        } else if a == "false" || b == "false" {
+            "false"
+        } else {
+            self.name("Bool", "(and " + a + " " + b + ")")
+        };
+    }
+
+    pub fn either(string a, string b) -> string {
+        return if a == "false" || a == b {
+            b
+        } else if b == "false" {
+            a
+        } else if a == "true" || b == "true" {
+            "true"
+        } else {
+            self.name("Bool", "(or " + a + " " + b + ")")
+        };
+    }
+
+    pub fn not(string a) -> string {
+        return if a == "true" {
+            "false"
+        } else if a == "false" {
+            "true"
+        } else {
+            self.name("Bool", "(not " + a + ")")
+        };
+    }
+
+    /// `a` where `c` holds, else `b`.
+    pub fn pick(string sort, string c, string a, string b) -> string {
+        return if a == b || c == "true" {
+            a
+        } else if c == "false" {
+            b
+        } else {
+            self.name(sort, "(ite " + c + " " + a + " " + b + ")")
+        };
+    }
+
+    /// Whether two words are one.
+    pub fn same(string a, string b) -> string {
+        return if a == b {
+            "true"
+        } else if is_number(a) && is_number(b) {
+            "false"
+        } else {
+            self.name("Bool", "(= " + a + " " + b + ")")
+        };
+    }
+
+    /// Whether `a < b`.
+    pub fn less(string a, string b) -> string {
+        return self.name("Bool", "(bvslt " + a + " " + b + ")");
+    }
+
+    /// Whether `i` is the place of one of `len` elements.
+    pub fn within(string i, string len) -> string {
+        return self.name(
+            "Bool",
+            "(and (bvsle " + ZERO + " " + i + ") (bvslt " + i + " " + len + "))",
+        );
+    }
+
+    /// The question whether `guard` can hold, with the lines before `end` that it needs,
+    /// and then the values of those of `shown` that are among them. Those are given back,
+    /// and whether none of the lines is `Line.inner`.
+    pub fn question(string guard, int end, Vec<string> shown) -> (string, Vec<string>, bool) {
+        let needed: Vec<bool> = Vec::new();
+        for _ in 0..end {
+            needed.push(false);
+        }
+        let work = self.named(guard);
+        while work.len() > 0 {
+            let x = work[work.len() - 1];
+            work.pop();
+            if x < end && !needed[x] {
+                needed[x] = true;
+                for u in self.lines[x].uses {
+                    work.push(u);
+                }
+            }
+        }
+        let out: Vec<string> = ["(set-option :produce-models true)", "(set-logic ALL)"];
+        let open = true;
+        for i in 0..end {
+            if needed[i] {
+                open = open && !self.lines[i].inner;
+                out.push(self.lines[i].text);
+            }
+        }
+        out.push("(assert " + guard + ")");
+        out.push("(check-sat)");
+        let asked: Vec<string> = Vec::new();
+        for s in shown {
+            if let Option::Some(i) = self.at.get(s) {
+                if i < end && needed[i] {
+                    asked.push(s);
+                }
+            }
+        }
+        if asked.len() > 0 {
+            out.push("(get-value (" + asked.join(" ") + "))");
+        }
+        return (out.join("\n") + "\n", asked, open);
+    }
+}

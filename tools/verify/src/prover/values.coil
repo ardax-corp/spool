@@ -1,0 +1,718 @@
+// What is known of the values of a program. A value is never changed: a write makes
+// another one. What there is no need to know of it is made up when it is asked for.
+use collections::map::HashMap;
+use compiler::check::Checked;
+use compiler::types::cases;
+use compiler::types::is_coroutine;
+use compiler::types::Ty;
+use compiler::types::same;
+use compiler::types::with;
+use prover::terms::{ONE, TABLE, Terms, WORD, ZERO, is_number, number, terms};
+
+enum V {
+    /// Nothing was put there, or it may have changed since.
+    Gone,
+    /// An `int` or `byte`, as a word.
+    Num(string),
+    Bool(string),
+    Unit,
+    /// A string, `Vec` or array: its place in `Values.rows`.
+    Row(int),
+    /// An enum, a tuple or an object that is a value: its place in `Values.things`.
+    Thing(int),
+    /// An object that others may have too: its place in `Values.shared`.
+    Ref(int),
+    /// Of a type nothing is said about, as `float`.
+    Opaque,
+}
+
+/// How a value came to be that has parts.
+enum From {
+    /// It may be any, or has all its parts.
+    Any,
+    /// The first where the term holds, else the second.
+    Pick(string, int, int),
+    /// As this one, but for the parts it has itself.
+    Over(int),
+}
+
+class Row {
+    pub len: string,
+    /// The elements by their index, or "" where they are no words or not known.
+    pub table: string,
+    pub of: Ty,
+    /// The elements that were asked for, by the term of their index.
+    pub items: HashMap<string, V>,
+    pub from: From,
+    /// The index that `Over` has another element at.
+    pub at: string,
+    /// Whether the elements are some that were made up and are no input.
+    pub vague: bool,
+    /// `Line.inner` of its elements.
+    pub inner: bool,
+}
+
+class Thing {
+    pub ty: Ty,
+    /// The fields by their places, "tag", and what a case holds as "tag.place".
+    pub parts: HashMap<string, V>,
+    pub from: From,
+    /// What a counterexample calls it, or "".
+    pub label: string,
+    /// `Line.inner` of its parts.
+    pub inner: bool,
+}
+
+/// An object that others may have too.
+class Object {
+    pub ty: Ty,
+    /// Whether the function made it, so that none of those before it is the same.
+    pub made: bool,
+    /// What a counterexample calls it, or "".
+    pub label: string,
+    /// `Line.inner` of its parts.
+    pub inner: bool,
+}
+
+/// A word a counterexample shows.
+class Shown {
+    pub label: string,
+    pub term: string,
+    /// The cases of the enum whose tag it is.
+    pub cases: Vec<string>,
+    /// The tag it is for, and its number: what another case holds does not matter.
+    pub tag: string,
+    pub only: int,
+}
+
+/// What kind of a value a type has.
+enum Form {
+    Num,
+    Byte,
+    Bool,
+    Unit,
+    Row(Ty),
+    Thing,
+    Ref,
+    Opaque,
+}
+
+class Values {
+    pub terms: Terms,
+    pub checked: Checked,
+    pub rows: Vec<Row>,
+    pub things: Vec<Thing>,
+    pub shared: Vec<Object>,
+    pub shown: Vec<Shown>,
+    /// The objects that are one of two others since this was emptied: itself, the term,
+    /// and those.
+    pub joined: Vec<(int, string, int, int)>,
+    /// For two objects, whether they are one.
+    pub alike: HashMap<string, string>,
+}
+
+fn values(Checked checked) -> Values {
+    return new Values(
+        terms(),
+        checked,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        HashMap::new(),
+    );
+}
+
+/// No sequence comes near 2^48 elements.
+const MOST: string = "#x0001000000000000";
+
+/// More parts are not compared.
+const DEEPEST: int = 3;
+
+impl Values {
+    pub fn form(Ty t) -> Form {
+        return match t {
+            Ty::Int => Form::Num,
+            Ty::Byte => Form::Byte,
+            Ty::Bool => Form::Bool,
+            Ty::Unit => Form::Unit,
+            Ty::Never => Form::Unit,
+            Ty::String => Form::Row(Ty::Byte),
+            Ty::Vec(e) => Form::Row(e),
+            Ty::Array(e, _) => Form::Row(e),
+            Ty::Option(_) => Form::Thing,
+            Ty::Result(_, _) => Form::Thing,
+            Ty::Enum(_, _, _) => Form::Thing,
+            Ty::Tuple(_) => Form::Thing,
+            Ty::Readonly(of) => self.form(of),
+            Ty::Class(i, _, _) => {
+                let c = self.checked.classes[i];
+                if is_coroutine(t) || c.of >= 0 || c.native || c.rank.is_some() {
+                    Form::Opaque
+                } else if c.shared {
+                    Form::Ref
+                } else {
+                    Form::Thing
+                }
+            },
+            default => Form::Opaque,
+        };
+    }
+
+    /// Whether the elements are words.
+    fn has_table(Ty of) -> bool {
+        return match self.form(of) {
+            Form::Num => true,
+            Form::Byte => true,
+            Form::Bool => true,
+            default => false,
+        };
+    }
+
+    /// Any value of the type `t`. What is asked for of one with a `label` is shown where
+    /// the solver finds a way to break a clause.
+    pub fn any(Ty t, string label) -> V {
+        return self.any_as(t, label, "", 0);
+    }
+
+    fn any_as(Ty t, string label, string tag, int only) -> V {
+        t = bare(t);
+        return match self.form(t) {
+            Form::Num => V::Num(self.word(label, label, tag, only)),
+            Form::Byte => {
+                let x = self.word(label, label, tag, only);
+                self.terms.is_so(x, "(bvule " + x + " #x00000000000000ff)");
+                V::Num(x)
+            },
+            Form::Bool => {
+                let x = self.terms.any("Bool", given(label));
+                self.show(label, x, tag, only);
+                V::Bool(x)
+            },
+            Form::Unit => V::Unit,
+            Form::Row(of) => {
+                let len = match t {
+                    Ty::Array(_, n) => number(n),
+                    default => {
+                        let x = self.word(
+                            if label == "" {
+                                ""
+                            } else {
+                                "len(" + label + ")"
+                            },
+                            if label == "" {
+                                ""
+                            } else {
+                                label + ".len"
+                            },
+                            tag,
+                            only,
+                        );
+                        self
+                            .terms
+                            .is_so(
+                                x,
+                                "(and (bvsle " + ZERO + " " + x + ") (bvslt " + x + " " + MOST +
+                                "))",
+                            );
+                        x
+                    },
+                };
+                self.row(len, of, false)
+            },
+            Form::Thing => {
+                self.things.push(new Thing(t, HashMap::new(), From::Any, label, self.terms.inner));
+                V::Thing(self.things.len() - 1)
+            },
+            Form::Ref => self.object(t, false, label),
+            Form::Opaque => V::Opaque,
+        };
+    }
+
+    /// Any word. `name` is what the question calls it.
+    fn word(string label, string name, string tag, int only) -> string {
+        let x = self.terms.any(WORD, given(name));
+        self.show(label, x, tag, only);
+        return x;
+    }
+
+    fn show(string label, string term, string tag, int only) {
+        if label != "" {
+            self.shown.push(new Shown(label, term, Vec::new(), tag, only));
+        }
+    }
+
+    /// A row of this length with any elements.
+    pub fn row(string len, Ty of, bool vague) -> V {
+        let table = if self.has_table(of) {
+            self.terms.any(TABLE, "")
+        } else {
+            ""
+        };
+        return self.row_of(len, table, of, vague);
+    }
+
+    fn row_of(string len, string table, Ty of, bool vague) -> V {
+        return self.keep(
+            new Row(len, table, of, HashMap::new(), From::Any, "", vague, self.terms.inner),
+        );
+    }
+
+    fn keep(Row r) -> V {
+        self.rows.push(r);
+        return V::Row(self.rows.len() - 1);
+    }
+
+    /// An object that others may have. `made` where the function makes it.
+    pub fn object(Ty t, bool made, string label) -> V {
+        self.shared.push(new Object(t, made, label, self.terms.inner));
+        return V::Ref(self.shared.len() - 1);
+    }
+
+    /// `v` as a word to put into a table, or "" where it is none.
+    fn as_word(V v) -> string {
+        return match v {
+            V::Num(x) => x,
+            V::Bool(x) => self.terms.pick(WORD, x, ONE, ZERO),
+            default => "",
+        };
+    }
+
+    /// The row of `items`.
+    pub fn listed(Vec<V> items, Ty of) -> V {
+        let v = self.row(number(items.len()), of, false);
+        for i in 0..items.len() {
+            v = self.put(v, number(i), items[i]);
+        }
+        return v;
+    }
+
+    /// `row` with `v` at `i`.
+    pub fn put(V row, string i, V v) -> V {
+        let at = match row {
+            V::Row(at) => at,
+            default => {
+                return row;
+            },
+        };
+        let r = self.rows[at];
+        if r.table != "" {
+            let x = self.as_word(v);
+            return if x == "" {
+                self.row(r.len, r.of, true)
+            } else {
+                self.row_of(
+                    r.len,
+                    self.terms.name(TABLE, "(store " + r.table + " " + i + " " + x + ")"),
+                    r.of,
+                    r.vague,
+                )
+            };
+        }
+        let items: HashMap<string, V> = HashMap::new();
+        items.insert(i, v);
+        return self.keep(new Row(r.len, "", r.of, items, From::Over(at), i, r.vague, r.inner));
+    }
+
+    /// The elements of `row` in another number.
+    pub fn resized(V row, string len) -> V {
+        return match row {
+            V::Row(at) => {
+                let r = self.rows[at];
+                if r.table != "" {
+                    self.row_of(len, r.table, r.of, r.vague)
+                } else {
+                    self.keep(
+                        new Row(len, "", r.of, HashMap::new(), From::Over(at), "", r.vague, r.inner),
+                    )
+                }
+            },
+            default => row,
+        };
+    }
+
+    /// The element at `i`, and whether it may be another than one that was made up
+    /// before for the same place.
+    pub fn item(int row, string i) -> (V, bool) {
+        let r = self.rows[row];
+        if r.table != "" {
+            let x = self.terms.name(WORD, "(select " + r.table + " " + i + ")");
+            return (
+                match self.form(r.of) {
+                    Form::Bool => V::Bool(self.terms.same(x, ONE)),
+                    default => V::Num(x),
+                },
+                r.vague,
+            );
+        }
+        if let Option::Some(v) = r.items.get(i) {
+            return (v, false);
+        }
+        let (v, unsure) = match r.from {
+            From::Any => {
+                let before = self.terms.inner;
+                self.terms.inner = r.inner;
+                let v = self.any(r.of, "");
+                self.terms.inner = before;
+                (v, r.vague || r.items.len() > 0)
+            },
+            From::Pick(c, a, b) => {
+                let (x, one) = self.item(a, i);
+                let (y, other) = self.item(b, i);
+                (self.pick(c, x, y), one || other)
+            },
+            From::Over(a) => {
+                let (x, one) = self.item(a, i);
+                if r.at == "" {
+                    (x, one)
+                } else {
+                    let here = self.terms.same(r.at, i);
+                    (self.pick(here, r.items.get(r.at).unwrap_or(V::Gone), x), one)
+                }
+            },
+        };
+        self.rows[row].items.insert(i, v);
+        return (v, unsure);
+    }
+
+    /// Whether `v` has elements that were made up.
+    pub fn is_vague(V v) -> bool {
+        return match v {
+            V::Row(r) => self.rows[r].vague,
+            default => false,
+        };
+    }
+
+    /// A value with these parts and no others.
+    pub fn built(Ty t, Vec<(string, V)> parts) -> V {
+        let all: HashMap<string, V> = HashMap::new();
+        for p in parts {
+            all.insert(p[0], p[1]);
+        }
+        self.things.push(new Thing(t, all, From::Any, "", false));
+        return V::Thing(self.things.len() - 1);
+    }
+
+    /// `thing` with `v` as its part `key`.
+    pub fn with_part(int thing, string key, V v) -> V {
+        let all: HashMap<string, V> = HashMap::new();
+        all.insert(key, v);
+        self.things.push(new Thing(self.things[thing].ty, all, From::Over(thing), "", false));
+        return V::Thing(self.things.len() - 1);
+    }
+
+    /// The part `key` of a value, which is of type `t`.
+    pub fn part(int thing, string key, Ty t) -> V {
+        let x = self.things[thing];
+        if let Option::Some(v) = x.parts.get(key) {
+            return v;
+        }
+        let v = match x.from {
+            From::Pick(c, a, b) => {
+                let one = self.part(a, key, t);
+                self.pick(c, one, self.part(b, key, t))
+            },
+            From::Over(a) => self.part(a, key, t),
+            From::Any => {
+                let before = self.terms.inner;
+                self.terms.inner = x.inner || self.is_closed(x.ty);
+                let v = self.made_up(x, key, t);
+                self.terms.inner = before;
+                v
+            },
+        };
+        self.things[thing].parts.insert(key, v);
+        return v;
+    }
+
+    /// Whether only some values of the class are ever made, as its own code alone writes
+    /// its fields or it has an invariant.
+    pub fn is_closed(Ty t) -> bool {
+        if let Ty::Class(c, _, _) = bare(t) {
+            for f in self.checked.classes[c].fields {
+                if !f.public {
+                    return true;
+                }
+            }
+            return self.checked.rules.contains(c);
+        }
+        return false;
+    }
+
+    fn made_up(Thing x, string key, Ty t) -> V {
+        if key == "tag" {
+            let tag = self.terms.any(WORD, given(x.label));
+            let names: Vec<string> = Vec::new();
+            for c in cases(x.ty, self.checked.enums).unwrap_or(Vec::new()) {
+                names.push(c.name);
+            }
+            self.terms.is_so(tag, "(bvult " + tag + " " + number(names.len()) + ")");
+            if x.label != "" {
+                self.shown.push(new Shown(x.label, tag, names, "", 0));
+            }
+            return V::Num(tag);
+        }
+        if x.label == "" {
+            return self.any(t, "");
+        }
+        if let Ty::Class(i, _, _) = bare(x.ty) {
+            for f in 0..self.checked.classes[i].fields.len() {
+                if f.show() == key {
+                    return self.any(t, x.label + "." + self.checked.classes[i].fields[f].name);
+                }
+            }
+        }
+        // `3.0`: the first of what case 3 holds.
+        let of = cases(x.ty, self.checked.enums).unwrap_or(Vec::new());
+        for c in 0..of.len() {
+            for p in 0..of[c].payload.len() {
+                if held(c, p) == key {
+                    if of[c].name == "" {
+                        return self.any(t, x.label + "." + p.show());
+                    }
+                    let name = if p < of[c].fields.len() {
+                        of[c].fields[p]
+                    } else {
+                        p.show()
+                    };
+                    let tag = match x.parts.get("tag") {
+                        Option::Some(V::Num(tag)) => tag,
+                        default => "",
+                    };
+                    return self.any_as(t, x.label + "." + name, tag, c);
+                }
+            }
+        }
+        return self.any(t, "");
+    }
+
+    /// `a` where `c` holds, else `b`.
+    pub fn pick(string c, V a, V b) -> V {
+        if a == b || c == "true" {
+            return a;
+        }
+        if c == "false" {
+            return b;
+        }
+        return match a {
+            V::Num(x) => match b {
+                V::Num(y) => V::Num(self.terms.pick(WORD, c, x, y)),
+                default => V::Gone,
+            },
+            V::Bool(x) => match b {
+                V::Bool(y) => V::Bool(self.terms.pick("Bool", c, x, y)),
+                default => V::Gone,
+            },
+            V::Unit => match b {
+                V::Unit => V::Unit,
+                default => V::Gone,
+            },
+            V::Row(x) => match b {
+                V::Row(y) => {
+                    let (r, s) = (self.rows[x], self.rows[y]);
+                    let table = if r.table == "" || s.table == "" {
+                        ""
+                    } else {
+                        self.terms.pick(TABLE, c, r.table, s.table)
+                    };
+                    let len = self.terms.pick(WORD, c, r.len, s.len);
+                    self.keep(
+                        new Row(
+                            len,
+                            table,
+                            r.of,
+                            HashMap::new(),
+                            From::Pick(c, x, y),
+                            "",
+                            r.vague || s.vague,
+                            false,
+                        ),
+                    )
+                },
+                default => V::Gone,
+            },
+            V::Thing(x) => match b {
+                V::Thing(y) => {
+                    let t = self.things[x].ty;
+                    self.things.push(new Thing(t, HashMap::new(), From::Pick(c, x, y), "", false));
+                    V::Thing(self.things.len() - 1)
+                },
+                default => V::Gone,
+            },
+            V::Ref(x) => match b {
+                V::Ref(y) => {
+                    let v = self.object(self.shared[x].ty, false, "");
+                    self.joined.push((self.shared.len() - 1, c, x, y));
+                    v
+                },
+                default => V::Gone,
+            },
+            V::Opaque => match b {
+                V::Opaque => V::Opaque,
+                default => V::Gone,
+            },
+            default => V::Gone,
+        };
+    }
+
+    /// Whether the objects `a` and `b` are one.
+    pub fn is_one(int a, int b) -> string {
+        if a == b {
+            return "true";
+        }
+        let (x, y) = if a < b {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        // One that the function made is none of those it had before.
+        if self.shared[y].made || !same(self.shared[x].ty, self.shared[y].ty) {
+            return "false";
+        }
+        let key = x.show() + "." + y.show();
+        if let Option::Some(t) = self.alike.get(key) {
+            return t;
+        }
+        let t = self.terms.any("Bool", "");
+        self.alike.insert(key, t);
+        return t;
+    }
+
+    /// Whether two values are equal, or "" where that cannot be said.
+    pub fn equal(V a, V b, int depth) -> string {
+        return match a {
+            V::Num(x) => match b {
+                V::Num(y) => self.terms.same(x, y),
+                default => "",
+            },
+            V::Bool(x) => match b {
+                V::Bool(y) => if x == y {
+                    "true"
+                } else {
+                    self.terms.name("Bool", "(= " + x + " " + y + ")")
+                },
+                default => "",
+            },
+            V::Unit => match b {
+                V::Unit => "true",
+                default => "",
+            },
+            V::Row(x) => match b {
+                V::Row(y) => self.equal_rows(x, y, depth),
+                default => "",
+            },
+            V::Thing(x) => match b {
+                V::Thing(y) => if x == y {
+                    "true"
+                } else {
+                    self.equal_things(x, y, depth)
+                },
+                default => "",
+            },
+            default => "",
+        };
+    }
+
+    fn equal_rows(int x, int y, int depth) -> string {
+        let (r, s) = (self.rows[x], self.rows[y]);
+        let lens = self.terms.same(r.len, s.len);
+        if lens == "false" || x == y || r.table != "" && r.table == s.table {
+            return lens;
+        }
+        // Each element of a short one is compared.
+        for n in 0..17 {
+            if r.len == number(n) || s.len == number(n) {
+                let all = lens;
+                for i in 0..n {
+                    let (a, _) = self.item(x, number(i));
+                    let (b, _) = self.item(y, number(i));
+                    let t = self.equal(a, b, depth + 1);
+                    if t == "" {
+                        return "";
+                    }
+                    all = self.terms.both(all, t);
+                }
+                return all;
+            }
+        }
+        return "";
+    }
+
+    fn equal_things(int x, int y, int depth) -> string {
+        let t = bare(self.things[x].ty);
+        if depth >= DEEPEST {
+            return "";
+        }
+        if let Ty::Class(i, _, args) = t {
+            let all = "true";
+            for f in 0..self.checked.classes[i].fields.len() {
+                let of = with(self.checked.classes[i].fields[f].ty, args);
+                let a = self.part(x, f.show(), of);
+                let e = self.equal(a, self.part(y, f.show(), of), depth + 1);
+                if e == "" {
+                    return "";
+                }
+                all = self.terms.both(all, e);
+            }
+            return all;
+        }
+        let of = cases(t, self.checked.enums).unwrap_or(Vec::new());
+        return match self.tag(x) {
+            V::Num(a) => match self.tag(y) {
+                V::Num(b) => {
+                    let all = self.terms.same(a, b);
+                    for c in 0..of.len() {
+                        let here = self.terms.same(a, number(c));
+                        if here == "false" {
+                            continue;
+                        }
+                        for p in 0..of[c].payload.len() {
+                            let u = of[c].payload[p];
+                            let one = self.part(x, held(c, p), u);
+                            let e = self.equal(one, self.part(y, held(c, p), u), depth + 1);
+                            if e == "" {
+                                return "";
+                            }
+                            let not = self.terms.not(here);
+                            all = self.terms.both(all, self.terms.either(not, e));
+                        }
+                    }
+                    all
+                },
+                default => "",
+            },
+            default => "",
+        };
+    }
+
+    /// Which case of its enum a value is. A tuple has one.
+    pub fn tag(int thing) -> V {
+        return match bare(self.things[thing].ty) {
+            Ty::Tuple(_) => V::Num(ZERO),
+            default => self.part(thing, "tag", Ty::Int),
+        };
+    }
+}
+
+/// How the part `place` of case `tag` is called.
+fn held(int tag, int place) -> string {
+    return tag.show() + "." + place.show();
+}
+
+/// Without `readonly`.
+fn bare(Ty t) -> Ty {
+    return match t {
+        Ty::Readonly(of) => bare(of),
+        default => t,
+    };
+}
+
+/// How a question names what a counterexample calls `label`.
+fn given(string label) -> string {
+    return if label == "" {
+        ""
+    } else {
+        "p_" + label
+    };
+}

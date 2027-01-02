@@ -1,0 +1,2605 @@
+// What a function may do, as questions for a solver.
+//
+// A state says what the locals hold where a term, its guard, is true. The sides of an
+// `if` go on with more in their guards and are joined behind it. A `return`, a `break`
+// and a panic end a way through the body.
+//
+// A panic of a clause that can be reached is a question: where its guard holds for no
+// input, the clause holds for all. The `requires` clauses of the function itself end
+// their way without a question, so the rest may rely on them.
+//
+// A loop is looked at for one turn that stands for all. What it writes may be anything
+// then, apart from what its clauses say, and they have to hold before it and after each
+// turn.
+//
+// A `Vec`, an enum or an object of a class is a value: a write changes what the place
+// holds and nothing else. Only objects of a `shared class`, which records are too, have
+// more names. Their fields are in `State.facts` until something may write them.
+use collections::map::HashMap;
+use compiler::check::Checked;
+use compiler::check::NO_BODY;
+use compiler::compile::Inside;
+use compiler::effects::SUSPEND;
+use compiler::effects::THREAD;
+use compiler::effects::effects_of;
+use compiler::effects::of_host;
+use compiler::hir::Bin;
+use compiler::hir::Body;
+use compiler::hir::Gives;
+use compiler::hir::Kind;
+use compiler::hir::Pat;
+use compiler::hir::Un;
+use compiler::hir::VecFn;
+use compiler::hir::below;
+use compiler::hir::is_captured;
+use compiler::hir::is_lent;
+use compiler::hir::lent_by;
+use compiler::hir::lent_to;
+use compiler::hir::literal;
+use compiler::hir::vec_writes;
+use compiler::types::Known;
+use compiler::types::Ty;
+use compiler::types::can_change;
+use compiler::types::with;
+use compiler::writes::has;
+use prover::terms::ONE;
+use prover::terms::WORD;
+use prover::terms::ZERO;
+use prover::terms::number;
+use prover::values::Form;
+use prover::values::Shown;
+use prover::values::V;
+use prover::values::Values;
+use prover::values::bare;
+use prover::values::held;
+use prover::values::values;
+use text::{Searchable, Text};
+
+const VIOLATED: string = "contract violated: ";
+
+/// The keyword of the question whether an index is in bounds.
+const BOUNDS: string = "bounds";
+
+/// How deep the clauses of functions that clauses call are followed.
+const DEEP: int = 3;
+
+/// No class has more fields.
+const FIELDS: int = 65536;
+
+/// What is asked of a function.
+class Check {
+    pub name: string,
+    pub start: int,
+    pub goals: Vec<Goal>,
+    pub shown: Vec<Shown>,
+    /// Whether it relies on what a function of another file `ensures`.
+    pub leans: bool,
+}
+
+/// A clause, wherever the function can come to it.
+class Goal {
+    /// `requires`, `ensures`, `invariant`, `decreases` or `BOUNDS`.
+    pub keyword: string,
+    /// As it is written, with its message.
+    pub clause: string,
+    /// The function whose `requires` a call has to keep, or "".
+    pub callee: string,
+    pub start: int,
+    pub end: int,
+    /// It holds where none of them can be.
+    pub queries: Vec<Query>,
+}
+
+class Query {
+    pub text: string,
+    /// The words that it asks for.
+    pub asked: Vec<string>,
+    /// Whether nothing on the way was made up: an answer is an input that breaks the
+    /// clause.
+    pub exact: bool,
+}
+
+class State {
+    /// What each local holds.
+    pub env: Vec<V>,
+    pub guard: string,
+    /// What is known of the objects that have more names, by `key_of` object and field.
+    pub facts: HashMap<int, V>,
+    /// Another number wherever one of those may have changed.
+    pub heap: int,
+    pub exact: bool,
+}
+
+/// The ways out of a loop.
+class Turns {
+    pub breaks: Vec<State>,
+    pub next: Vec<State>,
+}
+
+/// A place that can be written.
+enum Spot {
+    Local(int),
+    Part(Spot, int),
+    At(Spot, string),
+    /// The field of an object that has more names.
+    Shared(int, int),
+    /// It is not known what is there, and others may see it.
+    Lost,
+    /// What an expression gave, which nobody sees again.
+    Own,
+}
+
+/// What a loop changes of a local: the part with this path, or only elements of it.
+class Change {
+    pub local: int,
+    pub path: Vec<int>,
+    pub inner: bool,
+    pub ty: Ty,
+}
+
+class Changes {
+    pub all: Vec<Change>,
+    /// Whether it may change objects that have more names.
+    pub heap: bool,
+    /// Whether it may write to what has been lent.
+    pub loose: bool,
+}
+
+/// The function that is looked into, or one whose clauses are.
+class Frame {
+    pub body: Body,
+    /// Its number among those made for types.
+    pub made: int,
+    /// What its type parameters stand for.
+    pub types: Vec<Ty>,
+    /// Whether it is the function itself, whose clauses are asked about.
+    pub own: bool,
+    /// Whether each local is lent: to another name, or to a function value.
+    pub loose: Vec<bool>,
+    /// Whether it can be written at any time.
+    pub open: Vec<bool>,
+}
+
+/// The clauses of a function for those who call it.
+class Deal {
+    /// The test and the text of each.
+    pub requires: Vec<(int, string)>,
+    /// What `old` keeps: the local and the value.
+    pub olds: Vec<(int, int)>,
+    /// The local that has the result, or -1.
+    pub result: int,
+    pub ensures: Vec<int>,
+    /// The parameters that it gives another value as a whole.
+    pub renewed: Vec<bool>,
+    /// Whether it changes no object that others have.
+    pub calm: bool,
+    /// Whether the same arguments give the same result.
+    pub pure: bool,
+}
+
+/// Where a clause can be broken.
+class Spotted {
+    pub keyword: string,
+    pub clause: string,
+    pub callee: string,
+    pub start: int,
+    pub end: int,
+    pub guard: string,
+    /// How many lines there were.
+    pub lines: int,
+    pub exact: bool,
+}
+
+/// What a `for` goes over.
+enum Items {
+    /// The first, the end, and whether that is one of them.
+    Range(string, string, bool),
+    Row(int),
+    Unknown,
+}
+
+class Encoder {
+    checked: Checked,
+    inside: Inside,
+    v: Values,
+    found: Vec<Spotted>,
+    turns: Vec<Turns>,
+    /// Where it is more than 0, a clause is no question.
+    quiet: int,
+    depth: int,
+    heaps: int,
+    /// The fields that were made up, by object, field and heap.
+    lazy: HashMap<string, V>,
+    deals: HashMap<int, Deal>,
+    /// The functions, arguments and heaps of calls, and what each gave.
+    given: Vec<(int, Vec<V>, int, V)>,
+    /// Whether an object may change others when it goes.
+    wild: bool,
+    leans: bool,
+}
+
+/// What is asked of each function of the program's own file.
+fn checks_of(Checked checked, Inside inside) -> Vec<Check> {
+    let out: Vec<Check> = Vec::new();
+    let wild = false;
+    for c in checked.classes {
+        wild = wild || c.drop >= 0 && !is_calm(said_of(checked, inside, c.drop));
+    }
+    for f in 0..checked.functions.len() {
+        let sig = checked.functions[f];
+        if sig.module != 0 || sig.test.is_some() || sig.makes >= 0 {
+            continue;
+        }
+        if let Option::Some(body) = inside.trees[f] {
+            if body.gives.is_some() || body.name.starts_with("__macro_") {
+                continue;
+            }
+            let e = new Encoder(
+                checked,
+                inside,
+                values(checked),
+                Vec::new(),
+                Vec::new(),
+                0,
+                0,
+                0,
+                HashMap::new(),
+                HashMap::new(),
+                Vec::new(),
+                wild,
+                false,
+            );
+            let c = e.function(f, body);
+            if c.goals.len() > 0 {
+                // As they stand in the file.
+                let to = out.len();
+                while to > 0 && out[to - 1].start > c.start {
+                    to -= 1;
+                }
+                out.insert(to, c);
+            }
+        }
+    }
+    return out;
+}
+
+/// What the function does beside its result, as `compiler::effects` says it.
+fn said_of(Checked checked, Inside inside, int f) -> string {
+    return effects_of(checked, inside.trees, inside.made, inside.natives, f)
+        .unwrap_or("uses {unknown}");
+}
+
+/// Whether what is said of a function leaves objects that others have as they are.
+fn is_calm(string said) -> bool {
+    if said.starts_with("pure") {
+        return true;
+    }
+    let head = said.split("}")[0];
+    for x in ["mutate", "unknown", "ffi", "thread", "suspend"] {
+        if head.contains(x) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The text of a clause without the function it is of.
+fn clause_of(string text, string name) -> string {
+    let end = " in " + name;
+    return if text.ends_with(end) {
+        text.slice(0, text.len() - end.len()).unwrap_or(text)
+    } else {
+        text
+    };
+}
+
+fn without_end(string text, string end) -> string {
+    return if text.ends_with(end) {
+        text.slice(0, text.len() - end.len()).unwrap_or(text)
+    } else {
+        text
+    };
+}
+
+/// What `panic "contract violated: …"` in the block `at` says, and whether it is of a
+/// `requires`.
+fn violated(Body b, int at) -> Option<(string, bool)> {
+    if let Kind::Block(stmts, _) = b.exprs[at].kind {
+        if stmts.len() == 1 {
+            return said(b, stmts[0]);
+        }
+    }
+    return Option::None;
+}
+
+fn said(Body b, int at) -> Option<(string, bool)> {
+    let (x, blames) = match b.exprs[at].kind {
+        Kind::Panic(x) => (x, false),
+        Kind::Blame(x) => (x, true),
+        default => (-1, false),
+    };
+    if x < 0 {
+        return Option::None;
+    }
+    return match b.exprs[x].kind {
+        Kind::Str(_) => {
+            let text = literal(b, x);
+            if text.starts_with(VIOLATED) {
+                Option::Some((text.slice(VIOLATED.len(), text.len()).unwrap_or(""), blames))
+            } else {
+                Option::None
+            }
+        },
+        default => Option::None,
+    };
+}
+
+/// The test of `if !test { panic … }`, and what the panic says.
+fn clause_at(Body b, int at) -> Option<(int, string, bool)> {
+    if let Kind::If(not, then, other) = b.exprs[at].kind {
+        if other.is_some() {
+            return Option::None;
+        }
+        if let Kind::Un(op, test) = b.exprs[not].kind {
+            if op == Un::Not {
+                if let Option::Some(x) = violated(b, then) {
+                    return Option::Some((test, x[0], x[1]));
+                }
+            }
+        }
+    }
+    return Option::None;
+}
+
+/// How many of the statements at the start of a turn check the clauses of the loop.
+fn head_of(Body b, Vec<int> stmts) -> int {
+    let n = 0;
+    for s in stmts {
+        let is_check = match b.exprs[s].kind {
+            Kind::If(_, then, _) => {
+                let inner = match b.exprs[then].kind {
+                    Kind::Block(all, _) => all,
+                    default => Vec::new(),
+                };
+                violated(b, then).is_some() ||
+                inner.len() == 1 &&
+                match b.exprs[inner[0]].kind {
+                    Kind::If(_, x, _) => violated(b, x).is_some(),
+                    default => false,
+                }
+            },
+            Kind::Let(l, _) => b.locals[l].name.starts_with("decreases$"),
+            Kind::Assign(place, _, _) => match b.exprs[place].kind {
+                Kind::Local(l) => b.locals[l].name.starts_with("decreases$"),
+                default => false,
+            },
+            default => false,
+        };
+        if !is_check {
+            break;
+        }
+        n += 1;
+    }
+    return n;
+}
+
+/// The local that the place `at` is in, or -1.
+fn root_of(Body b, int at) -> int {
+    return match b.exprs[at].kind {
+        Kind::Local(l) => l,
+        Kind::Field(x, _) => root_of(b, x),
+        Kind::Index(x, _) => root_of(b, x),
+        Kind::Item(x, _) => root_of(b, x),
+        Kind::Part(x, _, _) => root_of(b, x),
+        Kind::Pack(x) => root_of(b, x),
+        Kind::Lend(x) => root_of(b, x),
+        Kind::Named(_, x) => root_of(b, x),
+        default => -1,
+    };
+}
+
+fn frame_of(Checked checked, Body b, int made, Vec<Ty> types, bool own) -> Frame {
+    let loose: Vec<bool> = Vec::new();
+    let open: Vec<bool> = Vec::new();
+    for l in 0..b.locals.len() {
+        loose.push(is_lent(b, l));
+        open.push(false);
+    }
+    for at in 0..b.exprs.len() {
+        if let Option::Some(x) = lent_by(b, at) {
+            let l = root_of(b, x[0]);
+            if l >= 0 {
+                loose[l] = true;
+            }
+        }
+        for place in lent_to(b, at) {
+            let l = root_of(b, place);
+            if l >= 0 {
+                loose[l] = true;
+            }
+        }
+        match b.exprs[at].kind {
+            // What is borrowed of a number is a word of the function value.
+            Kind::Lambda(_, _, all) => {
+                for x in all {
+                    if let Kind::Lend(place) = b.exprs[x].kind {
+                        let l = root_of(b, place);
+                        if l >= 0 {
+                            loose[l] = true;
+                        }
+                    }
+                }
+            },
+            Kind::Defer(all, _) => {
+                for x in all {
+                    if x[1] {
+                        open[x[0]] = true;
+                    }
+                }
+            },
+            Kind::New(args, _) => {
+                let view = match bare(b.exprs[at].ty) {
+                    Ty::Class(i, _, _) => checked.classes[i].view,
+                    default => false,
+                };
+                if view {
+                    for x in args {
+                        let l = root_of(b, x);
+                        if l >= 0 {
+                            open[l] = true;
+                        }
+                    }
+                }
+            },
+            default => {},
+        }
+    }
+    return new Frame(b, made, types, own, loose, open);
+}
+
+impl Encoder {
+    pub fn function(int f, Body body) -> Check {
+        let frame = frame_of(self.checked, body, f, Vec::new(), true);
+        let st = new State(Vec::new(), "true", HashMap::new(), 0, true);
+        for l in 0..body.locals.len() {
+            st
+                .env
+                .push(
+                    if l < body.params {
+                        self.v.any(body.locals[l].ty, body.locals[l].name)
+                    } else {
+                        V::Gone
+                    },
+                );
+        }
+        for n in body.exprs {
+            // It runs when a block ends, and may write to objects that others have.
+            if let Kind::Defer(_, _) = n.kind {
+                self.wild = true;
+            }
+        }
+        let _ = self.exec(frame, body.root, st);
+        return new Check(
+            body.name,
+            body.exprs[body.root].start,
+            self.goals(),
+            self.v.shown,
+            self.leans,
+        );
+    }
+
+    fn goals() -> Vec<Goal> {
+        let shown: Vec<string> = Vec::new();
+        for s in self.v.shown {
+            shown.push(s.term);
+        }
+        let out: Vec<Goal> = Vec::new();
+        let at: HashMap<string, int> = HashMap::new();
+        for x in self.found {
+            let key = x.start.show() + " " + x.end.show() + " " + x.callee + " " + x.clause;
+            let i = match at.get(key) {
+                Option::Some(i) => i,
+                Option::None => {
+                    at.insert(key, out.len());
+                    out.push(new Goal(x.keyword, x.clause, x.callee, x.start, x.end, Vec::new()));
+                    out.len() - 1
+                },
+            };
+            // Where nothing can come there, there is nothing to ask.
+            if x.guard != "false" {
+                let (text, asked, open) = self.v.terms.question(x.guard, x.lines, shown);
+                out[i].queries.push(new Query(text, asked, x.exact && open));
+            }
+        }
+        // As they stand in the file.
+        let sorted: Vec<Goal> = Vec::new();
+        for g in out {
+            let to = sorted.len();
+            while to > 0 && sorted[to - 1].start > g.start {
+                to -= 1;
+            }
+            sorted.insert(to, g);
+        }
+        return sorted;
+    }
+
+    fn ask(
+        string keyword,
+        string clause,
+        string callee,
+        int start,
+        int end,
+        string guard,
+        bool exact,
+    ) {
+        if self.quiet == 0 {
+            self
+                .found
+                .push(
+                    new Spotted(
+                        keyword,
+                        clause,
+                        callee,
+                        start,
+                        end,
+                        guard,
+                        self.v.terms.lines.len(),
+                        exact,
+                    ),
+                );
+        }
+    }
+
+    // ---- states ----
+
+    fn assume(State before, string fact) -> State {
+        let st = before;
+        st.guard = self.v.terms.both(st.guard, fact);
+        return st;
+    }
+
+    /// A value that is made up: what the solver finds with it may be no real input.
+    fn unknown(Ty t, State before) -> (V, State) {
+        let st = before;
+        let v = self.v.any(t, "");
+        match v {
+            V::Opaque => {},
+            V::Unit => {},
+            default => {
+                st.exact = false;
+            },
+        }
+        return (v, st);
+    }
+
+    /// The type of the expression `at`.
+    fn ty(Frame f, int at) -> Ty {
+        return bare(with(f.body.exprs[at].ty, f.types));
+    }
+
+    fn truth(V v, State before) -> (string, State) {
+        let st = before;
+        return match v {
+            V::Bool(t) => (t, st),
+            default => {
+                st.exact = false;
+                (self.v.terms.any("Bool", ""), st)
+            },
+        };
+    }
+
+    /// Objects that have more names may have changed.
+    fn stir(State before) -> State {
+        let st = before;
+        self.heaps += 1;
+        st.heap = self.heaps;
+        let kept: HashMap<int, V> = HashMap::new();
+        for e in st.facts {
+            if self.is_fixed(e.key) {
+                kept.insert(e.key, e.value);
+            }
+        }
+        st.facts = kept;
+        return st;
+    }
+
+    /// Whether the field is a number that only `new` gives: `const x: T`.
+    fn is_fixed(int key) -> bool {
+        return match bare(self.v.shared[key / FIELDS].ty) {
+            Ty::Class(c, _, args) => {
+                let x = self.checked.classes[c].fields[key % FIELDS];
+                x.once &&
+                !x.borrow &&
+                match self.v.form(with(x.ty, args)) {
+                    Form::Num => true,
+                    Form::Byte => true,
+                    Form::Bool => true,
+                    default => false,
+                }
+            },
+            default => false,
+        };
+    }
+
+    /// What has been lent may have been written.
+    fn forget_lent(Frame f, State before) -> State {
+        let st = before;
+        for l in 0..f.loose.len() {
+            if f.loose[l] {
+                st.env[l] = V::Gone;
+            }
+        }
+        return st;
+    }
+
+    fn join(Option<(V, State)> a, Option<(V, State)> b) -> Option<(V, State)> {
+        let one = match a {
+            Option::Some(x) => x,
+            Option::None => {
+                return b;
+            },
+        };
+        let two = match b {
+            Option::Some(x) => x,
+            Option::None => {
+                return a;
+            },
+        };
+        let (va, sa) = one;
+        let (vb, sb) = two;
+        let c = sa.guard;
+        self.v.joined = Vec::new();
+        let out = new State(
+            Vec::new(),
+            self.v.terms.either(sa.guard, sb.guard),
+            HashMap::new(),
+            sa.heap,
+            sa.exact && sb.exact,
+        );
+        if sa.heap != sb.heap {
+            self.heaps += 1;
+            out.heap = self.heaps;
+        }
+        for i in 0..sa.env.len() {
+            out.env.push(self.v.pick(c, sa.env[i], sb.env[i]));
+        }
+        let v = self.v.pick(c, va, vb);
+        for e in sa.facts {
+            if let Option::Some(y) = sb.facts.get(e.key) {
+                out.facts.insert(e.key, self.v.pick(c, e.value, y));
+            }
+        }
+        // An object that is one of two has the fields that both are known to have.
+        let i = 0;
+        while i < self.v.joined.len() && i < 64 {
+            let (n, _, x, y) = self.v.joined[i];
+            i += 1;
+            for e in sa.facts {
+                if e.key / FIELDS == x {
+                    let field = e.key % FIELDS;
+                    if let Option::Some(z) = sb.facts.get(key_of(y, field)) {
+                        out.facts.insert(key_of(n, field), self.v.pick(c, e.value, z));
+                    }
+                }
+            }
+        }
+        self.v.joined = Vec::new();
+        return Option::Some((v, out));
+    }
+
+    // ---- places ----
+
+    fn read(Frame f, int l, State before) -> (V, State) {
+        let st = before;
+        let t = with(f.body.locals[l].ty, f.types);
+        if f.open[l] {
+            return self.unknown(t, st);
+        }
+        if st.env[l] == V::Gone {
+            let (v, next) = self.unknown(t, st);
+            next.env[l] = v;
+            return (v, next);
+        }
+        return (st.env[l], st);
+    }
+
+    /// The field `i` of an object that others may have.
+    fn shared_field(int o, int i, Ty t, State before) -> (V, State) {
+        let st = before;
+        let key = key_of(o, i);
+        let borrow = match bare(self.v.shared[o].ty) {
+            Ty::Class(c, _, _) => self.checked.classes[c].fields[i].borrow,
+            default => false,
+        };
+        if self.wild || borrow {
+            return self.unknown(t, st);
+        }
+        if let Option::Some(v) = st.facts.get(key) {
+            return (v, st);
+        }
+        let heap = if self.is_fixed(key) {
+            0
+        } else {
+            st.heap
+        };
+        let name = key.show() + "@" + heap.show();
+        let v = match self.lazy.get(name) {
+            Option::Some(v) => v,
+            Option::None => {
+                let label = self.v.shared[o].label;
+                let inner = self.v.terms.inner;
+                self.v.terms.inner = self.v.shared[o].inner ||
+                                     self.v.is_closed(self.v.shared[o].ty);
+                let v = if heap == 0 && label != "" {
+                    self.v.any(t, label + "." + self.field_name(self.v.shared[o].ty, i))
+                } else {
+                    self.v.any(t, "")
+                };
+                self.v.terms.inner = inner;
+                self.lazy.insert(name, v);
+                v
+            },
+        };
+        // Nothing is written before the first heap ends, so what is there is an input.
+        if heap != 0 || self.v.shared[o].label == "" {
+            st.exact = false;
+        }
+        st.facts.insert(key, v);
+        return (v, st);
+    }
+
+    fn field_name(Ty t, int i) -> string {
+        return match bare(t) {
+            Ty::Class(c, _, _) => self.checked.classes[c].fields[i].name,
+            default => i.show(),
+        };
+    }
+
+    /// The field `i` of `v`.
+    fn field(V v, int i, Ty t, State st) -> (V, State) {
+        return match v {
+            V::Thing(o) => (self.v.part(o, i.show(), t), st),
+            V::Ref(o) => self.shared_field(o, i, t, st),
+            default => self.unknown(t, st),
+        };
+    }
+
+    /// The place `at`, and what is there.
+    fn place(Frame f, int at, State st) -> Option<(Spot, V, State)> {
+        let t = self.ty(f, at);
+        match f.body.exprs[at].kind {
+            Kind::Local(l) => {
+                let (v, next) = self.read(f, l, st);
+                return Option::Some((Spot::Local(l), v, next));
+            },
+            Kind::Static(_, _) => {
+                let (v, next) = self.unknown(t, st);
+                return Option::Some((Spot::Lost, v, next));
+            },
+            Kind::Field(x, i) => {
+                let (spot, v, next) = self.place(f, x, st)?;
+                let (part, last) = self.field(v, i, t, next);
+                let here = match v {
+                    V::Thing(_) => Spot::Part(spot, i),
+                    V::Ref(o) => Spot::Shared(o, i),
+                    default => Spot::Lost,
+                };
+                return Option::Some((here, part, last));
+            },
+            Kind::Index(x, i) => {
+                let (spot, v, next) = self.place(f, x, st)?;
+                let (index, last) = self.exec(f, i, next)?;
+                let (item, end) = self.index(f, at, v, index, t, last)?;
+                let here = match v {
+                    V::Row(_) => match index {
+                        V::Num(n) => Spot::At(spot, n),
+                        default => Spot::Lost,
+                    },
+                    default => Spot::Lost,
+                };
+                return Option::Some((here, item, end));
+            },
+            Kind::Pack(x) => {
+                return self.place(f, x, st);
+            },
+            default => {
+                let (v, next) = self.exec(f, at, st)?;
+                return Option::Some((Spot::Own, v, next));
+            },
+        }
+    }
+
+    /// What is at a place now.
+    fn now(Frame f, Spot s, State before) -> V {
+        let st = before;
+        return match s {
+            Spot::Local(l) => if f.open[l] {
+                V::Gone
+            } else {
+                st.env[l]
+            },
+            Spot::Part(of, key) => match self.now(f, of, st) {
+                V::Thing(o) => self.known_part(o, key),
+                default => V::Gone,
+            },
+            Spot::At(of, i) => match self.now(f, of, st) {
+                V::Row(r) => {
+                    let (v, _) = self.v.item(r, i);
+                    v
+                },
+                default => V::Gone,
+            },
+            Spot::Shared(o, key) => st.facts.get(key_of(o, key)) ?? V::Gone,
+            default => V::Gone,
+        };
+    }
+
+    /// The field `key` of an object of a class.
+    fn known_part(int o, int key) -> V {
+        return match bare(self.v.things[o].ty) {
+            Ty::Class(c, _, args) => {
+                self.v.part(o, key.show(), with(self.checked.classes[c].fields[key].ty, args))
+            },
+            default => V::Gone,
+        };
+    }
+
+    /// Puts `v` into a place.
+    fn write(Frame f, Spot s, V v, State before) -> State {
+        let st = before;
+        match s {
+            Spot::Local(l) => {
+                if f.loose[l] {
+                    st = self.forget_lent(f, st);
+                }
+                st.env[l] = v;
+            },
+            Spot::Part(of, key) => {
+                match self.now(f, of, st) {
+                    V::Thing(o) => {
+                        st = self.write(f, of, self.v.with_part(o, key.show(), v), st);
+                    },
+                    default => {
+                        st = self.write(f, of, V::Gone, st);
+                    },
+                }
+            },
+            Spot::At(of, i) => {
+                let all = match self.now(f, of, st) {
+                    V::Row(r) => self.v.put(V::Row(r), i, v),
+                    default => V::Gone,
+                };
+                st = self.write(f, of, all, st);
+            },
+            Spot::Shared(o, key) => {
+                let own = key_of(o, key);
+                let was = st.facts;
+                st = self.stir(st);
+                // Another object is this one or keeps what it has.
+                for e in was {
+                    if e.key == own {
+                        continue;
+                    }
+                    if e.key % FIELDS != key {
+                        st.facts.insert(e.key, e.value);
+                        continue;
+                    }
+                    let one = self.v.is_one(o, e.key / FIELDS);
+                    if one != "false" {
+                        st.exact = false;
+                    }
+                    st.facts.insert(e.key, self.v.pick(one, v, e.value));
+                }
+                self.v.joined = Vec::new();
+                st.facts.insert(own, v);
+                // A place of this function may be lent and in the object.
+                st = self.forget_lent(f, st);
+            },
+            Spot::Lost => {
+                st = self.stir(st);
+                st = self.forget_lent(f, st);
+            },
+            Spot::Own => {},
+        }
+        return st;
+    }
+
+    // ---- expressions ----
+
+    /// Runs the expression `at`: its value and the state behind it, none where it does
+    /// not go on.
+    fn exec(Frame f, int at, State before) -> Option<(V, State)> {
+        let st = before;
+        let b = f.body;
+        let n = b.exprs[at];
+        let t = self.ty(f, at);
+        match n.kind {
+            Kind::Int(i) => {
+                return Option::Some((V::Num(number(i)), st));
+            },
+            Kind::Bool(x) => {
+                return Option::Some((V::Bool(x.show()), st));
+            },
+            Kind::Str(_) => {
+                return Option::Some((self.text(literal(b, at)), st));
+            },
+            Kind::Float(_) => {
+                return Option::Some((V::Opaque, st));
+            },
+            Kind::Unit => {
+                return Option::Some((V::Unit, st));
+            },
+            Kind::Global(_, known) => {
+                let v = match known {
+                    Known::Bool(x) => V::Bool(x.show()),
+                    Known::Int(i) => V::Num(number(i)),
+                    Known::Float(_) => V::Opaque,
+                    Known::Str(s) => self.text(s),
+                };
+                return Option::Some((v, st));
+            },
+            Kind::Local(l) => {
+                return Option::Some(self.read(f, l, st));
+            },
+            Kind::Field(x, i) => {
+                let (v, next) = self.exec(f, x, st)?;
+                return Option::Some(self.field(v, i, t, next));
+            },
+            Kind::Part(x, tag, i) => {
+                let (v, next) = self.exec(f, x, st)?;
+                return match v {
+                    V::Thing(o) => Option::Some((self.v.part(o, held(tag, i), t), next)),
+                    default => Option::Some(self.unknown(t, next)),
+                };
+            },
+            Kind::Item(x, i) => {
+                let (v, next) = self.exec(f, x, st)?;
+                return match v {
+                    V::Thing(o) => Option::Some((self.v.part(o, held(0, i), t), next)),
+                    default => Option::Some(self.unknown(t, next)),
+                };
+            },
+            Kind::Index(x, i) => {
+                let (v, next) = self.exec(f, x, st)?;
+                let (index, last) = self.exec(f, i, next)?;
+                return self.index(f, at, v, index, t, last);
+            },
+            Kind::Bin(op, x, y) => {
+                let (one, next) = self.exec(f, x, st)?;
+                let (two, last) = self.exec(f, y, next)?;
+                return self.binary(op, one, two, t, last);
+            },
+            Kind::And(x, y) => {
+                return self.short(f, x, y, true, st);
+            },
+            Kind::Or(x, y) => {
+                return self.short(f, x, y, false, st);
+            },
+            Kind::Un(op, x) => {
+                let (v, next) = self.exec(f, x, st)?;
+                return Option::Some(self.unary(op, v, t, next));
+            },
+            Kind::Cast(x) => {
+                let (v, next) = self.exec(f, x, st)?;
+                return Option::Some(self.cast(v, self.ty(f, x), t, next));
+            },
+            Kind::Len(x) => {
+                let (v, next) = self.exec(f, x, st)?;
+                return match v {
+                    V::Row(r) => Option::Some((V::Num(self.v.rows[r].len), next)),
+                    default => Option::Some(self.unknown(Ty::Int, next)),
+                };
+            },
+            Kind::Named(_, x) => {
+                return self.exec(f, x, st);
+            },
+            Kind::Make(tag, args) => {
+                let (vals, next) = self.all(f, args, st)?;
+                let parts: Vec<(string, V)> = [("tag", V::Num(number(tag)))];
+                for i in 0..vals.len() {
+                    parts.push((held(tag, i), vals[i]));
+                }
+                return match self.v.form(t) {
+                    Form::Thing => Option::Some((self.v.built(t, parts), next)),
+                    default => Option::Some(self.unknown(t, next)),
+                };
+            },
+            Kind::New(args, fields) => {
+                let (vals, next) = self.all(f, args, st)?;
+                return Option::Some(self.object(t, fields, vals, next));
+            },
+            Kind::Array(args) => {
+                let (vals, next) = self.all(f, args, st)?;
+                for x in args {
+                    if let Kind::Spread(_) = b.exprs[x].kind {
+                        return Option::Some(self.unknown(t, next));
+                    }
+                }
+                return match self.v.form(t) {
+                    Form::Row(of) => Option::Some((self.v.listed(vals, of), next)),
+                    default => Option::Some(self.unknown(t, next)),
+                };
+            },
+            Kind::Vec(fun, args) => {
+                return self.of_vec(f, fun, args, t, st);
+            },
+            Kind::Block(stmts, tail) => {
+                for s in stmts {
+                    let (_, next) = self.exec(f, s, st)?;
+                    st = next;
+                }
+                return match tail {
+                    Option::Some(x) => self.exec(f, x, st),
+                    Option::None => Option::Some((V::Unit, st)),
+                };
+            },
+            Kind::Let(l, init) => {
+                if let Option::Some(x) = init {
+                    let (v, next) = self.exec(f, x, st)?;
+                    st = next;
+                    st.env[l] = v;
+                } else {
+                    // Nothing reads it before it has a value.
+                    st.env[l] = V::Gone;
+                }
+                return Option::Some((V::Unit, st));
+            },
+            Kind::Apart(pat, x) => {
+                let (v, next) = self.exec(f, x, st)?;
+                let (_, last) = self.takes(f, pat, v, self.ty(f, x), next);
+                return Option::Some((V::Unit, last));
+            },
+            Kind::Assign(place, value, gives) => {
+                let (spot, was, next) = self.place(f, place, st)?;
+                let (v, last) = self.exec(f, value, next)?;
+                let out = self.write(f, spot, v, last);
+                return Option::Some(
+                    (
+                        match gives {
+                            Gives::Nothing => V::Unit,
+                            Gives::Old => was,
+                            Gives::New => v,
+                        },
+                        out,
+                    ),
+                );
+            },
+            Kind::If(test, then, other) => {
+                let (v, next) = self.exec(f, test, st)?;
+                let (c, last) = self.truth(v, next);
+                let on = self.assume(last, c);
+                let off = self.assume(last, self.v.terms.not(c));
+                let one = if violated(b, then).is_some() {
+                    // A clause is asked about also where it is plain that it holds.
+                    self.exec(f, then, on)
+                } else {
+                    self.reached(f, then, on)
+                };
+                let two = match other {
+                    Option::Some(x) => self.reached(f, x, off),
+                    Option::None => if off.guard == "false" {
+                        Option::None
+                    } else {
+                        Option::Some((V::Unit, off))
+                    },
+                };
+                return self.join(one, two);
+            },
+            Kind::Match(x, arms) => {
+                let (v, next) = self.exec(f, x, st)?;
+                let of = self.ty(f, x);
+                let rest = next;
+                let out: Option<(V, State)> = Option::None;
+                for a in arms {
+                    if rest.guard == "false" {
+                        break;
+                    }
+                    let (c, bound) = self.takes(f, a.pat, v, of, rest);
+                    let taken = self.assume(bound, c);
+                    rest = self.assume(rest, self.v.terms.not(c));
+                    rest.exact = rest.exact && bound.exact;
+                    out = self.join(out, self.reached(f, a.body, taken));
+                }
+                return out;
+            },
+            Kind::Loop(body) => {
+                return self.loop_(f, body, st);
+            },
+            Kind::ForIn(pat, over, body) => {
+                return self.for_(f, at, pat, over, body, st);
+            },
+            Kind::Break => {
+                if self.turns.len() > 0 {
+                    self.turns[self.turns.len() - 1].breaks.push(st);
+                }
+                return Option::None;
+            },
+            Kind::Continue => {
+                if self.turns.len() > 0 {
+                    self.turns[self.turns.len() - 1].next.push(st);
+                }
+                return Option::None;
+            },
+            Kind::Return(value) => {
+                if let Option::Some(x) = value {
+                    let _ = self.exec(f, x, st);
+                }
+                return Option::None;
+            },
+            Kind::Panic(x) => {
+                self.panics(f, at, x, st);
+                return Option::None;
+            },
+            Kind::Blame(_) => {
+                return Option::None;
+            },
+            // It runs when the block ends: what it may write is `Frame.open` or an object
+            // others have, of which nothing is known then.
+            Kind::Defer(_, _) => {
+                return Option::Some((V::Unit, st));
+            },
+            Kind::Call(_, _, args) => {
+                return self.call(f, at, args, t, st);
+            },
+            Kind::Over(op, _, args) => {
+                return self.over(f, at, op, args, t, st);
+            },
+            Kind::CallValue(g, args) => {
+                let (_, next) = self.exec(f, g, st)?;
+                return self.outside(f, args, Vec::new(), false, t, next);
+            },
+            Kind::Resume(x, v) => {
+                let args: Vec<int> = [x];
+                if let Option::Some(y) = v {
+                    args.push(y);
+                }
+                return self.outside(f, args, Vec::new(), false, t, st);
+            },
+            Kind::Yield(x) => {
+                return self.outside(f, [x], Vec::new(), false, t, st);
+            },
+            Kind::YieldFrom(x) => {
+                return self.outside(f, [x], Vec::new(), false, t, st);
+            },
+            Kind::Lambda(_, _, _) => {
+                return Option::Some((V::Opaque, st));
+            },
+            Kind::Fn(_, _) => {
+                return Option::Some((V::Opaque, st));
+            },
+            // Its first does not run.
+            Kind::TypeOf(_, _) => {
+                return Option::Some(self.unknown(t, st));
+            },
+            Kind::Static(_, _) => {
+                return Option::Some(self.unknown(t, st));
+            },
+            default => {
+                let (_, next) = self.all(f, below(n.kind), st)?;
+                return Option::Some(self.unknown(t, next));
+            },
+        }
+    }
+
+    /// Runs `at` where its guard may hold.
+    fn reached(Frame f, int at, State st) -> Option<(V, State)> {
+        return if st.guard == "false" {
+            Option::None
+        } else {
+            self.exec(f, at, st)
+        };
+    }
+
+    fn all(Frame f, Vec<int> args, State before) -> Option<(Vec<V>, State)> {
+        let st = before;
+        let out: Vec<V> = Vec::new();
+        for a in args {
+            let (v, next) = self.exec(f, a, st)?;
+            out.push(v);
+            st = next;
+        }
+        return Option::Some((out, st));
+    }
+
+    /// The bytes of a text that stands in the program.
+    fn text(string s) -> V {
+        if s.len() > 16 {
+            return self.v.row(number(s.len()), Ty::Byte, true);
+        }
+        let all: Vec<V> = Vec::new();
+        for i in 0..s.len() {
+            all.push(V::Num(number(s[i] as int)));
+        }
+        return self.v.listed(all, Ty::Byte);
+    }
+
+    fn panics(Frame f, int at, int text, State st) {
+        if !f.own {
+            return;
+        }
+        if let Option::Some(x) = said(f.body, at) {
+            let n = f.body.exprs[at];
+            let clause = clause_of(x[0], f.body.name);
+            clause = without_end(without_end(clause, " (went negative)"), " (did not decrease)");
+            let keyword = clause.split(" ")[0];
+            self.ask(keyword, clause, "", n.start, n.end, st.guard, st.exact);
+        }
+    }
+
+    /// `row[index]`, which is the expression `at`.
+    fn index(Frame f, int at, V row, V index, Ty t, State before) -> Option<(V, State)> {
+        let st = before;
+        let r = match row {
+            V::Row(r) => r,
+            default => {
+                return Option::Some(self.unknown(t, st));
+            },
+        };
+        let i = match index {
+            V::Num(i) => i,
+            default => {
+                return Option::Some(self.unknown(t, st));
+            },
+        };
+        let ok = self.v.terms.within(i, self.v.rows[r].len);
+        if f.own {
+            let n = f.body.exprs[at];
+            let fails = self.v.terms.both(st.guard, self.v.terms.not(ok));
+            self.ask(BOUNDS, "index in bounds", "", n.start, n.end, fails, st.exact);
+        }
+        // It panics outside, so what goes on has it inside.
+        st = self.assume(st, ok);
+        let (v, unsure) = self.v.item(r, i);
+        if v == V::Gone {
+            return Option::Some(self.unknown(t, st));
+        }
+        if unsure {
+            st.exact = false;
+        }
+        if t == Ty::Byte {
+            if let V::Num(x) = v {
+                st = self.assume(
+                    st,
+                    self.v.terms.name("Bool", "(bvule " + x + " #x00000000000000ff)"),
+                );
+            }
+        }
+        return Option::Some((v, st));
+    }
+
+    fn short(Frame f, int x, int y, bool and, State st) -> Option<(V, State)> {
+        let (v, next) = self.exec(f, x, st)?;
+        let (c, last) = self.truth(v, next);
+        let not = self.v.terms.not(c);
+        let on = self.assume(
+            last,
+            if and {
+                c
+            } else {
+                not
+            },
+        );
+        let off = self.assume(
+            last,
+            if and {
+                not
+            } else {
+                c
+            },
+        );
+        let one = match self.reached(f, y, on) {
+            Option::Some(r) => {
+                let (w, s) = r;
+                let (d, end) = self.truth(w, s);
+                Option::Some((V::Bool(d), end))
+            },
+            Option::None => Option::None,
+        };
+        let two = if off.guard == "false" {
+            Option::None
+        } else {
+            Option::Some((V::Bool((!and).show()), off))
+        };
+        return self.join(one, two);
+    }
+
+    fn unary(Un op, V v, Ty t, State st) -> (V, State) {
+        return match op {
+            Un::Not => match v {
+                V::Bool(x) => (V::Bool(self.v.terms.not(x)), st),
+                default => self.unknown(t, st),
+            },
+            Un::Neg => match v {
+                V::Num(x) => {
+                    // The least number has no negative.
+                    let fits = self.v.terms.name("Bool", "(distinct " + x + " #x8000000000000000)");
+                    let out = V::Num(self.v.terms.name(WORD, "(bvneg " + x + ")"));
+                    (out, self.assume(st, fits))
+                },
+                default => self.unknown(t, st),
+            },
+            Un::BitNot => match v {
+                V::Num(x) => if t == Ty::Int {
+                    (V::Num(self.v.terms.name(WORD, "(bvnot " + x + ")")), st)
+                } else {
+                    self.unknown(t, st)
+                },
+                default => self.unknown(t, st),
+            },
+            default => self.unknown(t, st),
+        };
+    }
+
+    fn cast(V v, Ty from, Ty to, State st) -> (V, State) {
+        return match self.v.form(from) {
+            Form::Num => match self.v.form(to) {
+                Form::Num => (v, st),
+                Form::Byte => match v {
+                    // The low byte.
+                    V::Num(x) => (
+                        V::Num(self.v.terms.name(WORD, "(bvand " + x + " #x00000000000000ff)")),
+                        st,
+                    ),
+                    default => self.unknown(to, st),
+                },
+                default => self.unknown(to, st),
+            },
+            Form::Byte => match self.v.form(to) {
+                Form::Num => (v, st),
+                Form::Byte => (v, st),
+                default => self.unknown(to, st),
+            },
+            Form::Bool => match self.v.form(to) {
+                Form::Num => match v {
+                    V::Bool(x) => (V::Num(self.v.terms.pick(WORD, x, ONE, ZERO)), st),
+                    default => self.unknown(to, st),
+                },
+                default => self.unknown(to, st),
+            },
+            default => self.unknown(to, st),
+        };
+    }
+
+    fn binary(Bin op, V a, V b, Ty t, State before) -> Option<(V, State)> {
+        let st = before;
+        match op {
+            Bin::Eq => {
+                return Option::Some(self.same(a, b, true, st));
+            },
+            Bin::Ne => {
+                return Option::Some(self.same(a, b, false, st));
+            },
+            Bin::StrConcat => {
+                if let V::Row(x) = a {
+                    if let V::Row(y) = b {
+                        let len = self
+                            .v
+                            .terms
+                            .name(
+                                WORD,
+                                "(bvadd " + self.v.rows[x].len + " " + self.v.rows[y].len + ")",
+                            );
+                        return Option::Some((self.v.row(len, Ty::Byte, true), st));
+                    }
+                }
+                return Option::Some(self.unknown(t, st));
+            },
+            default => {},
+        }
+        if let V::Bool(x) = a {
+            if let V::Bool(y) = b {
+                let fun = match op {
+                    Bin::BitAnd => "and",
+                    Bin::BitOr => "or",
+                    Bin::BitXor => "distinct",
+                    default => "",
+                };
+                if fun == "" {
+                    return Option::Some(self.unknown(t, st));
+                }
+                let v = self.v.terms.name("Bool", "(" + fun + " " + x + " " + y + ")");
+                return Option::Some((V::Bool(v), st));
+            }
+        }
+        let x = match a {
+            V::Num(x) => x,
+            default => {
+                return Option::Some(self.unknown(t, st));
+            },
+        };
+        let y = match b {
+            V::Num(y) => y,
+            default => {
+                return Option::Some(self.unknown(t, st));
+            },
+        };
+        let test = match op {
+            Bin::Lt => "bvslt",
+            Bin::Le => "bvsle",
+            Bin::Gt => "bvsgt",
+            Bin::Ge => "bvsge",
+            default => "",
+        };
+        if test != "" {
+            let v = self.v.terms.name("Bool", "(" + test + " " + x + " " + y + ")");
+            return Option::Some((V::Bool(v), st));
+        }
+        let plain = match op {
+            Bin::BitAnd => "bvand",
+            Bin::BitOr => "bvor",
+            Bin::BitXor => "bvxor",
+            default => "",
+        };
+        if plain != "" {
+            let v = self.v.terms.name(WORD, "(" + plain + " " + x + " " + y + ")");
+            return Option::Some((V::Num(v), st));
+        }
+        if t != Ty::Int {
+            return Option::Some(self.unknown(t, st));
+        }
+        // What it needs not to panic, and what it gives then.
+        let (ok, fun) = match op {
+            Bin::IntAdd => (fits("bvadd", 1, x, y), "bvadd"),
+            Bin::IntSub => (fits("bvsub", 1, x, y), "bvsub"),
+            Bin::IntMul => (fits("bvmul", 64, x, y), "bvmul"),
+            Bin::IntDiv => (divides(x, y), "bvsdiv"),
+            Bin::IntRem => (divides(x, y), "bvsrem"),
+            Bin::Shl => ("(bvult " + y + " #x0000000000000040)", "bvshl"),
+            Bin::Shr => ("(bvult " + y + " #x0000000000000040)", "bvashr"),
+            default => ("", ""),
+        };
+        if fun == "" {
+            return Option::Some(self.unknown(t, st));
+        }
+        st = self.assume(st, self.v.terms.name("Bool", ok));
+        return Option::Some(
+            (V::Num(self.v.terms.name(WORD, "(" + fun + " " + x + " " + y + ")")), st),
+        );
+    }
+
+    /// Whether `a == b`, or whether it is not.
+    fn same(V a, V b, bool is, State before) -> (V, State) {
+        let st = before;
+        let t = self.v.equal(a, b, 0);
+        if self.v.is_vague(a) || self.v.is_vague(b) {
+            st.exact = false;
+        }
+        if t == "" {
+            let x = self.v.terms.any("Bool", "");
+            // Equal rows are of one length.
+            if let V::Row(r) = a {
+                if let V::Row(s) = b {
+                    let len = self.v.terms.same(self.v.rows[r].len, self.v.rows[s].len);
+                    st = self.assume(st, self.v.terms.either(self.v.terms.not(x), len));
+                }
+            }
+            st.exact = false;
+            t = x;
+        }
+        return (
+            V::Bool(
+                if is {
+                    t
+                } else {
+                    self.v.terms.not(t)
+                },
+            ),
+            st,
+        );
+    }
+
+    /// An object with these values in its fields.
+    fn object(Ty t, Vec<int> fields, Vec<V> vals, State before) -> (V, State) {
+        let st = before;
+        match self.v.form(t) {
+            Form::Thing => {
+                let parts: Vec<(string, V)> = Vec::new();
+                for i in 0..vals.len() {
+                    parts.push((fields[i].show(), vals[i]));
+                }
+                return (self.v.built(t, parts), st);
+            },
+            Form::Ref => {
+                let v = self.v.object(t, true, "");
+                if let V::Ref(o) = v {
+                    for i in 0..vals.len() {
+                        st.facts.insert(key_of(o, fields[i]), vals[i]);
+                    }
+                }
+                return (v, st);
+            },
+            default => {
+                return self.unknown(t, st);
+            },
+        }
+    }
+
+    fn of_vec(Frame f, VecFn fun, Vec<int> args, Ty t, State st) -> Option<(V, State)> {
+        if !vec_writes(fun) {
+            let (vals, next) = self.all(f, args, st)?;
+            let of = match self.v.form(t) {
+                Form::Row(of) => of,
+                default => Ty::Int,
+            };
+            return match fun {
+                VecFn::New => Option::Some((self.v.listed(Vec::new(), of), next)),
+                VecFn::WithCapacity => Option::Some((self.v.listed(Vec::new(), of), next)),
+                VecFn::From => Option::Some((vals[0], next)),
+                default => Option::Some(self.unknown(t, next)),
+            };
+        }
+        let (spot, _, first) = self.place(f, args[0], st)?;
+        let rest: Vec<int> = Vec::new();
+        for i in 1..args.len() {
+            rest.push(args[i]);
+        }
+        let (vals, next) = self.all(f, rest, first)?;
+        let was = match spot {
+            Spot::Own => V::Gone,
+            default => self.now(f, spot, next),
+        };
+        let r = match was {
+            V::Row(r) => r,
+            default => {
+                let (v, last) = self.unknown(t, next);
+                return Option::Some((v, self.write(f, spot, V::Gone, last)));
+            },
+        };
+        let row = self.v.rows[r];
+        let size = row.len;
+        let none: Vec<V> = Vec::new();
+        return match fun {
+            VecFn::Push => {
+                let len = self.v.terms.name(WORD, "(bvadd " + size + " " + ONE + ")");
+                let all = self.v.put(self.v.resized(was, len), size, vals[0]);
+                Option::Some((V::Unit, self.write(f, spot, all, next)))
+            },
+            VecFn::Clear => {
+                let all = self.v.listed(none, row.of);
+                Option::Some((V::Unit, self.write(f, spot, all, next)))
+            },
+            VecFn::Reserve => Option::Some((V::Unit, next)),
+            VecFn::Pop => {
+                let some = self.v.terms.less(ZERO, size);
+                let less = self.v.terms.name(WORD, "(bvsub " + size + " " + ONE + ")");
+                let (x, unsure) = self.v.item(r, less);
+                next.exact = next.exact && !unsure;
+                let all = self.v.resized(was, self.v.terms.pick(WORD, some, less, size));
+                Option::Some((self.maybe(some, x, t), self.write(f, spot, all, next)))
+            },
+            VecFn::Remove => {
+                let i = match vals[0] {
+                    V::Num(i) => i,
+                    default => self.v.terms.any(WORD, ""),
+                };
+                let some = self.v.terms.within(i, size);
+                let (x, _) = self.v.item(r, i);
+                let less = self.v.terms.name(WORD, "(bvsub " + size + " " + ONE + ")");
+                // Those behind it move.
+                let all = self.v.row(self.v.terms.pick(WORD, some, less, size), row.of, true);
+                Option::Some((self.maybe(some, x, t), self.write(f, spot, all, next)))
+            },
+            VecFn::Insert => {
+                let len = self.v.terms.name(WORD, "(bvadd " + size + " " + ONE + ")");
+                let all = self.v.row(len, row.of, true);
+                if let V::Num(i) = vals[0] {
+                    all = self.v.put(all, i, vals[1]);
+                }
+                Option::Some((V::Unit, self.write(f, spot, all, next)))
+            },
+            default => Option::Some(self.unknown(t, next)),
+        };
+    }
+
+    /// `Some(x)` where `some` holds, else `None`; `t` is that type.
+    fn maybe(string some, V x, Ty t) -> V {
+        return self
+            .v
+            .built(t, [("tag", V::Num(self.v.terms.pick(WORD, some, ONE, ZERO))), (held(1, 0), x)]);
+    }
+
+    /// Whether `pat` takes `v`, which is of type `t`, and the state with what it binds.
+    fn takes(Frame f, Pat pat, V v, Ty t, State before) -> (string, State) {
+        let st = before;
+        match pat {
+            Pat::Any => {
+                return ("true", st);
+            },
+            Pat::Bind(l) => {
+                st.env[l] = v;
+                return ("true", st);
+            },
+            Pat::Int(i) => {
+                if let V::Num(x) = v {
+                    return (self.v.terms.same(x, number(i)), st);
+                }
+            },
+            Pat::Is(known) => {
+                let (c, next) = match known {
+                    Known::Int(i) => self.same(v, V::Num(number(i)), true, st),
+                    Known::Bool(x) => self.same(v, V::Bool(x.show()), true, st),
+                    Known::Str(s) => self.same(v, self.text(s), true, st),
+                    default => self.unknown(Ty::Bool, st),
+                };
+                return self.truth(c, next);
+            },
+            Pat::Case(tag, pats) => {
+                if let V::Thing(o) = v {
+                    let all = match self.v.tag(o) {
+                        V::Num(x) => self.v.terms.same(x, number(tag)),
+                        default => "true",
+                    };
+                    for i in 0..pats.len() {
+                        let of = self.payload(t, tag, i);
+                        let (c, next) = self.takes(
+                            f,
+                            pats[i],
+                            self.v.part(o, held(tag, i), of),
+                            of,
+                            st,
+                        );
+                        st = next;
+                        all = self.v.terms.both(all, c);
+                    }
+                    return (all, st);
+                }
+            },
+            Pat::Fields(pats) => {
+                let all = "true";
+                for p in pats {
+                    let (i, inner) = p;
+                    let of = self.field_type(t, i);
+                    let (x, next) = self.field(v, i, of, st);
+                    let (c, last) = self.takes(f, inner, x, of, next);
+                    st = last;
+                    all = self.v.terms.both(all, c);
+                }
+                return (all, st);
+            },
+        }
+        // Nothing is known of what it looks into.
+        st.exact = false;
+        return (self.v.terms.any("Bool", ""), forget_bound(pat, st));
+    }
+
+    fn payload(Ty t, int tag, int i) -> Ty {
+        let of = compiler::types::cases(bare(t), self.checked.enums).unwrap_or(Vec::new());
+        return if tag < of.len() && i < of[tag].payload.len() {
+            of[tag].payload[i]
+        } else {
+            Ty::Unknown
+        };
+    }
+
+    fn field_type(Ty t, int i) -> Ty {
+        return match bare(t) {
+            Ty::Class(c, _, args) => with(self.checked.classes[c].fields[i].ty, args),
+            default => Ty::Unknown,
+        };
+    }
+
+    // ---- calls ----
+
+    /// The function that the expression `at` calls, among those made for types, or -1.
+    fn target(Frame f, int at) -> int {
+        if f.body.generic > 0 && f.types.len() == 0 {
+            // Its types are not known: each function that is of no trait is what it is.
+            if let Kind::Call(g, _, _) = f.body.exprs[at].kind {
+                if self.checked.functions[g].of_trait >= 0 {
+                    return -1;
+                }
+                for j in 0..self.inside.made.from.len() {
+                    if self.inside.made.from[j] == g && self.inside.made.bodies[j].is_some() {
+                        return j;
+                    }
+                }
+            }
+            return -1;
+        }
+        if let Option::Some(b) = self.inside.made.bodies[f.made] {
+            if let Kind::Call(g, _, _) = b.exprs[at].kind {
+                return g;
+            }
+        }
+        return -1;
+    }
+
+    fn call(Frame f, int at, Vec<int> args, Ty t, State st) -> Option<(V, State)> {
+        let g = self.target(f, at);
+        if g < 0 {
+            return self.outside(f, args, Vec::new(), false, t, st);
+        }
+        return self.calls(f, at, g, args, t, st);
+    }
+
+    /// An operator that is a function of a trait.
+    fn over(Frame f, int at, string op, Vec<int> args, Ty t, State st) -> Option<(V, State)> {
+        let g = self.target(f, at);
+        if g >= 0 && self.inside.natives[g] == "" && self.tree(g).is_some() {
+            return self.calls(f, at, g, args, t, st);
+        }
+        if args.len() == 2 && (op == "==" || op == "!=") {
+            let (vals, next) = self.all(f, args, st)?;
+            if f.body.generic > 0 && f.types.len() == 0 {
+                // It may be a function of any type.
+                next = self.stir(next);
+            }
+            return Option::Some(self.same(vals[0], vals[1], op == "==", next));
+        }
+        let whole = f.body.generic == 0 || f.types.len() > 0;
+        if let Option::Some(b) = self.inside.made.bodies[f.made] {
+            match if whole {
+                b.exprs[at].kind
+            } else {
+                Kind::Unit
+            } {
+                Kind::Bin(op, _, _) => {
+                    if args.len() == 2 {
+                        let (vals, next) = self.all(f, args, st)?;
+                        return self.binary(op, vals[0], vals[1], t, next);
+                    }
+                },
+                Kind::Un(op, _) => {
+                    let (vals, next) = self.all(f, args, st)?;
+                    return Option::Some(self.unary(op, vals[0], t, next));
+                },
+                default => {},
+            }
+        }
+        if g >= 0 {
+            return self.calls(f, at, g, args, t, st);
+        }
+        return self.outside(f, args, Vec::new(), false, t, st);
+    }
+
+    /// The tree of the function that `g` is made of.
+    fn tree(int g) -> Option<Body> {
+        return self.inside.trees[self.inside.made.from[g]];
+    }
+
+    /// Whether function `g` writes to its parameter `i` in place.
+    fn writes(int g, int i) -> bool {
+        if i >= 60 {
+            return true;
+        }
+        for j in 0..self.inside.made.from.len() {
+            if self.inside.made.from[j] == self.inside.made.from[g] &&
+               has(self.inside.known[j].writes, i) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The parameter of `g` that each argument is for, none where that is not plain.
+    fn slots(Frame f, int g, Vec<int> args) -> Option<Vec<int>> {
+        let out: Vec<int> = Vec::new();
+        for i in 0..args.len() {
+            match f.body.exprs[args[i]].kind {
+                Kind::Spread(_) => {
+                    return Option::None;
+                },
+                Kind::Named(name, _) => {
+                    let b = self.tree(g)?;
+                    let to = -1;
+                    for p in 0..b.params {
+                        if b.locals[p].name == name {
+                            to = p;
+                        }
+                    }
+                    if to < 0 {
+                        return Option::None;
+                    }
+                    out.push(to);
+                },
+                default => out.push(i),
+            }
+        }
+        return Option::Some(out);
+    }
+
+    /// The function `g` among those made for types, called with `args`.
+    fn calls(Frame f, int at, int g, Vec<int> args, Ty t, State st) -> Option<(V, State)> {
+        let native = self.inside.natives[g] != "";
+        let slots = match self.slots(f, g, args) {
+            Option::Some(s) => s,
+            Option::None => {
+                return self.outside(f, args, Vec::new(), false, t, st);
+            },
+        };
+        let writes: Vec<bool> = Vec::new();
+        for s in slots {
+            writes.push(self.writes(g, s) || self.inside.known[g].asks.len() > 0);
+        }
+        let body = match self.tree(g) {
+            Option::Some(b) => b,
+            Option::None => {
+                // A function of a trait may be any.
+                let name = self.inside.natives[g];
+                let calm = name != NO_BODY && native && of_host(name) & (THREAD | SUSPEND) == 0;
+                return self.outside(f, args, writes, calm, t, st);
+            },
+        };
+        let deal = self.deal(g, Option::Some(body));
+        if self.depth >= DEEP || slots.len() != body.params {
+            return self.outside(f, args, writes, deal.calm, t, st);
+        }
+        let types: Vec<Ty> = Vec::new();
+        for x in f.body.given.get(at).unwrap_or(Vec::new()) {
+            types.push(with(x, f.types));
+        }
+        if body.generic > 0 && types.len() != body.generic {
+            return self.outside(f, args, writes, deal.calm, t, st);
+        }
+        let (vals, spots, next) = self.passed(f, args, writes, st)?;
+        return self.modular(f, at, g, body, deal, types, slots, vals, spots, writes, t, next);
+    }
+
+    /// The arguments, and the places of those that the call may write.
+    fn passed(
+        Frame f,
+        Vec<int> args,
+        Vec<bool> writes,
+        State before,
+    ) -> Option<(Vec<V>, Vec<Spot>, State)> {
+        let st = before;
+        let vals: Vec<V> = Vec::new();
+        let spots: Vec<Spot> = Vec::new();
+        for i in 0..args.len() {
+            let x = match f.body.exprs[args[i]].kind {
+                Kind::Named(_, x) => x,
+                default => args[i],
+            };
+            if (i >= writes.len() || writes[i]) && self.is_changing(f, x) {
+                let (spot, v, next) = self.place(f, x, st)?;
+                st = next;
+                spots.push(spot);
+                vals.push(
+                    match f.body.exprs[x].kind {
+                        Kind::Pack(_) => V::Opaque,
+                        default => v,
+                    },
+                );
+            } else {
+                let (v, next) = self.exec(f, x, st)?;
+                st = next;
+                spots.push(Spot::Own);
+                vals.push(v);
+            }
+        }
+        // A later argument may have written to the place of one before.
+        for i in 0..spots.len() {
+            if spots[i] != Spot::Own && vals[i] != V::Opaque && self.now(f, spots[i], st) != vals[i] {
+                vals[i] = V::Gone;
+            }
+        }
+        return Option::Some((vals, spots, st));
+    }
+
+    /// Whether the value at `x` is one that a call can change in place.
+    fn is_changing(Frame f, int x) -> bool {
+        let at = match f.body.exprs[x].kind {
+            Kind::Pack(y) => y,
+            default => x,
+        };
+        return root_of(f.body, at) >= 0 && can_change(self.ty(f, at), self.checked.classes) ||
+               is_static(f.body, at);
+    }
+
+    /// A call nothing is known of but which arguments it may write, and whether it
+    /// leaves the objects alone that others have.
+    fn outside(
+        Frame f,
+        Vec<int> args,
+        Vec<bool> writes,
+        bool calm,
+        Ty t,
+        State before,
+    ) -> Option<(V, State)> {
+        let st = before;
+        let plain: Vec<int> = Vec::new();
+        for a in args {
+            plain
+                .push(
+                    match f.body.exprs[a].kind {
+                        Kind::Spread(x) => x,
+                        default => a,
+                    },
+                );
+        }
+        let (_, spots, next) = self.passed(f, plain, writes, st)?;
+        st = next;
+        if !calm {
+            st = self.stir(st);
+        }
+        st = self.forget_lent(f, st);
+        for s in spots {
+            st = self.write(f, s, V::Gone, st);
+        }
+        if t == Ty::Never {
+            return Option::None;
+        }
+        return Option::Some(self.unknown(t, st));
+    }
+
+    /// What function `g` says to those who call it.
+    fn deal(int g, Option<Body> tree) -> Deal {
+        if let Option::Some(d) = self.deals.get(g) {
+            return d;
+        }
+        let said = said_of(self.checked, self.inside, self.inside.made.from[g]);
+        let d = new Deal(
+            Vec::new(),
+            Vec::new(),
+            -1,
+            Vec::new(),
+            Vec::new(),
+            is_calm(said),
+            said.starts_with("pure"),
+        );
+        if let Option::Some(b) = tree {
+            for _ in 0..b.params {
+                d.renewed.push(false);
+            }
+            for n in b.exprs {
+                if let Kind::Assign(place, _, _) = n.kind {
+                    if let Kind::Local(l) = b.exprs[place].kind {
+                        if l < b.params {
+                            d.renewed[l] = true;
+                        }
+                    }
+                }
+            }
+            if let Kind::Block(stmts, _) = b.exprs[b.root].kind {
+                for s in stmts {
+                    if let Option::Some(x) = clause_at(b, s) {
+                        if x[2] {
+                            d.requires.push((x[0], clause_of(x[1], b.name)));
+                            continue;
+                        }
+                    }
+                    if let Kind::Let(l, Option::Some(init)) = b.exprs[s].kind {
+                        if b.locals[l].name.starts_with("old$") {
+                            d.olds.push((l, init));
+                            continue;
+                        }
+                    }
+                    break;
+                }
+            }
+            // `{ let result = value; checks; result }`
+            for n in b.exprs {
+                if d.result >= 0 {
+                    break;
+                }
+                if let Kind::Block(stmts, Option::Some(_)) = n.kind {
+                    if stmts.len() < 2 {
+                        continue;
+                    }
+                    if let Kind::Let(l, _) = b.exprs[stmts[0]].kind {
+                        if b.locals[l].name != "result" {
+                            continue;
+                        }
+                        for i in 1..stmts.len() {
+                            if let Option::Some(x) = clause_at(b, stmts[i]) {
+                                d.ensures.push(x[0]);
+                                d.result = l;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.deals.insert(g, d);
+        return d;
+    }
+
+    /// A call of a function with a body: its `requires` are asked here, and then its
+    /// `ensures` hold.
+    fn modular(
+        Frame f,
+        int at,
+        int g,
+        Body body,
+        Deal deal,
+        Vec<Ty> types,
+        Vec<int> slots,
+        Vec<V> vals,
+        Vec<Spot> spots,
+        Vec<bool> writes,
+        Ty t,
+        State before,
+    ) -> Option<(V, State)> {
+        let st = before;
+        let n = f.body.exprs[at];
+        let inner = frame_of(self.checked, body, g, types, false);
+        let own = st.env;
+        st.env = Vec::new();
+        for l in 0..body.locals.len() {
+            st.env.push(V::Gone);
+        }
+        for i in 0..vals.len() {
+            st.env[slots[i]] = vals[i];
+        }
+        self.depth += 1;
+        self.quiet += 1;
+        for r in deal.requires {
+            let (test, text) = r;
+            if let Option::Some(x) = self.exec(inner, test, st) {
+                let (v, next) = x;
+                let (c, last) = self.truth(v, next);
+                let fails = self.v.terms.both(last.guard, self.v.terms.not(c));
+                if self.depth == 1 && f.own {
+                    self.quiet -= 1;
+                    self.ask("requires", text, body.name, n.start, n.end, fails, last.exact);
+                    self.quiet += 1;
+                }
+                st = self.assume(last, c);
+            } else {
+                // The clause itself panics.
+                self.depth -= 1;
+                self.quiet -= 1;
+                return Option::None;
+            }
+        }
+        for o in deal.olds {
+            if let Option::Some(x) = self.exec(inner, o[1], st) {
+                let (v, next) = x;
+                st = next;
+                st.env[o[0]] = v;
+            }
+        }
+        // What the call leaves in the places it writes.
+        let after: Vec<V> = Vec::new();
+        let any_written = false;
+        for i in 0..vals.len() {
+            if writes[i] && spots[i] != Spot::Own {
+                let (v, next) = self.unknown(with(body.locals[slots[i]].ty, types), st);
+                st = next;
+                after.push(v);
+                any_written = true;
+            } else {
+                after.push(V::Gone);
+            }
+        }
+        for i in 0..vals.len() {
+            let p = slots[i];
+            if p < deal.renewed.len() && deal.renewed[p] || writes[i] {
+                st.env[p] = if spots[i] != Spot::Own && !deal.renewed[p] {
+                    after[i]
+                } else {
+                    V::Gone
+                };
+            }
+        }
+        if !deal.calm {
+            st = self.stir(st);
+        }
+        if t == Ty::Never {
+            self.depth -= 1;
+            self.quiet -= 1;
+            return Option::None;
+        }
+        let result = V::Gone;
+        let pure = deal.pure && !any_written && !self.wild;
+        for v in vals {
+            pure = pure && v != V::Opaque && v != V::Gone;
+        }
+        if pure {
+            for x in self.given {
+                if x[0] == g && x[1] == vals && x[2] == st.heap {
+                    result = x[3];
+                }
+            }
+        }
+        if result == V::Gone {
+            result = self.v.any(t, "");
+            if pure {
+                self.given.push((g, vals, st.heap, result));
+            }
+        }
+        st.exact = false;
+        if deal.result >= 0 {
+            st.env[deal.result] = result;
+            if self.checked.functions[self.inside.made.from[g]].module != 0 {
+                self.leans = true;
+            }
+            for test in deal.ensures {
+                if let Option::Some(x) = self.exec(inner, test, st) {
+                    let (v, next) = x;
+                    let (c, last) = self.truth(v, next);
+                    st = self.assume(last, c);
+                }
+            }
+        }
+        self.depth -= 1;
+        self.quiet -= 1;
+        st.env = own;
+        st = self.forget_lent(f, st);
+        let roots: Vec<int> = Vec::new();
+        for i in 0..vals.len() {
+            if after[i] != V::Gone {
+                let root = local_of(spots[i]);
+                let twice = false;
+                for r in roots {
+                    twice = twice || r == root && r >= 0;
+                }
+                roots.push(root);
+                st = self.write(
+                    f,
+                    if twice {
+                        Spot::Local(root)
+                    } else {
+                        spots[i]
+                    },
+                    // Two of them may be parts of one.
+                    if twice {
+                        V::Gone
+                    } else {
+                        after[i]
+                    },
+                    st,
+                );
+            }
+        }
+        return Option::Some((result, st));
+    }
+
+    // ---- loops ----
+
+    /// What the expression `at` writes of the locals that are there before it.
+    fn changes(Frame f, int at) -> Changes {
+        let out = new Changes(Vec::new(), false, false);
+        let work: Vec<int> = [at];
+        while work.len() > 0 {
+            let x = work[work.len() - 1];
+            work.pop();
+            let k = f.body.exprs[x].kind;
+            for y in below(k) {
+                work.push(y);
+            }
+            if let Option::Some(l) = lent_by(f.body, x) {
+                out = self.change(f, l[0], out);
+                out.loose = true;
+            }
+            match k {
+                Kind::Assign(place, _, _) => {
+                    out = self.change(f, place, out);
+                },
+                Kind::Vec(fun, args) => {
+                    if vec_writes(fun) {
+                        out = self.change(f, args[0], out);
+                    }
+                },
+                Kind::Call(_, _, args) => {
+                    out = self.called(f, x, args, out);
+                },
+                Kind::Over(_, _, args) => {
+                    out = self.called(f, x, args, out);
+                },
+                Kind::CallValue(_, args) => {
+                    out = self.passes(f, args, Vec::new(), out);
+                    out.heap = true;
+                },
+                Kind::Resume(y, _) => {
+                    out = self.change(f, y, out);
+                    out.heap = true;
+                },
+                Kind::Yield(_) => {
+                    out.heap = true;
+                    out.loose = true;
+                },
+                Kind::YieldFrom(_) => {
+                    out.heap = true;
+                    out.loose = true;
+                },
+                Kind::Defer(_, _) => {
+                    out.heap = true;
+                },
+                default => {},
+            }
+        }
+        return out;
+    }
+
+    fn called(Frame f, int at, Vec<int> args, Changes out) -> Changes {
+        let g = self.target(f, at);
+        if g < 0 {
+            out.heap = true;
+            return self.passes(f, args, Vec::new(), out);
+        }
+        let writes: Vec<bool> = Vec::new();
+        if let Option::Some(slots) = self.slots(f, g, args) {
+            for s in slots {
+                writes.push(self.writes(g, s) || self.inside.known[g].asks.len() > 0);
+            }
+        }
+        out.heap = out.heap ||
+                   match self.tree(g) {
+            Option::Some(b) => !self.deal(g, Option::Some(b)).calm,
+            Option::None => true,
+        };
+        return self.passes(f, args, writes, out);
+    }
+
+    fn passes(Frame f, Vec<int> args, Vec<bool> writes, Changes out) -> Changes {
+        out.loose = true;
+        for i in 0..args.len() {
+            let x = match f.body.exprs[args[i]].kind {
+                Kind::Named(_, x) => x,
+                Kind::Spread(x) => x,
+                default => args[i],
+            };
+            if (i >= writes.len() || writes[i]) && self.is_changing(f, x) {
+                out = self.change(f, x, out);
+            }
+        }
+        return out;
+    }
+
+    /// With a write to the place `at`.
+    fn change(Frame f, int at, Changes out) -> Changes {
+        let path: Vec<int> = Vec::new();
+        let inner = false;
+        let ty = self.ty(f, at);
+        let x = at;
+        while true {
+            match f.body.exprs[x].kind {
+                Kind::Local(l) => {
+                    let back: Vec<int> = Vec::new();
+                    for i in 0..path.len() {
+                        back.push(path[path.len() - 1 - i]);
+                    }
+                    if f.loose[l] {
+                        out.loose = true;
+                    }
+                    out.all.push(new Change(l, back, inner, ty));
+                    return out;
+                },
+                Kind::Field(y, i) => {
+                    if self.v.form(self.ty(f, y)) != Form::Thing {
+                        out.heap = true;
+                        return out;
+                    }
+                    path.push(i);
+                    x = y;
+                },
+                Kind::Index(y, _) => {
+                    // Only an element: the row keeps its length.
+                    path = Vec::new();
+                    inner = true;
+                    ty = self.ty(f, y);
+                    x = y;
+                },
+                Kind::Pack(y) => {
+                    x = y;
+                },
+                default => {
+                    out.heap = true;
+                    return out;
+                },
+            }
+        }
+    }
+
+    /// The state for any turn of a loop that makes these changes.
+    fn cut(Frame f, Changes c, State before) -> State {
+        let st = before;
+        for x in c.all {
+            let was = st.env[x.local];
+            if was != V::Gone {
+                st.env[x.local] = self.changed(was, x, 0);
+            }
+        }
+        if c.heap {
+            st = self.stir(st);
+        }
+        if c.loose {
+            st = self.forget_lent(f, st);
+        }
+        st.exact = false;
+        return st;
+    }
+
+    fn changed(V v, Change c, int from) -> V {
+        if from < c.path.len() {
+            return match v {
+                V::Thing(o) => self
+                    .v
+                    .with_part(
+                        o,
+                        c.path[from].show(),
+                        self.changed(self.known_part(o, c.path[from]), c, from + 1),
+                    ),
+                default => V::Gone,
+            };
+        }
+        if c.inner {
+            return match v {
+                V::Row(r) => self.v.row(self.v.rows[r].len, self.v.rows[r].of, true),
+                default => V::Gone,
+            };
+        }
+        return self.v.any(c.ty, "");
+    }
+
+    /// Runs the statements `from..to`.
+    fn run(Frame f, Vec<int> stmts, int from, int to, State before) -> Option<State> {
+        let st = before;
+        for i in from..to {
+            let (_, next) = self.exec(f, stmts[i], st)?;
+            st = next;
+        }
+        return Option::Some(st);
+    }
+
+    /// Runs the checks of a turn as what is known.
+    fn known(Frame f, Vec<int> stmts, int head, State st) -> Option<State> {
+        self.quiet += 1;
+        let out = self.run(f, stmts, 0, head, st);
+        self.quiet -= 1;
+        return out;
+    }
+
+    /// The states behind one turn whose checks have run: those that go on with the next,
+    /// and those that leave.
+    fn turn(Frame f, Vec<int> stmts, int head, State st) -> Turns {
+        self.turns.push(new Turns(Vec::new(), Vec::new()));
+        let end = self.run(f, stmts, head, stmts.len(), st);
+        let out = self.turns.pop() ?? new Turns(Vec::new(), Vec::new());
+        if let Option::Some(s) = end {
+            out.next.push(s);
+        }
+        return out;
+    }
+
+    fn loop_(Frame f, int body, State st) -> Option<(V, State)> {
+        let stmts = statements(f.body, body);
+        let head = head_of(f.body, stmts);
+        let _ = self.run(f, stmts, 0, head, st);
+        let any = self.cut(f, self.changes(f, body), st);
+        let out: Option<(V, State)> = Option::None;
+        if let Option::Some(s) = self.known(f, stmts, head, any) {
+            let ways = self.turn(f, stmts, head, s);
+            for next in ways.next {
+                let _ = self.run(f, stmts, 0, head, next);
+            }
+            for b in ways.breaks {
+                out = self.join(out, Option::Some((V::Unit, b)));
+            }
+        }
+        return out;
+    }
+
+    /// What `over` has for a `for` to go over.
+    fn items(Frame f, int over, bool changes, State st) -> Option<(Items, State)> {
+        if let Kind::Range(a, b, last) = f.body.exprs[over].kind {
+            let (x, next) = self.exec(f, a, st)?;
+            let (y, end) = self.exec(f, b, next)?;
+            return Option::Some(
+                (
+                    match x {
+                        V::Num(lo) => match y {
+                            V::Num(hi) => Items::Range(lo, hi, last),
+                            default => Items::Unknown,
+                        },
+                        default => Items::Unknown,
+                    },
+                    end,
+                ),
+            );
+        }
+        let (v, next) = self.exec(f, over, st)?;
+        return Option::Some(
+            (
+                match v {
+                    V::Row(r) => if changes {
+                        Items::Unknown
+                    } else {
+                        Items::Row(r)
+                    },
+                    default => Items::Unknown,
+                },
+                next,
+            ),
+        );
+    }
+
+    fn for_(Frame f, int at, Pat pat, int over, int body, State before) -> Option<(V, State)> {
+        let st = before;
+        let c = self.changes(f, body);
+        let root = root_of(f.body, over);
+        let moves = lent_by(f.body, at).is_some();
+        for x in c.all {
+            moves = moves || root >= 0 && x.local == root;
+        }
+        if root >= 0 && c.loose && f.loose[root] {
+            moves = true;
+        }
+        let (items, first) = self.items(f, over, moves, st)?;
+        st = first;
+        if lent_by(f.body, at).is_some() {
+            c = self.change(f, over, c);
+            c.loose = true;
+        }
+        let of = match self.ty(f, over) {
+            Ty::Range(e) => e,
+            Ty::RangeInclusive(e) => e,
+            Ty::Vec(e) => e,
+            Ty::Array(e, _) => e,
+            Ty::String => Ty::Byte,
+            default => Ty::Unknown,
+        };
+        let stmts = statements(f.body, body);
+        let head = head_of(f.body, stmts);
+        let (lo, hi, closed) = match items {
+            Items::Range(lo, hi, closed) => (lo, hi, closed),
+            Items::Row(r) => (ZERO, self.v.rows[r].len, false),
+            Items::Unknown => ("", "", false),
+        };
+        // The first turn, where there is one.
+        let out: Option<(V, State)> = Option::None;
+        let over_now = "";
+        if lo == "" {
+            // Whether there are more turns is anyone's guess, and only one of both is so.
+            over_now = self.v.terms.any("Bool", "");
+            out = Option::Some((V::Unit, self.assume(st, over_now)));
+            let (_, s) = self.unknown(of, st);
+            let _ = self.run(f, stmts, 0, head, self.bound(f, pat, of, s));
+        } else {
+            let more = self.more(lo, hi, closed);
+            let none = self.assume(st, self.v.terms.not(more));
+            if none.guard != "false" {
+                out = Option::Some((V::Unit, none));
+            }
+            let s = self.item(f, pat, items, lo, of, self.assume(st, more));
+            if s.guard != "false" {
+                let _ = self.run(f, stmts, 0, head, s);
+            }
+        }
+        // Any turn.
+        let any = self.cut(f, c, st);
+        let i = "";
+        if lo == "" {
+            any = self.bound(f, pat, of, self.assume(any, self.v.terms.not(over_now)));
+        } else {
+            i = self.v.terms.any(WORD, "");
+            any = self.assume(any, self.v.terms.name("Bool", "(bvsle " + lo + " " + i + ")"));
+            any = self.item(f, pat, items, i, of, self.assume(any, self.more(i, hi, closed)));
+        }
+        if let Option::Some(s) = self.known(f, stmts, head, any) {
+            let ways = self.turn(f, stmts, head, s);
+            for next in ways.next {
+                if lo == "" {
+                    out = self.join(out, Option::Some((V::Unit, next)));
+                    let _ = self.run(f, stmts, 0, head, self.bound(f, pat, of, next));
+                    continue;
+                }
+                let j = self.v.terms.name(WORD, "(bvadd " + i + " " + ONE + ")");
+                // `i + 1` may be too large where the last one is among them.
+                let more = if closed {
+                    self.v.terms.less(i, hi)
+                } else {
+                    self.v.terms.less(j, hi)
+                };
+                let again = self.item(f, pat, items, j, of, self.assume(next, more));
+                let _ = self.run(f, stmts, 0, head, again);
+                out = self.join(
+                    out,
+                    Option::Some((V::Unit, self.assume(next, self.v.terms.not(more)))),
+                );
+            }
+            for b in ways.breaks {
+                out = self.join(out, Option::Some((V::Unit, b)));
+            }
+        }
+        return out;
+    }
+
+    fn more(string i, string hi, bool closed) -> string {
+        return if closed {
+            self.v.terms.name("Bool", "(bvsle " + i + " " + hi + ")")
+        } else {
+            self.v.terms.less(i, hi)
+        };
+    }
+
+    /// With the item `i` in the names of `pat`.
+    fn item(Frame f, Pat pat, Items items, string i, Ty of, State before) -> State {
+        let st = before;
+        let v = match items {
+            Items::Row(r) => {
+                let (v, unsure) = self.v.item(r, i);
+                st.exact = st.exact && !unsure;
+                v
+            },
+            default => V::Num(i),
+        };
+        let (_, next) = self.takes(f, pat, v, of, st);
+        return next;
+    }
+
+    /// With anything in the names of `pat`.
+    fn bound(Frame f, Pat pat, Ty of, State st) -> State {
+        let (v, next) = self.unknown(of, st);
+        next.exact = false;
+        let (_, last) = self.takes(f, pat, v, of, next);
+        return last;
+    }
+}
+
+/// Field `i` of object `o` as one number.
+fn key_of(int o, int i) -> int {
+    return o * FIELDS + i;
+}
+
+/// Whether the place is in a static.
+fn is_static(Body b, int at) -> bool {
+    return match b.exprs[at].kind {
+        Kind::Static(_, _) => true,
+        Kind::Field(x, _) => is_static(b, x),
+        Kind::Index(x, _) => is_static(b, x),
+        Kind::Pack(x) => is_static(b, x),
+        default => false,
+    };
+}
+
+/// The local that a place is in, or -1.
+fn local_of(Spot s) -> int {
+    return match s {
+        Spot::Local(l) => l,
+        Spot::Part(of, _) => local_of(of),
+        Spot::At(of, _) => local_of(of),
+        default => -1,
+    };
+}
+
+fn statements(Body b, int at) -> Vec<int> {
+    return match b.exprs[at].kind {
+        Kind::Block(stmts, tail) => {
+            let all = stmts;
+            if let Option::Some(x) = tail {
+                all.push(x);
+            }
+            all
+        },
+        default => [at],
+    };
+}
+
+/// Nothing is known of what `pat` binds.
+fn forget_bound(Pat pat, State before) -> State {
+    let st = before;
+    match pat {
+        Pat::Bind(l) => {
+            st.env[l] = V::Gone;
+        },
+        Pat::Case(_, pats) => {
+            for p in pats {
+                st = forget_bound(p, st);
+            }
+        },
+        Pat::Fields(pats) => {
+            for p in pats {
+                // `p[1]` in place of `q` is too much for the Rust compiler (coil-lang#3955).
+                let (_, q) = p;
+                st = forget_bound(q, st);
+            }
+        },
+        default => {},
+    }
+    return st;
+}
+
+/// Whether `x op y` is what it is without an end to the numbers, as `more` bits show.
+fn fits(string op, int more, string x, string y) -> string {
+    let wide = "(_ sign_extend " + more.show() + ")";
+    return "(= (" + op + " (" + wide + " " + x + ") (" + wide + " " + y + ")) (" + wide + " (" + op +
+           " " + x + " " + y + ")))";
+}
+
+/// Whether `x / y` is a number.
+fn divides(string x, string y) -> string {
+    return "(and (not (= " + y + " " + ZERO + ")) (not (and (= " + x + " #x8000000000000000) (= " +
+           y + " #xffffffffffffffff))))";
+}

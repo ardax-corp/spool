@@ -12,3 +12,4 @@ out.hyc
 /tools/.coil-lang
 # Results for the docs of coil-lang that are fetched.
 /tools/lsp/.comptime/
+/tools/verify/.comptime/

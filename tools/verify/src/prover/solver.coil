@@ -1,0 +1,155 @@
+// Asking a solver that reads SMT-LIB: z3, or one that takes the same words.
+use io::close;
+use io::sync::write_all;
+use process::{Child, Command, ProcessError, Stdio};
+use string::to_bytes;
+use text::{Searchable, Text};
+
+enum Answer {
+    /// It holds for no input, so the clause is never broken.
+    No,
+    /// It holds for this one: each word that was asked for and its value.
+    Yes(Vec<(string, string)>),
+    /// It had no time left, or gave up.
+    Unknown(string),
+}
+
+/// A question that the solver works on.
+enum Asked {
+    Runs(Child),
+    Failed(string),
+}
+
+class Solver {
+    pub program: string,
+    /// The seconds for one question.
+    pub seconds: int,
+}
+
+/// Stands between the answers to two questions.
+const NEXT: string = "-- next --";
+
+impl Solver {
+    /// Why it cannot be run, or none.
+    pub fn refusal() -> Option<string> {
+        let c = Command::new(self.program);
+        c.arg("--version");
+        return match c.output() {
+            Result::Ok(_) => Option::None,
+            Result::Err(e) => Option::Some(self.cannot(e)),
+        };
+    }
+
+    fn cannot(ProcessError e) -> string {
+        return "cannot run `" + self.program + "`: " + e.show();
+    }
+
+    /// Starts on these questions, which `answers` waits for.
+    pub fn ask(Vec<string> questions) -> Asked {
+        let c = Command::new(self.program);
+        c.arg("-in");
+        c.arg("-smt2");
+        c.stdin(Stdio::Pipe);
+        c.stdout(Stdio::Pipe);
+        c.stderr(Stdio::Pipe);
+        let child = match c.spawn() {
+            Result::Ok(x) => x,
+            Result::Err(e) => {
+                return Asked::Failed(self.cannot(e));
+            },
+        };
+        let text = "";
+        for q in questions {
+            if text != "" {
+                text += "(echo \"" + NEXT + "\")\n(reset)\n";
+            }
+            text += "(set-option :timeout " + (self.seconds * 1000).show() + ")\n" + q;
+        }
+        if let Option::Some(pipe) = child.stdin() {
+            // It may end before it has read all.
+            let _ = write_all(pipe, to_bytes(text));
+            let _ = close(pipe);
+        }
+        return Asked::Runs(child);
+    }
+
+    /// The answer to each question.
+    pub fn answers(Asked asked, int count) -> Vec<Answer> {
+        let out: Vec<Answer> = Vec::new();
+        match asked {
+            Asked::Runs(child) => {
+                match child.output() {
+                    Result::Ok(x) => {
+                        for part in x.stdout.split(NEXT) {
+                            out.push(answer(part));
+                        }
+                    },
+                    Result::Err(e) => {
+                        out.push(Answer::Unknown(e.show()));
+                    },
+                }
+            },
+            Asked::Failed(why) => {
+                out.push(Answer::Unknown(why));
+            },
+        }
+        while out.len() < count {
+            out.push(Answer::Unknown("no answer"));
+        }
+        return out;
+    }
+}
+
+/// What the solver said.
+fn answer(string said) -> Answer {
+    let text = said.trim();
+    if text.starts_with("unsat") {
+        return Answer::No;
+    }
+    if text.starts_with("sat") {
+        return Answer::Yes(model(text.slice(3, text.len()).unwrap_or("")));
+    }
+    if text == "" {
+        return Answer::Unknown("no answer");
+    }
+    let first = text.split("\n")[0];
+    return Answer::Unknown(first.replace_all("(", "").replace_all(")", ""));
+}
+
+/// `((p_x #x…) (p_b true))`: the names and their values.
+fn model(string text) -> Vec<(string, string)> {
+    let words: Vec<string> = Vec::new();
+    let all = text.replace_all("(", " ( ").replace_all(")", " ) ").replace_all("\n", " ");
+    for w in all.split(" ") {
+        if w != "" {
+            words.push(w);
+        }
+    }
+    let out: Vec<(string, string)> = Vec::new();
+    for i in 1..words.len() {
+        if i + 2 < words.len() && words[i - 1] == "(" && words[i] != "(" && words[i + 2] == ")" {
+            out.push((words[i], words[i + 1]));
+        }
+    }
+    return out;
+}
+
+/// A word of a model as Coil writes it: `#xffffffffffffffff` is `-1`.
+fn in_coil(string word) -> string {
+    if !word.starts_with("#x") {
+        return word;
+    }
+    let n = 0;
+    for i in 2..word.len() {
+        let c = word[i] as int;
+        let d = if c >= 97 {
+            c - 87
+        } else if c >= 65 {
+            c - 55
+        } else {
+            c - 48
+        };
+        n = (n << 4) | d;
+    }
+    return n.show();
+}
