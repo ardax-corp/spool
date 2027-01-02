@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Fetch the packages of coil-lang that the tools written in Coil (tools/fmt)
-# read Coil with, into tools/.coil-lang, which their coil.toml has as a module
+# Fetch the packages of coil-lang that the tools written in Coil (tools/fmt and
+# tools/doc) read Coil with, into tools/.coil-lang, which their coil.toml has as a module
 # root. They are in coil-lang's self-hosted/, at the revision below.
 #
 #   scripts/fetch_syntax.sh [--sources]
