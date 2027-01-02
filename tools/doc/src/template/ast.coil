@@ -1,0 +1,139 @@
+// The syntax tree of a template.
+
+class Expr {
+    pub line: int,
+    pub kind: ExprKind,
+}
+
+enum BinOp {
+    Eq,
+    Ne,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    In,
+    NotIn,
+    Add,
+    Sub,
+    Concat,
+    Mul,
+    Div,
+    FloorDiv,
+    Rem,
+    Pow,
+}
+
+enum ExprKind {
+    None,
+    Bool(bool),
+    Int(int),
+    Float(float),
+    Str(string),
+    Var(string),
+    List(Vec<Expr>),
+    Dict(Vec<Entry>),
+    Not(Expr),
+    Neg(Expr),
+    And(Expr, Expr),
+    Or(Expr, Expr),
+    Binary(BinOp, Expr, Expr),
+    /// `a < b < c`
+    Compare(Expr, Vec<Step>),
+    /// `then if test else other`
+    If(Expr, Expr, Option<Expr>),
+    /// No operand in a `filter` block or behind a block `set`: the filter
+    /// takes the text of the block.
+    Filter(string, Option<Expr>, Vec<Arg>),
+    Test(string, Expr, Vec<Arg>),
+    Attr(Expr, string),
+    Item(Expr, Expr),
+    Slice(Expr, Option<Expr>, Option<Expr>, Option<Expr>),
+    Call(Expr, Vec<Arg>),
+}
+
+class Entry {
+    pub key: Expr,
+    pub value: Expr,
+}
+
+/// One comparison of a chain.
+class Step {
+    pub op: BinOp,
+    pub right: Expr,
+}
+
+enum Arg {
+    Pos(Expr),
+    Named(string, Expr),
+    Splat(Expr),
+    NamedSplat(Expr),
+}
+
+class Stmt {
+    pub line: int,
+    pub kind: StmtKind,
+}
+
+enum StmtKind {
+    Text(string),
+    Emit(Expr),
+    For(ForLoop),
+    If(Expr, Vec<Stmt>, Vec<Stmt>),
+    With(Vec<Assign>, Vec<Stmt>),
+    Set(Assign),
+    /// `{% set target | filter %}…{% endset %}`
+    SetBlock(Expr, Option<Expr>, Vec<Stmt>),
+    AutoEscape(Expr, Vec<Stmt>),
+    FilterBlock(Expr, Vec<Stmt>),
+    Block(Block),
+    Extends(Expr),
+    /// The name or a list of names, and whether a missing file is fine.
+    Include(Expr, bool),
+    /// The file and the name for it.
+    Import(Expr, Expr),
+    FromImport(Expr, Vec<Assign>),
+    Macro(MacroDecl),
+    /// The call and the block as the macro `caller`.
+    CallBlock(Expr, MacroDecl),
+    Do(Expr),
+    Break,
+    Continue,
+}
+
+/// A target (a name, `ns.name` or a list of targets) and what goes there.
+class Assign {
+    pub target: Expr,
+    pub value: Expr,
+}
+
+class ForLoop {
+    pub target: Expr,
+    pub iter: Expr,
+    pub filter: Option<Expr>,
+    pub recursive: bool,
+    pub body: Vec<Stmt>,
+    pub otherwise: Vec<Stmt>,
+}
+
+class Block {
+    pub name: string,
+    pub file: string,
+    pub required: bool,
+    pub body: Vec<Stmt>,
+}
+
+class MacroDecl {
+    pub name: string,
+    pub params: Vec<string>,
+    /// Defaults of the last parameters.
+    pub defaults: Vec<Expr>,
+    pub body: Vec<Stmt>,
+}
+
+/// A parsed file.
+class Template {
+    pub name: string,
+    pub body: Vec<Stmt>,
+    pub blocks: Vec<Block>,
+}

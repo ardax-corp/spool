@@ -1,0 +1,28 @@
+[package]
+name = "coil-doc"
+version = "0.2.0"
+
+# The second root is coil-lang's parser, which scripts/fetch_syntax.sh gets.
+[module]
+roots = ["./src", "../.coil-lang/self-hosted/syntax/src"]
+
+[entry]
+file = "main.coil"
+
+[permissions]
+read = true
+write = true
+exec = true
+env = true
+
+[env]
+allow_exit = true
+
+# The built-in themes go into the program.
+[comptime]
+read = ["themes"]
+
+[dependencies]
+stdlib = { git = "https://github.com/ardax-corp/coil-stdlib.git", rev = "597d093c9d316048b9e3587e828ef391006555b1" }
+toml = { git = "https://github.com/ardax-corp/coil-toml.git", rev = "ab540479e25b092e5b90ae66a174946e6c7836c4" }
+json = { git = "https://github.com/ardax-corp/coil-json.git", rev = "08aaef4ced0cbc74105e1ec6a371a670e95cb56c" }

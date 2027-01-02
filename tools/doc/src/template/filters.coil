@@ -1,0 +1,1157 @@
+// The filters and tests every template has. Those that call other filters
+// or tests are in the engine.
+use conv::{int_to_hex, parse_float, parse_int};
+use template::fault::{Fault, fault, invalid};
+use texts::{cut, escape_html, is_digit, is_word, lines_of, split_at_all, split_words, swap, tail};
+use template::value::{Args, Object, Value, json_pretty, json_text, texts};
+use text::{Searchable, Text};
+
+/// The names, each between spaces.
+const FILTERS: string = " abs attr batch bool capitalize chain count d default dictsort e escape first float format " + "groupby indent int items join last length lines list lower max min pprint replace reverse round " + "safe slice sort split string sum title tojson trim unique upper urlencode zip map select reject " +
+                        "selectattr rejectattr ";
+
+const TESTS: string = " undefined defined none safe escaped boolean odd even divisibleby number integer int float " + "string sequence iterable mapping startingwith endingwith lower upper sameas eq equalto == ne != " +
+                      "lt lessthan < le <= gt greaterthan > ge >= in true false filter test ";
+
+fn is_filter(string name) -> bool {
+    return FILTERS.contains(" " + name + " ");
+}
+
+fn is_test(string name) -> bool {
+    return TESTS.contains(" " + name + " ");
+}
+
+/// The text an argument has to be.
+fn want_text(Option<Value> v) -> Result<string, Fault> {
+    return match v {
+        Option::None => raise fault("missing argument"),
+        Option::Some(x) => match x {
+            Value::Undefined => raise invalid("value is not a string"),
+            Value::None => raise invalid("value is not a string"),
+            default => x.show(),
+        },
+    };
+}
+
+fn want_int(Option<Value> v) -> Result<int, Fault> {
+    return match v {
+        Option::None => raise fault("missing argument"),
+        Option::Some(x) => match x.whole() {
+            Option::Some(n) => n,
+            Option::None => raise invalid("cannot convert " + x.kind() + " to an integer"),
+        },
+    };
+}
+
+fn flag(Args a, string name) -> bool {
+    return a.named.get(name).unwrap_or(Value::Undefined).truthy();
+}
+
+/// The text with the safety of `like`.
+fn same_safety(Value like, string s) -> Value {
+    return if like.is_safe() {
+        Value::Safe(s)
+    } else {
+        Value::Str(s)
+    };
+}
+
+/// The text of a value as it goes into the output.
+fn written(Value v, bool escape) -> string {
+    return if escape && !v.is_safe() {
+        escape_html(v.show())
+    } else {
+        v.show()
+    };
+}
+
+fn order_values(Value a, Value b, bool fold) -> int {
+    if fold {
+        if let Option::Some(x) = a.text() {
+            if let Option::Some(y) = b.text() {
+                return Value::Str(x.to_lower()).compare(Value::Str(y.to_lower()));
+            }
+        }
+    }
+    return a.compare(b);
+}
+
+/// `items` in the order of `keys`; equal ones stay as they are.
+fn sorted_by(Vec<Value> items, Vec<Value> keys, bool fold, bool reverse) -> Vec<Value> {
+    let order: Vec<int> = Vec::new();
+    for i in 0..items.len() {
+        order.push(i);
+    }
+    let width = 1;
+    while width < order.len() {
+        let merged: Vec<int> = Vec::new();
+        let lo = 0;
+        while lo < order.len() {
+            let mid = smaller(lo + width, order.len());
+            let hi = smaller(lo + 2 * width, order.len());
+            let i = lo;
+            let j = mid;
+            while i < mid || j < hi {
+                let left = j >= hi;
+                if !left && i < mid {
+                    let c = order_values(keys[order[i]], keys[order[j]], fold);
+                    left = if reverse {
+                        c >= 0
+                    } else {
+                        c <= 0
+                    };
+                }
+                if left {
+                    merged.push(order[i]);
+                    i += 1;
+                } else {
+                    merged.push(order[j]);
+                    j += 1;
+                }
+            }
+            lo = hi;
+        }
+        order = merged;
+        width *= 2;
+    }
+    let out: Vec<Value> = Vec::new();
+    for i in order {
+        out.push(items[i]);
+    }
+    return out;
+}
+
+fn smaller(int a, int b) -> int {
+    return if a < b {
+        a
+    } else {
+        b
+    };
+}
+
+/// What `path` leads to in each item.
+fn each_path(Vec<Value> items, string path, Value fallback) -> Vec<Value> {
+    let out: Vec<Value> = Vec::new();
+    for v in items {
+        let x = v.path(path).unwrap_or(Value::Undefined);
+        out.push(
+            if x.is_undefined() {
+                fallback
+            } else {
+                x
+            },
+        );
+    }
+    return out;
+}
+
+/// The built-in filter `name`, or none if there is no such filter.
+fn builtin_filter(string name, Args a, bool escape) -> Result<Option<Value>, Fault> {
+    if a.pos.len() == 0 {
+        raise fault("missing argument");
+    }
+    let v = a.pos[0];
+    let out = if name == "safe" {
+        Value::Safe(v.show())
+    } else if name == "escape" || name == "e" {
+        Value::Safe(written(v, true))
+    } else if name == "default" || name == "d" {
+        let missing = v.is_undefined() ||
+                      (a.at(2, "boolean").unwrap_or(Value::Undefined).truthy() && !v.truthy());
+        if missing {
+            a.at(1, "default_value").unwrap_or(Value::Str(""))
+        } else {
+            v
+        }
+    } else if name == "length" || name == "count" {
+        Value::Int(length(v)?)
+    } else if name == "join" {
+        join(v, a.at(1, "d"), escape)?
+    } else if name == "lower" {
+        same_safety(v, (want_text(Option::Some(v))?).to_lower())
+    } else if name == "upper" {
+        same_safety(v, (want_text(Option::Some(v))?).to_upper())
+    } else if name == "title" {
+        Value::Str(title(want_text(Option::Some(v))?))
+    } else if name == "capitalize" {
+        let s = want_text(Option::Some(v))?;
+        let first = s.char_at(0).unwrap_or("");
+        same_safety(v, first.to_upper() + tail(s, first.len()).to_lower())
+    } else if name == "replace" {
+        replace(v, want_text(a.at(1, "old"))?, a.at(2, "new"), a, escape)?
+    } else if name == "trim" {
+        trim(v, a.at(1, "chars"))?
+    } else if name == "split" {
+        split(v, a.at(1, "split"), a.at(2, "maxsplits"))?
+    } else if name == "lines" {
+        texts(lines_of(want_text(Option::Some(v))?))
+    } else if name == "items" {
+        pairs(v)?
+    } else if name == "dictsort" {
+        dictsort(v, a)?
+    } else if name == "reverse" {
+        reverse(v)?
+    } else if name == "first" {
+        ends(v, true)?
+    } else if name == "last" {
+        ends(v, false)?
+    } else if name == "list" {
+        Value::List(v.iterate()?)
+    } else if name == "string" {
+        match v.text() {
+            Option::Some(_) => v,
+            Option::None => Value::Str(v.show()),
+        }
+    } else if name == "bool" {
+        Value::Bool(v.truthy())
+    } else if name == "int" {
+        to_int(v)?
+    } else if name == "float" {
+        to_float(v)?
+    } else if name == "abs" {
+        match v {
+            Value::Int(n) => Value::Int(
+                if n < 0 {
+                    -n
+                } else {
+                    n
+                },
+            ),
+            Value::Float(x) => Value::Float(
+                if x < 0.0 {
+                    -x
+                } else {
+                    x
+                },
+            ),
+            default => raise invalid("cannot get absolute value"),
+        }
+    } else if name == "round" {
+        round(v, a.at(1, "precision"))?
+    } else if name == "sort" {
+        sort(v, a)?
+    } else if name == "min" || name == "max" {
+        let list = v.iterate()?;
+        let best = Value::Undefined;
+        for x in list {
+            let c = x.compare(best);
+            if best.is_undefined() || (name == "min" && c < 0) || (name == "max" && c >= 0) {
+                best = x;
+            }
+        }
+        best
+    } else if name == "sum" {
+        sum(v)?
+    } else if name == "attr" {
+        v.item(a.at(1, "name").unwrap_or(Value::Undefined))
+    } else if name == "unique" {
+        unique(v, a)?
+    } else if name == "groupby" {
+        groupby(v, a)?
+    } else if name == "batch" {
+        batch(v, want_int(a.at(1, "count"))?, a.at(2, "fill_with"))?
+    } else if name == "slice" {
+        slices(v, want_int(a.at(1, "count"))?, a.at(2, "fill_with"))?
+    } else if name == "indent" {
+        indent(v, a)?
+    } else if name == "tojson" {
+        to_json(v, a.at(1, "indent"))?
+    } else if name == "urlencode" {
+        urlencode(v)
+    } else if name == "chain" {
+        chain(a)?
+    } else if name == "zip" {
+        zip(a)?
+    } else if name == "pprint" {
+        Value::Str(pretty(v, ""))
+    } else if name == "format" {
+        printf(v, a, escape)?
+    } else {
+        return Option::None;
+    };
+    return Option::Some(out);
+}
+
+fn length(Value v) -> Result<int, Fault> {
+    if let Option::Some(s) = v.text() {
+        return s.char_len();
+    }
+    return match v {
+        Value::List(l) => l.len(),
+        default => match v.object() {
+            Option::Some(o) => o.len(),
+            Option::None => raise invalid("cannot calculate length of value of type " + v.kind()),
+        },
+    };
+}
+
+fn join(Value v, Option<Value> by, bool escape) -> Result<Value, Fault> {
+    let items = match v.iterate() {
+        Result::Ok(l) => l,
+        Result::Err(e) => raise e.because(
+            "invalid operation: cannot join value of type " + v.kind(),
+        ),
+    };
+    let sep = by.unwrap_or(Value::Str(""));
+    let safe = escape && sep.is_safe();
+    for x in items {
+        safe = safe || (escape && x.is_safe());
+    }
+    let out = "";
+    for i in 0..items.len() {
+        if i > 0 {
+            out += written(sep, safe);
+        }
+        out += written(items[i], safe);
+    }
+    return if safe {
+        Value::Safe(out)
+    } else {
+        Value::Str(out)
+    };
+}
+
+fn title(string s) -> string {
+    let out = "";
+    let start = true;
+    for c in s.chars() {
+        let b = c[0];
+        if b < 128 && !is_word(b) || b == 95 {
+            out += c;
+            start = true;
+        } else if start {
+            out += c.to_upper();
+            start = false;
+        } else {
+            out += c.to_lower();
+        }
+    }
+    return out;
+}
+
+fn replace(
+    Value v,
+    string old,
+    Option<Value> new_text,
+    Args a,
+    bool escape,
+) -> Result<Value, Fault> {
+    let with = new_text.unwrap_or(Value::Str(""));
+    let from = a.pos[1];
+    if old == "" {
+        raise invalid("cannot replace an empty string");
+    }
+    if escape && (v.is_safe() || from.is_safe() || with.is_safe()) {
+        return Value::Safe(swap(written(v, true), old, written(with, true)));
+    }
+    return Value::Str(swap(want_text(Option::Some(v))?, old, want_text(Option::Some(with))?));
+}
+
+fn trim(Value v, Option<Value> chars) -> Result<Value, Fault> {
+    let s = want_text(Option::Some(v))?;
+    let given = match chars {
+        Option::Some(c) => c.text(),
+        Option::None => Option::None,
+    };
+    if let Option::Some(set) = given {
+        let all = s.chars();
+        let lo = 0;
+        let hi = all.len();
+        while lo < hi && set.contains(all[lo]) {
+            lo += 1;
+        }
+        while hi > lo && set.contains(all[hi - 1]) {
+            hi -= 1;
+        }
+        let out = "";
+        for i in lo..hi {
+            out += all[i];
+        }
+        return same_safety(v, out);
+    }
+    return same_safety(v, s.trim());
+}
+
+fn split(Value v, Option<Value> by, Option<Value> most) -> Result<Value, Fault> {
+    let s = want_text(Option::Some(v))?;
+    let sep = by.unwrap_or(Value::None).text();
+    let parts = match sep {
+        Option::Some(t) => if t == "" {
+            raise invalid("cannot split by an empty string");
+        } else {
+            split_at_all(s, t)
+        },
+        Option::None => split_words(s),
+    };
+    let limit = most.unwrap_or(Value::None).whole().unwrap_or(-1);
+    if limit >= 0 && parts.len() > limit + 1 {
+        // What is behind the last cut stays in one piece.
+        let at = 0;
+        let kept: Vec<string> = Vec::new();
+        for i in 0..limit {
+            kept.push(parts[i]);
+            at = text::find_at(s, parts[i], at) + parts[i].len();
+            at += sep.unwrap_or("").len();
+        }
+        let rest = tail(s, at);
+        kept.push(
+            if sep.is_some() {
+                rest
+            } else {
+                rest.trim_start()
+            },
+        );
+        parts = kept;
+    }
+    let out: Vec<Value> = Vec::new();
+    for p in parts {
+        out.push(same_safety(v, p));
+    }
+    return Value::List(out);
+}
+
+fn pairs(Value v) -> Result<Value, Fault> {
+    return match v.object() {
+        Option::Some(o) => {
+            let out: Vec<Value> = Vec::new();
+            for i in o.sorted() {
+                out.push(Value::List([Value::Str(o.name_at(i)), o.value_at(i)]));
+            }
+            Value::List(out)
+        },
+        Option::None => raise invalid("cannot convert value into pairs"),
+    };
+}
+
+fn dictsort(Value v, Args a) -> Result<Value, Fault> {
+    let list = match pairs(v) {
+        Result::Ok(p) => p.iterate()?,
+        Result::Err(_) => raise invalid("cannot convert value into pair list"),
+    };
+    let by = a.named.get("by").unwrap_or(Value::Undefined).show();
+    let at = if by == "value" {
+        1
+    } else {
+        0
+    };
+    let keys: Vec<Value> = Vec::new();
+    for p in list {
+        keys.push(p.item(Value::Int(at)));
+    }
+    return Value::List(sorted_by(list, keys, !flag(a, "case_sensitive"), flag(a, "reverse")));
+}
+
+fn reverse(Value v) -> Result<Value, Fault> {
+    if let Option::Some(s) = v.text() {
+        let out = "";
+        let all = s.chars();
+        for i in 0..all.len() {
+            out += all[all.len() - 1 - i];
+        }
+        return same_safety(v, out);
+    }
+    if v.is_undefined() {
+        return v;
+    }
+    let all = v.iterate()?;
+    let out: Vec<Value> = Vec::new();
+    for i in 0..all.len() {
+        out.push(all[all.len() - 1 - i]);
+    }
+    return Value::List(out);
+}
+
+fn ends(Value v, bool first) -> Result<Value, Fault> {
+    let word = if first {
+        "first"
+    } else {
+        "last"
+    };
+    let wrong = match v {
+        Value::Undefined => true,
+        Value::None => true,
+        Value::Map(_) => !first,
+        default => false,
+    };
+    if wrong {
+        raise invalid("cannot get " + word + " item from value");
+    }
+    let all = match v.iterate() {
+        Result::Ok(l) => l,
+        Result::Err(_) => raise invalid("cannot get " + word + " item from value"),
+    };
+    if all.len() == 0 {
+        return Value::Undefined;
+    }
+    return if first {
+        all[0]
+    } else {
+        all[all.len() - 1]
+    };
+}
+
+fn to_int(Value v) -> Result<Value, Fault> {
+    if let Option::Some(s) = v.text() {
+        if let Result::Ok(n) = parse_int(s) {
+            return Value::Int(n);
+        }
+        return match parse_float(s) {
+            Result::Ok(x) => Value::Int(x as int),
+            Result::Err(_) => raise invalid("invalid float literal"),
+        };
+    }
+    return match v {
+        Value::Undefined => Value::Int(0),
+        Value::None => Value::Int(0),
+        default => match v.number() {
+            Option::Some(x) => match v {
+                Value::Int(n) => v,
+                default => Value::Int(x as int),
+            },
+            Option::None => raise invalid("cannot convert " + v.kind() + " to integer"),
+        },
+    };
+}
+
+fn to_float(Value v) -> Result<Value, Fault> {
+    if let Option::Some(s) = v.text() {
+        return match parse_float(s) {
+            Result::Ok(x) => Value::Float(x),
+            Result::Err(_) => raise invalid("invalid float literal"),
+        };
+    }
+    return match v {
+        Value::Undefined => Value::Float(0.0),
+        Value::None => Value::Float(0.0),
+        default => match v.number() {
+            Option::Some(x) => Value::Float(x),
+            Option::None => raise invalid("cannot convert " + v.kind() + " to float"),
+        },
+    };
+}
+
+/// To the nearest whole number, halves away from zero.
+fn nearest(float x) -> float {
+    return if x < 0.0 {
+        ((x - 0.5) as int) as float
+    } else {
+        ((x + 0.5) as int) as float
+    };
+}
+
+fn round(Value v, Option<Value> precision) -> Result<Value, Fault> {
+    return match v {
+        Value::Int(_) => v,
+        Value::Float(x) => {
+            let scale = 10.0 ** (precision.unwrap_or(Value::Int(0)).whole().unwrap_or(0) as float);
+            Value::Float(nearest(x * scale) / scale)
+        },
+        default => raise invalid("cannot round value (" + v.kind() + ")"),
+    };
+}
+
+fn sort(Value v, Args a) -> Result<Value, Fault> {
+    let items = match v.iterate() {
+        Result::Ok(l) => l,
+        Result::Err(e) => raise e.because("invalid operation: cannot convert value to list"),
+    };
+    let keys = items;
+    if let Option::Some(by) = a.named.get("attribute") {
+        let paths = split_at_all(by.show(), ",");
+        if paths.len() == 1 {
+            keys = each_path(items, paths[0].trim(), Value::Undefined);
+        } else {
+            keys = Vec::new();
+            for x in items {
+                let key: Vec<Value> = Vec::new();
+                for p in paths {
+                    key.push(x.path(p.trim()).unwrap_or(Value::Undefined));
+                }
+                keys.push(Value::List(key));
+            }
+        }
+    }
+    return Value::List(sorted_by(items, keys, !flag(a, "case_sensitive"), flag(a, "reverse")));
+}
+
+fn sum(Value v) -> Result<Value, Fault> {
+    let whole = 0;
+    let total = 0.0;
+    let is_float = false;
+    for x in v.iterate()? {
+        match x {
+            Value::Undefined => (),
+            Value::Int(n) => {
+                whole += n;
+                total += n as float;
+            },
+            Value::Float(f) => {
+                is_float = true;
+                total += f;
+            },
+            default => raise invalid("can only sum numbers, got " + x.kind()),
+        }
+    }
+    return if is_float {
+        Value::Float(total)
+    } else {
+        Value::Int(whole)
+    };
+}
+
+fn unique(Value v, Args a) -> Result<Value, Fault> {
+    let items = v.iterate()?;
+    let keys = items;
+    if let Option::Some(by) = a.named.get("attribute") {
+        keys = each_path(items, by.show(), Value::Undefined);
+    }
+    let fold = !flag(a, "case_sensitive");
+    let seen: Vec<Value> = Vec::new();
+    let out: Vec<Value> = Vec::new();
+    for i in 0..items.len() {
+        let known = false;
+        for s in seen {
+            known = known || order_values(s, keys[i], fold) == 0;
+        }
+        if !known {
+            seen.push(keys[i]);
+            out.push(items[i]);
+        }
+    }
+    return Value::List(out);
+}
+
+/// `{grouper, list}` of each value of an attribute. Also a pair.
+fn groupby(Value v, Args a) -> Result<Value, Fault> {
+    let path = want_text(a.at(1, "attribute"))?;
+    let fold = !flag(a, "case_sensitive");
+    let fallback = a.named.get("default").unwrap_or(Value::Undefined);
+    let given = v.iterate()?;
+    let items = sorted_by(given, each_path(given, path, fallback), fold, false);
+    let keys = each_path(items, path, fallback);
+    let out: Vec<Value> = Vec::new();
+    let i = 0;
+    while i < items.len() {
+        let list: Vec<Value> = Vec::new();
+        let last = i;
+        while last < items.len() && order_values(keys[i], keys[last], fold) == 0 {
+            list.push(items[last]);
+            last += 1;
+        }
+        let group = Object::new();
+        // The name of the group is that of its last item.
+        group.add("grouper", keys[last - 1]);
+        group.add("list", Value::List(list));
+        out.push(Value::Map(group));
+        i = last;
+    }
+    return Value::List(out);
+}
+
+fn batch(Value v, int count, Option<Value> fill) -> Result<Value, Fault> {
+    if count < 1 {
+        raise invalid("count cannot be 0");
+    }
+    let out: Vec<Value> = Vec::new();
+    let row: Vec<Value> = Vec::new();
+    for x in v.iterate()? {
+        if row.len() == count {
+            out.push(Value::List(row));
+            row = Vec::new();
+        }
+        row.push(x);
+    }
+    if row.len() > 0 {
+        if let Option::Some(f) = fill {
+            while row.len() < count {
+                row.push(f);
+            }
+        }
+        out.push(Value::List(row));
+    }
+    return Value::List(out);
+}
+
+fn slices(Value v, int count, Option<Value> fill) -> Result<Value, Fault> {
+    if count < 1 {
+        raise invalid("count cannot be 0");
+    }
+    let items = v.iterate()?;
+    let each = items.len() / count;
+    let extra = items.len() % count;
+    let out: Vec<Value> = Vec::new();
+    let at = 0;
+    for i in 0..count {
+        let size = if i < extra {
+            each + 1
+        } else {
+            each
+        };
+        let row: Vec<Value> = Vec::new();
+        for k in at..at + size {
+            row.push(items[k]);
+        }
+        at += size;
+        if i >= extra {
+            if let Option::Some(f) = fill {
+                row.push(f);
+            }
+        }
+        out.push(Value::List(row));
+    }
+    return Value::List(out);
+}
+
+fn indent(Value v, Args a) -> Result<Value, Fault> {
+    let s = want_text(Option::Some(v))?;
+    let width = a.at(1, "width").unwrap_or(Value::Int(4)).whole().unwrap_or(4);
+    let first = a.at(2, "first").unwrap_or(Value::Undefined).truthy();
+    let blank = a.at(3, "blank").unwrap_or(Value::Undefined).truthy();
+    if s.len() > 0 && s[s.len() - 1] == 10 {
+        s = cut(s, 0, s.len() - 1);
+    }
+    let space = " ".repeat(width);
+    let out = "";
+    let lines = split_at_all(s, "\n");
+    for i in 0..lines.len() {
+        if i > 0 {
+            out += "\n";
+        }
+        let in_front = (i > 0 || first) && (lines[i] != "" || blank);
+        if in_front {
+            out += space;
+        }
+        out += lines[i];
+    }
+    return same_safety(v, out);
+}
+
+fn to_json(Value v, Option<Value> indent) -> Result<Value, Fault> {
+    let width = match indent.unwrap_or(Value::None) {
+        Value::Bool(b) => if b {
+            2
+        } else {
+            -1
+        },
+        Value::Int(n) => n,
+        default => -1,
+    };
+    let s = if width < 0 {
+        json_text(v)
+    } else {
+        json_pretty(sorted_deep(v), " ".repeat(width), "")
+    };
+    for pair in [("<", "\\u003c"), (">", "\\u003e"), ("&", "\\u0026"), ("'", "\\u0027")] {
+        let (from, to) = pair;
+        s = swap(s, from, to);
+    }
+    return Value::Safe(s);
+}
+
+/// The same value with every map in the order of its names.
+fn sorted_deep(Value v) -> Value {
+    return match v {
+        Value::List(l) => {
+            let out: Vec<Value> = Vec::new();
+            for x in l {
+                out.push(sorted_deep(x));
+            }
+            Value::List(out)
+        },
+        default => match v.object() {
+            Option::Some(o) => {
+                let out = Object::new();
+                for i in o.sorted() {
+                    out.add(o.name_at(i), sorted_deep(o.value_at(i)));
+                }
+                Value::Map(out)
+            },
+            Option::None => v,
+        },
+    };
+}
+
+fn percent(string s) -> string {
+    let out = "";
+    for i in 0..s.len() {
+        let c = s[i];
+        if (is_word(c) && c < 128) || c == 47 || c == 46 || c == 45 {
+            out += cut(s, i, i + 1);
+        } else {
+            let hex = int_to_hex(c as int).to_upper();
+            if hex.len() < 2 {
+                hex = "0" + hex;
+            }
+            out = out + "%" + hex;
+        }
+    }
+    return out;
+}
+
+fn urlencode(Value v) -> Value {
+    return match v.object() {
+        Option::Some(o) => {
+            let out = "";
+            for i in o.sorted() {
+                let x = o.value_at(i);
+                let there = match x {
+                    Value::Undefined => false,
+                    Value::None => false,
+                    default => true,
+                };
+                if there {
+                    if out != "" {
+                        out += "&";
+                    }
+                    out = out + percent(o.name_at(i)) + "=" + percent(x.show());
+                }
+            }
+            Value::Str(out)
+        },
+        Option::None => match v {
+            Value::None => Value::Str(""),
+            default => Value::Str(percent(v.show())),
+        },
+    };
+}
+
+fn chain(Args a) -> Result<Value, Fault> {
+    let maps = true;
+    for v in a.pos {
+        maps = maps && v.object().is_some();
+    }
+    if maps {
+        let out = Object::new();
+        for v in a.pos {
+            let o = v.object().unwrap_or(out);
+            for i in 0..o.len() {
+                out.set(o.name_at(i), o.value_at(i));
+            }
+        }
+        return Value::Map(out);
+    }
+    let out: Vec<Value> = Vec::new();
+    for v in a.pos {
+        for x in v.iterate()? {
+            out.push(x);
+        }
+    }
+    return Value::List(out);
+}
+
+fn zip(Args a) -> Result<Value, Fault> {
+    let lists: Vec<Vec<Value>> = Vec::new();
+    let least = -1;
+    for v in a.pos {
+        let l = match v.iterate() {
+            Result::Ok(x) => x,
+            Result::Err(_) => raise invalid("zip filter argument must be iterable, got " + v.kind()),
+        };
+        if least < 0 || l.len() < least {
+            least = l.len();
+        }
+        lists.push(l);
+    }
+    let out: Vec<Value> = Vec::new();
+    for i in 0..least {
+        let row: Vec<Value> = Vec::new();
+        for l in lists {
+            row.push(l[i]);
+        }
+        out.push(Value::List(row));
+    }
+    return Value::List(out);
+}
+
+/// A value over several lines.
+fn pretty(Value v, string indent) -> string {
+    let inner = indent + "    ";
+    return match v {
+        Value::List(l) => if l.len() == 0 {
+            "[]"
+        } else {
+            let out = "[\n";
+            for x in l {
+                out = out + inner + pretty(x, inner) + ",\n";
+            }
+            out + indent + "]"
+        },
+        default => match v.object() {
+            Option::Some(o) => if o.len() == 0 {
+                "{}"
+            } else {
+                let out = "{\n";
+                for i in o.sorted() {
+                    out = out + inner + Value::Str(o.name_at(i)).debug() + ": ";
+                    out = out + pretty(o.value_at(i), inner) + ",\n";
+                }
+                out + indent + "}"
+            },
+            Option::None => v.debug(),
+        },
+    };
+}
+
+/// `x` with `places` digits behind the point.
+fn fixed(float x, int places) -> string {
+    let less = x < 0.0;
+    let scale = 10.0 ** (places as float);
+    let scaled = if less {
+        -x
+    } else {
+        x
+    } * scale;
+    let n = nearest(scaled) as int;
+    // A half goes to the even digit.
+    if n as float - scaled == 0.5 && n % 2 == 1 {
+        n -= 1;
+    }
+    let digits = n.show().pad_left(places + 1, "0");
+    let out = cut(digits, 0, digits.len() - places);
+    if places > 0 {
+        out = out + "." + tail(digits, digits.len() - places);
+    }
+    return if less && n != 0 {
+        "-" + out
+    } else {
+        out
+    };
+}
+
+/// `"%s of %03d" | format(a, b)`
+fn printf(Value v, Args a, bool escape) -> Result<Value, Fault> {
+    let s = want_text(Option::Some(v))?;
+    let out = "";
+    let i = 0;
+    let arg = 1;
+    while i < s.len() {
+        if s[i] != 37 {
+            let j = i;
+            while j < s.len() && s[j] != 37 {
+                j += 1;
+            }
+            out += cut(s, i, j);
+            i = j;
+            continue;
+        }
+        i += 1;
+        let left = false;
+        let zero = false;
+        let plus = false;
+        while i < s.len() && (s[i] == 45 || s[i] == 48 || s[i] == 43 || s[i] == 32 || s[i] == 35) {
+            left = left || s[i] == 45;
+            zero = zero || s[i] == 48;
+            plus = plus || s[i] == 43;
+            i += 1;
+        }
+        let width = 0;
+        while i < s.len() && is_digit(s[i]) {
+            width = width * 10 + (s[i] as int) - 48;
+            i += 1;
+        }
+        let places = -1;
+        if i < s.len() && s[i] == 46 {
+            i += 1;
+            places = 0;
+            while i < s.len() && is_digit(s[i]) {
+                places = places * 10 + (s[i] as int) - 48;
+                i += 1;
+            }
+        }
+        if i >= s.len() {
+            raise invalid("incomplete format");
+        }
+        let c = s[i] as int;
+        i += 1;
+        if c == 37 {
+            out += "%";
+            continue;
+        }
+        if arg >= a.pos.len() {
+            raise invalid("not enough arguments for format string");
+        }
+        let x = a.pos[arg];
+        arg += 1;
+        let part = match c {
+            115 => {
+                let t = written(x, escape && v.is_safe());
+                if places >= 0 {
+                    t = t.slice(0, smaller(places, t.char_len())).unwrap_or(t);
+                }
+                t
+            },
+            114 => x.debug(),
+            100 => (want_number(x)?).show(),
+            105 => (want_number(x)?).show(),
+            117 => (want_number(x)?).show(),
+            120 => int_to_hex(want_number(x)?),
+            88 => int_to_hex(want_number(x)?).to_upper(),
+            102 => match x.number() {
+                Option::Some(f) => fixed(
+                    f,
+                    if places < 0 {
+                        6
+                    } else {
+                        places
+                    },
+                ),
+                Option::None => raise invalid("a number is required for a format, got " + x.kind()),
+            },
+            default => raise invalid("unsupported format character"),
+        };
+        let numeric = c != 115 && c != 114;
+        if numeric && plus && part[0] != 45 {
+            part = "+" + part;
+        }
+        if left {
+            part = part.pad_right(width, " ");
+        } else if zero && numeric {
+            let sign = if part[0] == 45 || part[0] == 43 {
+                1
+            } else {
+                0
+            };
+            part = cut(part, 0, sign) + tail(part, sign).pad_left(width - sign, "0");
+        } else {
+            part = part.pad_left(width, " ");
+        }
+        out += part;
+    }
+    return same_safety(v, out);
+}
+
+fn want_number(Value v) -> Result<int, Fault> {
+    return match v.number() {
+        Option::Some(x) => match v {
+            Value::Int(n) => n,
+            default => x as int,
+        },
+        Option::None => raise invalid("a number is required for a format, got " + v.kind()),
+    };
+}
+
+fn compared(string name, int c) -> Option<bool> {
+    return if name == "lt" || name == "lessthan" || name == "<" {
+        Option::Some(c < 0)
+    } else if name == "le" || name == "<=" {
+        Option::Some(c <= 0)
+    } else if name == "gt" || name == "greaterthan" || name == ">" {
+        Option::Some(c > 0)
+    } else if name == "ge" || name == ">=" {
+        Option::Some(c >= 0)
+    } else {
+        Option::None
+    };
+}
+
+/// Whether the value holds the other one.
+fn holds(Value list, Value x) -> Result<bool, Fault> {
+    if list.is_undefined() {
+        return false;
+    }
+    if let Option::Some(s) = list.text() {
+        return s.contains(x.show());
+    }
+    return match list {
+        Value::List(l) => {
+            let found = false;
+            for v in l {
+                found = found || v.equals(x);
+            }
+            found
+        },
+        default => match list.object() {
+            Option::Some(o) => o.has(x.show()),
+            Option::None => raise invalid("cannot perform a containment check on this value"),
+        },
+    };
+}
+
+/// The built-in test `name`, or none if there is no such test.
+fn builtin_test(string name, Args a) -> Result<Option<bool>, Fault> {
+    if a.pos.len() == 0 {
+        raise fault("missing argument");
+    }
+    let v = a.pos[0];
+    let other = a.at(1, "other").unwrap_or(Value::Undefined);
+    if let Option::Some(r) = compared(name, v.compare(other)) {
+        return Option::Some(r);
+    }
+    let r = if name == "defined" {
+        !v.is_undefined()
+    } else if name == "undefined" {
+        v.is_undefined()
+    } else if name == "none" {
+        v.kind() == "none"
+    } else if name == "eq" || name == "equalto" || name == "==" {
+        v.equals(other)
+    } else if name == "ne" || name == "!=" {
+        !v.equals(other)
+    } else if name == "in" {
+        holds(other, v).unwrap_or(false)
+    } else if name == "true" || name == "false" {
+        match v {
+            Value::Bool(b) => b == (name == "true"),
+            default => false,
+        }
+    } else if name == "string" {
+        v.kind() == "string"
+    } else if name == "number" {
+        v.kind() == "number"
+    } else if name == "boolean" {
+        v.kind() == "bool"
+    } else if name == "integer" || name == "int" {
+        match v {
+            Value::Int(_) => true,
+            default => false,
+        }
+    } else if name == "float" {
+        match v {
+            Value::Float(_) => true,
+            default => false,
+        }
+    } else if name == "sequence" {
+        v.kind() == "sequence"
+    } else if name == "mapping" {
+        v.kind() == "map"
+    } else if name == "iterable" {
+        v.iterate().is_ok()
+    } else if name == "safe" || name == "escaped" {
+        v.is_safe()
+    } else if name == "odd" || name == "even" {
+        match v.whole() {
+            Option::Some(n) => (n % 2 == 0) == (name == "even"),
+            Option::None => false,
+        }
+    } else if name == "divisibleby" {
+        let by = other.whole().unwrap_or(0);
+        match v.whole() {
+            Option::Some(n) => by != 0 && n % by == 0,
+            Option::None => false,
+        }
+    } else if name == "startingwith" {
+        v.show().starts_with(other.show())
+    } else if name == "endingwith" {
+        v.show().ends_with(other.show())
+    } else if name == "lower" {
+        let s = v.show();
+        s == s.to_lower() && only_letters(s)
+    } else if name == "upper" {
+        let s = v.show();
+        s == s.to_upper() && only_letters(s)
+    } else if name == "sameas" {
+        v.kind() == other.kind() && v.debug() == other.debug()
+    } else {
+        return Option::None;
+    };
+    return Option::Some(r);
+}
+
+fn only_letters(string s) -> bool {
+    for i in 0..s.len() {
+        if s[i] < 128 && !texts::is_letter(s[i]) {
+            return false;
+        }
+    }
+    return true;
+}
