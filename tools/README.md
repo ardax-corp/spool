@@ -25,6 +25,11 @@ They are moving from Rust to Coil, one after the other, the formatter first:
   differences. Its `themes/` are a copy of `coil-doc/themes`: change both.
   Releases still hold the Rust one.
 
+- [`lsp/`](lsp): `coil-lsp` in Coil, on the compiler of coil-lang's
+  `self-hosted/`. It does what the Rust one does and more;
+  [docs/lsp.md](docs/lsp.md#the-server-in-coil) lists the differences. Releases
+  still hold the Rust one.
+
 The others are Rust and read Coil with the `parser` crate of
 [coil-lang](https://github.com/ardax-corp/coil-lang), a git dependency on its
 `main`. The language server and the prover also type-check, with the
@@ -38,7 +43,8 @@ cargo clippy --all-targets -- -D warnings
 cargo run -p coil-fmt -- --check ../src
 ```
 
-The tools in Coil read it with the parser of coil-lang's `self-hosted/`, which
+The tools in Coil read it with the parser of coil-lang's `self-hosted/`, and the
+server checks it with the compiler there, which
 `scripts/fetch_syntax.sh` gets at the revision it names:
 
 ```sh
@@ -50,7 +56,7 @@ spool build                     # target/coil-fmt
 target/coil-fmt --fix --check main.coil src tests tools
 ```
 
-`tools/doc` is built and tested the same way.
+`tools/doc` and `tools/lsp` are built and tested the same way.
 
 **Syntax that is new in coil-lang.** `edge` release builds take coil-lang's
 newest parser and compiler and fall back to the locked revision when that does
