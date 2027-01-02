@@ -1,0 +1,276 @@
+// Questions about the nodes of a tree.
+use string::slice_bytes;
+use syntax::ast::{Arg, BinaryOp, CasePayload, Expr, ExprKind, Ident, Path, Pattern, PatternKind, UnaryOp};
+
+/// `.name` or `.name(args)` in a chain.
+class Link {
+    /// `?.name`
+    pub optional: bool,
+    pub name: Ident,
+    pub args: Option<Vec<Arg>>,
+}
+
+/// An operand of a chain of operators, with the operator before it.
+class Operand {
+    pub op: string,
+    pub value: Expr,
+}
+
+fn slice(string s, int start, int end) -> string {
+    return slice_bytes(s, start, end).unwrap_or("");
+}
+
+fn has_newline(string s) -> bool {
+    for i in 0..s.len() {
+        if s[i] as int == 10 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn first_byte(string source, Expr e) -> int {
+    return source[e.start] as int;
+}
+
+fn is_group(Expr e) -> bool {
+    return match e.kind {
+        ExprKind::Group(_) => true,
+        default => false,
+    };
+}
+
+fn is_match(Expr e) -> bool {
+    return match e.kind {
+        ExprKind::Match(_, _) => true,
+        default => false,
+    };
+}
+
+/// An `if` or a block, which takes no `;`.
+fn ends_in_block(Expr e) -> bool {
+    return match e.kind {
+        ExprKind::If(_) => true,
+        ExprKind::Block(_) => true,
+        default => false,
+    };
+}
+
+fn is_record(Expr e) -> bool {
+    return match e.kind {
+        ExprKind::Record(_) => true,
+        default => false,
+    };
+}
+
+/// `e` without parentheses around it.
+fn strip(Expr e) -> Expr {
+    let inner = e;
+    while let ExprKind::Group(x) = inner.kind {
+        inner = x;
+    }
+    return inner;
+}
+
+fn empty_tuple(Expr e) -> bool {
+    return match strip(e).kind {
+        ExprKind::Tuple(list) => list.len() == 0,
+        default => false,
+    };
+}
+
+/// Whether parentheses around `e` say nothing wherever they stand. Numbers
+/// are not among these: `(1).f()` is no fraction.
+fn is_atom(Expr e) -> bool {
+    return match e.kind {
+        ExprKind::Name(_) => true,
+        ExprKind::Str(_) => true,
+        ExprKind::Bool(_) => true,
+        ExprKind::Field(_, _) => true,
+        ExprKind::OptionalField(_, _) => true,
+        ExprKind::Index(_, _) => true,
+        ExprKind::Array(_) => true,
+        ExprKind::Tuple(_) => true,
+        ExprKind::Call(callee, _) => !constructs(callee),
+        ExprKind::Path(path) => !is_case(path),
+        default => false,
+    };
+}
+
+/// Whether a path names an enum's case or a static member rather than what a
+/// module holds, going by its capital letters.
+fn is_case(Path path) -> bool {
+    let n = path.segments.len();
+    return capital(path.segments[n - 1]) || capital(path.segments[n - 2]);
+}
+
+fn capital(Ident name) -> bool {
+    let b = name.text[0] as int;
+    return b >= 65 && b <= 90;
+}
+
+fn constructs(Expr callee) -> bool {
+    return match callee.kind {
+        ExprKind::Path(path) => is_case(path),
+        default => false,
+    };
+}
+
+/// A lambda with a block for a body.
+fn is_block_lambda(Arg a) -> bool {
+    if a.name.is_some() || a.spread {
+        return false;
+    }
+    if let ExprKind::Lambda(l) = strip(a.value).kind {
+        return match l.body.kind {
+            ExprKind::Block(_) => true,
+            default => false,
+        };
+    }
+    return false;
+}
+
+/// Numbers and short strings, of which a line of a list holds several.
+fn is_short_literal(Expr e) -> bool {
+    return match e.kind {
+        ExprKind::Int(_) => true,
+        ExprKind::Float(_) => true,
+        ExprKind::Byte(_) => true,
+        ExprKind::Bool(_) => true,
+        ExprKind::Str(s) => s.len() <= 8,
+        ExprKind::Unary(UnaryOp::Neg, a) => is_short_literal(a),
+        default => false,
+    };
+}
+
+/// Whether a pattern may stand on one line: no case in it has more than four
+/// parts, or three if one of its fields has a pattern of its own.
+fn is_short(Pattern p) -> bool {
+    return match p.kind {
+        PatternKind::Or(any) => all_short(any),
+        PatternKind::Group(inner) => is_short(inner),
+        PatternKind::Tuple(parts) => all_short(parts),
+        PatternKind::Case(_, CasePayload::Tuple(parts)) => parts.len() <= 4 && all_short(parts),
+        PatternKind::Case(_, CasePayload::Record(fields)) => {
+            let most = 4;
+            let short = true;
+            for f in fields {
+                if let Option::Some(sub) = f.pattern {
+                    if !binds(sub, f.name.text) {
+                        most = 3;
+                    }
+                    short = short && is_short(sub);
+                }
+            }
+            short && fields.len() <= most
+        },
+        default => true,
+    };
+}
+
+fn all_short(Vec<Pattern> list) -> bool {
+    for p in list {
+        if !is_short(p) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether `p` is the name `name` and nothing else.
+fn binds(Pattern p, string name) -> bool {
+    return match p.kind {
+        PatternKind::Bind(x) => x == name,
+        default => false,
+    };
+}
+
+/// How tightly an operator binds: those with the same number make a chain.
+fn tightness(BinaryOp op) -> int {
+    return match op {
+        BinaryOp::Coalesce => 1,
+        BinaryOp::Or => 2,
+        BinaryOp::And => 3,
+        BinaryOp::Eq => 4,
+        BinaryOp::Ne => 4,
+        BinaryOp::Lt => 6,
+        BinaryOp::Le => 6,
+        BinaryOp::Gt => 6,
+        BinaryOp::Ge => 6,
+        BinaryOp::BitOr => 7,
+        BinaryOp::BitXor => 8,
+        BinaryOp::BitAnd => 9,
+        BinaryOp::Shl => 10,
+        BinaryOp::Shr => 10,
+        BinaryOp::Add => 11,
+        BinaryOp::Sub => 11,
+        BinaryOp::Mul => 12,
+        BinaryOp::Div => 12,
+        BinaryOp::Mod => 12,
+        BinaryOp::Pow => 13,
+    };
+}
+
+fn infix(BinaryOp op) -> string {
+    return match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::Mod => "%",
+        BinaryOp::Pow => "**",
+        BinaryOp::Shl => "<<",
+        BinaryOp::Shr => ">>",
+        BinaryOp::BitAnd => "&",
+        BinaryOp::BitXor => "^",
+        BinaryOp::BitOr => "|",
+        BinaryOp::Lt => "<",
+        BinaryOp::Le => "<=",
+        BinaryOp::Gt => ">",
+        BinaryOp::Ge => ">=",
+        BinaryOp::Eq => "==",
+        BinaryOp::Ne => "!=",
+        BinaryOp::And => "&&",
+        BinaryOp::Or => "||",
+        BinaryOp::Coalesce => "??",
+    };
+}
+
+/// The operands of the chain of operators as tight as `op` that `e` is, in
+/// the order of the source.
+fn operands(Expr e, BinaryOp op) -> Vec<Operand> {
+    let level = tightness(op);
+    // `&&`, `||`, `??` and `**` group from the right, the others from the left.
+    let from_the_right = level <= 3 || level == 13;
+    let found: Vec<Operand> = Vec::new();
+    let rest = e;
+    let before = "";
+    let going = true;
+    while going {
+        going = false;
+        if let ExprKind::Binary(o, a, b) = rest.kind {
+            if tightness(o) == level {
+                going = true;
+                if from_the_right {
+                    found.push(new Operand(before, a));
+                    before = infix(o);
+                    rest = b;
+                } else {
+                    found.push(new Operand(infix(o), b));
+                    rest = a;
+                }
+            }
+        }
+    }
+    found.push(new Operand(before, rest));
+    if from_the_right {
+        return found;
+    }
+    let list: Vec<Operand> = Vec::new();
+    let i = found.len() - 1;
+    while i >= 0 {
+        list.push(found[i]);
+        i -= 1;
+    }
+    return list;
+}

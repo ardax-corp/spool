@@ -1,0 +1,1338 @@
+// What the formatter makes of each construct. Each case also checks that the
+// result is laid out already.
+use formatter::layout::{Failure, format_source};
+use string::format;
+use tests::assert;
+use text::Searchable;
+
+fn laid_out(string source) -> Result<string, string> {
+    return match format_source(source) {
+        Result::Ok(out) => out,
+        Result::Err(Failure::Syntax(list)) => raise list[0].message + " in:\n" + source,
+        Result::Err(Failure::Bug(what)) => raise what + " in:\n" + source,
+    };
+}
+
+fn check(string source, string want) -> Result<unit, string> {
+    let got = laid_out(source)?;
+    if got != want {
+        raise "got:\n" + got + "\nwant:\n" + want;
+    }
+    let again = laid_out(got)?;
+    if again != got {
+        raise "a second run changes it to:\n" + again;
+    }
+}
+
+fn stable(string source) -> Result<unit, string> {
+    check(source, source)?;
+}
+
+/// The expression `e` laid out as the value of a `let`.
+fn value(string e) -> Result<string, string> {
+    let once = laid_out("fn main() {\n    let n = " + e + ";\n}\n")?;
+    stable(once)?;
+    return once;
+}
+
+fn repeat(string s, int times) -> string {
+    let out = "";
+    for _ in 0..times {
+        out += s;
+    }
+    return out;
+}
+
+test("int literals keep their spelling") {
+    stable(
+        "const M: int = 0xff_ff;
+
+fn f(int n) -> int {
+    let s = \"0x10 // 7\";
+    let a: [int; 0b11] = [1_000, 0o17, 2];
+    return match n {
+        0x0f => g(1.5),
+        -0b1 => n,
+        _ => 42,
+    };
+}
+",
+    )?;
+}
+
+test("extern fn keeps its keyword") {
+    stable(
+        "/// Called by the host each frame.
+#[cold]
+extern fn tick(float dt) -> int {
+    return 1;
+}
+",
+    )?;
+}
+
+test("comptime keeps its operand parens") {
+    stable(
+        "fn f() -> int {
+    let a = comptime sq(2) + 1;
+    return comptime (a + 1) * comptime sq(3);
+}
+",
+    )?;
+}
+
+test("comptime value block round trips") {
+    stable(
+        "fn f() -> int {
+    let n = comptime {
+        let a = sq(3);
+        return a + 1;
+    };
+    return n;
+}
+",
+    )?;
+}
+
+test("comptime block round trips") {
+    stable(
+        "use gen::adder;
+
+comptime {
+    let n = 40;
+    return adder(\"f\", n);
+}
+
+fn main() {}
+",
+    )?;
+}
+
+test("comptime if indents items with attributes") {
+    stable(
+        "comptime if target::os() == \"linux\" {
+    #[no_alloc]
+    fn f() -> int {
+        return 1;
+    }
+
+    #[derive(Show)]
+    class C {
+        pub x: int,
+    }
+}
+",
+    )?;
+}
+
+test("comptime if keeps extern items") {
+    stable(
+        "comptime if target::os() == \"linux\" {
+    extern struct P {
+        x: int32,
+    };
+
+    extern \"c\" {
+        fn labs(int x) -> int;
+    }
+
+    fn s() -> string {
+        return \"/\";
+    }
+
+    // A note.
+    fn f() -> int {
+        return labs(-1);
+    }
+} else {
+    fn f() -> int {
+        return 1;
+    }
+}
+",
+    )?;
+}
+
+test("short constructor patterns stay on one line") {
+    stable(
+        "fn f(S s) -> int {
+    let t = S::C { r: 1 };
+    return match s {
+        S::C { r: _ } => 1,
+        S::B { a, b, c, d } => 2,
+        S::B { a: x, b: y, c: z } => 3,
+        S::T(a, b, c, d) => 4,
+    };
+}
+",
+    )?;
+}
+
+test("long constructor patterns put one element per line") {
+    check(
+        "fn f(S s) -> int {
+    return match s {
+        S::B{a, b, c, d, e} => 1,
+        S::B{a: x, b, c, d} => 2,
+        S::T(a, b, c, d, S::U(e)) => 3,
+    };
+}
+",
+        "fn f(S s) -> int {
+    return match s {
+        S::B {
+            a,
+            b,
+            c,
+            d,
+            e,
+        } => 1,
+        S::B {
+            a: x,
+            b,
+            c,
+            d,
+        } => 2,
+        S::T(
+            a,
+            b,
+            c,
+            d,
+            S::U(e),
+        ) => 3,
+    };
+}
+",
+    )?;
+}
+
+test("broken pattern keeps the call around its match") {
+    stable(
+        "fn f(Vec<int> lines, S a) {
+    lines.push(match a {
+        S::T(
+            a,
+            b,
+            c,
+            d,
+            e,
+        ) => a,
+    });
+}
+",
+    )?;
+}
+
+test("comments inside patterns stay with their elements") {
+    check(
+        "fn f(S s) -> int {
+    return match s {
+        S::B { // why
+            a, // first
+            // lead
+            b,
+            // before close
+        } => 1,
+        S::T(a, /* x */ b) => 2,
+        S::N(S::B { a }, S::T(x, // inner
+            y)) => 3,
+    };
+}
+",
+        "fn f(S s) -> int {
+    return match s {
+        S::B { // why
+            a, // first
+            // lead
+            b,
+            // before close
+        } => 1,
+        S::T(
+            a,
+            /* x */
+            b,
+        ) => 2,
+        S::N(
+            S::B { a },
+            S::T(
+                x, // inner
+                y,
+            ),
+        ) => 3,
+    };
+}
+",
+    )?;
+}
+
+test("readonly types and expressions round trip") {
+    stable(
+        "/// A value.
+readonly class Point {
+    pub x: int,
+}
+
+class H {
+    pub p: readonly Point,
+    pub ps: Vec<readonly Point>,
+}
+
+fn f(readonly Point p, readonly (int -> int) g, readonly Point -> int h) -> readonly Vec<int> {
+    let q: readonly Point = readonly p.inner;
+    let r = readonly (a + b);
+    return readonly xs;
+}
+",
+    )?;
+}
+
+test("typeof shows the operand it takes") {
+    // #1773: `typeof` is a unary prefix, so `typeof(x) == "T"` is
+    // `(typeof x) == "T"` and prints as `typeof x == "T"`. A looser
+    // operand keeps its parentheses.
+    check(
+        "fn main() {
+    let x = 1;
+    let a = typeof(x) == \"int\";
+    let b = typeof x as float;
+    let c = typeof 0..3;
+    let d = (typeof x) == \"int\";
+    let e = typeof (x);
+    let f = typeof (1, 2);
+    let g = typeof -x;
+    let h = typeof (x == \"int\");
+    let i = typeof p.f(1) + \"!\";
+}
+",
+        "fn main() {
+    let x = 1;
+    let a = typeof x == \"int\";
+    let b = typeof x as float;
+    let c = typeof 0..3;
+    let d = (typeof x) == \"int\";
+    let e = typeof x;
+    let f = typeof (1, 2);
+    let g = typeof -x;
+    let h = typeof (x == \"int\");
+    let i = typeof p.f(1) + \"!\";
+}
+",
+    )?;
+}
+
+test("method doc comment lines share one indent") {
+    stable(
+        "class C {
+    pub v: int,
+}
+
+impl C {
+    /// First line.
+    /// Second line.
+    pub fn get() -> int {
+        return self.v;
+    }
+}
+",
+    )?;
+}
+
+test("long binary chain fills lines under its first operand") {
+    check(
+        "fn f(string a, string b) -> string {
+    return \"aaaaaaaaaaaaaaaaaaaa\" + a + \"bbbbbbbbbbbbbbbbbbbbbbbb\" + b + \"cccccccccccccccccccccc\" + a + \"dddddddd\";
+}
+",
+        "fn f(string a, string b) -> string {
+    return \"aaaaaaaaaaaaaaaaaaaa\" + a + \"bbbbbbbbbbbbbbbbbbbbbbbb\" + b + \"cccccccccccccccccccccc\" +
+           a + \"dddddddd\";
+}
+",
+    )?;
+}
+
+test("binary chain ending in a block stays inline") {
+    stable(
+        "fn f(Option<int> o) -> int {
+    let acc = 1;
+    acc = acc + match o {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    return acc;
+}
+",
+    )?;
+}
+
+test("doc comments attach and round trip") {
+    stable("/// Adds one.
+/// More detail.
+fn add(int x) -> int {
+    return x + 1;
+}
+")?;
+}
+
+test("parameter docs force multiline and round trip") {
+    check(
+        "fn add(
+/// Left operand.
+int left,
+/// Right operand.
+int right,
+) -> int {
+    return left + right;
+}
+",
+        "fn add(
+    /// Left operand.
+    int left,
+    /// Right operand.
+    int right,
+) -> int {
+    return left + right;
+}
+",
+    )?;
+}
+
+test("keeps empty call parens on paths") {
+    stable(
+        "fn main() {
+    let v: Vec<int> = Vec::new();
+    let n = Option::None;
+    let m = Option::None();
+    let t = clock::mono_nanos();
+    let f = Vec::new;
+    let g = Src::inc;
+    let h = Src::fresh();
+}
+",
+    )?;
+}
+
+test("groups use statements by namespace") {
+    check(
+        "use io::stdout;
+use io::open;
+fn main() { return; }
+",
+        "use io::{stdout, open};
+
+fn main() {
+    return;
+}
+",
+    )?;
+}
+
+test("brace group use with aliases round trips") {
+    check(
+        "use io::{stdout as out, open as o};
+fn main() { return; }
+",
+        "use io::{stdout as out, open as o};
+
+fn main() {
+    return;
+}
+",
+    )?;
+}
+
+test("groups deep use statements only past three segments") {
+    check(
+        "use a::b::c::one;
+use a::b::d::two;
+fn main() { return; }
+",
+        "use a::{b::c::one, b::d::two};
+
+fn main() {
+    return;
+}
+",
+    )?;
+    check(
+        "use a::b::one;
+use a::c::two;
+fn main() { return; }
+",
+        "use a::b::one;
+use a::c::two;
+
+fn main() {
+    return;
+}
+",
+    )?;
+}
+
+test("short receiver keeps its call and lambda on one line") {
+    // #1774: `s`, `.spawn(` and `fn () {` used to land on three lines.
+    check(
+        "fn main() {
+    s.spawn(fn () {
+        let first_value_with_a_long_name = 41 + 1;
+        let second_value_with_a_long_name = first_value_with_a_long_name;
+        0
+    });
+    self.push(first_argument_with_a_long_name, second_argument_with_a_long_name, third_argument_xyz_long);
+    s.run(
+        // why
+        fn () {
+            let first_value_with_a_long_name = 41 + 1;
+            let second_value_with_a_long_name = first_value_with_a_long_name;
+        },
+    );
+    holder.spawn(fn () {
+        let first_value_with_a_long_name = 41 + 1;
+        let second_value_with_a_long_name = first_value_with_a_long_name;
+    });
+}
+",
+        "fn main() {
+    s.spawn(fn () {
+        let first_value_with_a_long_name = 41 + 1;
+        let second_value_with_a_long_name = first_value_with_a_long_name;
+        0
+    });
+    self.push(
+        first_argument_with_a_long_name,
+        second_argument_with_a_long_name,
+        third_argument_xyz_long,
+    );
+    s.run(
+        // why
+        fn () {
+            let first_value_with_a_long_name = 41 + 1;
+            let second_value_with_a_long_name = first_value_with_a_long_name;
+        },
+    );
+    holder
+        .spawn(
+            fn () {
+                let first_value_with_a_long_name = 41 + 1;
+                let second_value_with_a_long_name = first_value_with_a_long_name;
+            },
+        );
+}
+",
+    )?;
+}
+
+test("free call hugs its sole block lambda") {
+    // #1796: `scope(` and `fn (Scope s) {` used to land on two lines.
+    check(
+        "fn main() {
+    let r = scope(
+        fn (Scope s) {
+            let first_value_with_a_long_name = 41 + 1;
+            let second_value_with_a_long_name = first_value_with_a_long_name;
+            0
+        },
+    );
+    task::scope(fn (Scope s) {
+        let first_value_with_a_long_name = 41 + 1;
+        let second_value_with_a_long_name = first_value_with_a_long_name;
+    });
+    run(
+        // why
+        fn () {
+            let first_value_with_a_long_name = 41 + 1;
+            let second_value_with_a_long_name = first_value_with_a_long_name;
+        },
+    );
+    both(1, fn () {
+        let first_value_with_a_long_name = 41 + 1;
+        let second_value_with_a_long_name = first_value_with_a_long_name;
+    });
+    short(fn () { 0 });
+}
+",
+        "fn main() {
+    let r = scope(fn (Scope s) {
+        let first_value_with_a_long_name = 41 + 1;
+        let second_value_with_a_long_name = first_value_with_a_long_name;
+        0
+    });
+    task::scope(fn (Scope s) {
+        let first_value_with_a_long_name = 41 + 1;
+        let second_value_with_a_long_name = first_value_with_a_long_name;
+    });
+    run(
+        // why
+        fn () {
+            let first_value_with_a_long_name = 41 + 1;
+            let second_value_with_a_long_name = first_value_with_a_long_name;
+        },
+    );
+    both(
+        1,
+        fn () {
+            let first_value_with_a_long_name = 41 + 1;
+            let second_value_with_a_long_name = first_value_with_a_long_name;
+        },
+    );
+    short(fn () {
+        0
+    });
+}
+",
+    )?;
+}
+
+test("wraps long method chain") {
+    check(
+        "fn main() {
+    let x = builder.withVeryLongConfigurationOption(1).withAnotherQuiteLongOption(2).withYetAnotherOption(3).build();
+    return;
+}
+",
+        "fn main() {
+    let x = builder
+        .withVeryLongConfigurationOption(1)
+        .withAnotherQuiteLongOption(2)
+        .withYetAnotherOption(3)
+        .build();
+    return;
+}
+",
+    )?;
+}
+
+test("keeps short and on one line") {
+    check(
+        "fn main() {
+    if (a == 1 && b == 2) {
+        return;
+    }
+}
+",
+        "fn main() {
+    if a == 1 && b == 2 {
+        return;
+    }
+}
+",
+    )?;
+}
+
+test("wraps long call args with trailing commas") {
+    // Last wrapped arg should still have a trailing comma before the closing paren.
+    check(
+        "fn main() {
+    write_all(stdout(), to_bytes(format(\"%s %s %s %s\", \"alpha-alpha-alpha\", \"beta-beta-beta-beta\", \"gamma-gamma-gamma\", \"delta-delta-delta-delta\")));
+    return;
+}
+",
+        "fn main() {
+    write_all(
+        stdout(),
+        to_bytes(
+            format(
+                \"%s %s %s %s\",
+                \"alpha-alpha-alpha\",
+                \"beta-beta-beta-beta\",
+                \"gamma-gamma-gamma\",
+                \"delta-delta-delta-delta\",
+            ),
+        ),
+    );
+    return;
+}
+",
+    )?;
+}
+
+test("wraps long array and dict with trailing commas") {
+    check(
+        "fn main() {
+    let a = [\"one-long-string-value\", \"two-long-string-value\", \"three-long-string-value\", \"four-long-string-value\"];
+    let d = { alpha: 1, beta: 2, gamma: 3, delta: 4, epsilon: 5, zeta: 6, eta: 7, theta: 8, iota: 9, kappa: 10 };
+    return;
+}
+",
+        "fn main() {
+    let a = [
+        \"one-long-string-value\",
+        \"two-long-string-value\",
+        \"three-long-string-value\",
+        \"four-long-string-value\",
+    ];
+    let d = {
+        alpha: 1,
+        beta: 2,
+        gamma: 3,
+        delta: 4,
+        epsilon: 5,
+        zeta: 6,
+        eta: 7,
+        theta: 8,
+        iota: 9,
+        kappa: 10,
+    };
+    return;
+}
+",
+    )?;
+}
+
+test("class fields keep trailing commas") {
+    check(
+        "class Point {
+    pub x: int,
+    pub y: int
+}
+fn main() { return; }
+",
+        "class Point {
+    pub x: int,
+    pub y: int,
+}
+
+fn main() {
+    return;
+}
+",
+    )?;
+}
+
+test("one tuple keeps trailing comma") {
+    stable("fn main() {
+    let t = (1,);
+    return;
+}
+")?;
+}
+
+test("header comment block stays one block") {
+    stable("// one
+// two
+//
+// four
+
+use io::stdout;
+")?;
+}
+
+test("trailing comments stay on their line") {
+    stable("fn f(int a) -> int { // why
+    let x = a + 1; // step
+    return x; // done
+}
+")?;
+}
+
+test("single blank lines are kept and runs collapse") {
+    check(
+        "fn main() {
+    let a = 1;
+
+
+
+    let b = 2;
+    let c = 3;
+}
+",
+        "fn main() {
+    let a = 1;
+
+    let b = 2;
+    let c = 3;
+}
+",
+    )?;
+}
+
+test("comments in bodies and lists") {
+    stable(
+        "class P {
+    // lead
+    pub x: int, // trail
+}
+
+fn main() {
+    let xs = [
+        1, // one
+        // before two
+        2,
+    ];
+    /* closing */
+}
+",
+    )?;
+}
+
+test("comment forces list to break") {
+    check(
+        "fn main() {
+    let xs = [1, /* one */ 2];
+}
+",
+        "fn main() {
+    let xs = [
+        1,
+        /* one */
+        2,
+    ];
+}
+",
+    )?;
+}
+
+test("arm trailing comment stays on the arm") {
+    stable(
+        "fn f(int y) -> int {
+    return match y {
+        1 => {
+            return 1;
+        }, // arm
+        _ => y,
+    };
+}
+",
+    )?;
+}
+
+test("block tail value gets no semicolon") {
+    check(
+        "fn f(int y) -> int {
+    return match y {
+        _ => {
+            let a = y + 1;
+            a
+        }
+    };
+}
+",
+        "fn f(int y) -> int {
+    return match y {
+        _ => {
+            let a = y + 1;
+            a
+        },
+    };
+}
+",
+    )?;
+}
+
+test("hidden bindings round trip") {
+    stable(
+        "/// Limit.
+#[doc(hidden)]
+const LIMIT: int = 4;
+
+#[doc(hidden)]
+static let COUNT: int = 0;
+",
+    )?;
+}
+
+test("static decl and fixed array types round trip") {
+    stable("static let hits: int = 0;
+
+fn sum3([int; 3] xs) -> int {
+    return xs[0];
+}
+")?;
+}
+
+test("static const formats as const") {
+    check(
+        "static const LIMIT: int = 10;
+
+static const TABLE = [1, 2];
+",
+        "const LIMIT: int = 10;
+
+const TABLE = [1, 2];
+",
+    )?;
+}
+
+test("statement match drops semicolon and every arm has a comma") {
+    check(
+        "fn f(int d) {
+    match d {
+        1 => {},
+        default => {}
+    };
+}
+",
+        "fn f(int d) {
+    match d {
+        1 => {},
+        default => {},
+    }
+}
+",
+    )?;
+}
+
+test("value match keeps its semicolon") {
+    stable("fn f(int d) -> int {
+    return match d {
+        default => 1,
+    };
+}
+")?;
+}
+
+test("redundant parens are removed") {
+    check(
+        "fn main() {
+    let w = ((1 + 2));
+    let a = (x);
+    if (a > 1) {
+        return;
+    }
+    f((2 * 2 + 3), (y).z);
+    return (a);
+}
+",
+        "fn main() {
+    let w = 1 + 2;
+    let a = x;
+    if a > 1 {
+        return;
+    }
+    f(2 * 2 + 3, y.z);
+    return a;
+}
+",
+    )?;
+}
+
+test("meaningful parens are kept") {
+    stable(
+        "fn main() {
+    let z = (1 + 2) * 3;
+    let n = (1).to_string();
+    let t = (1, 2);
+    let u = (1,);
+}
+",
+    )?;
+}
+
+test("brace group uses join their run") {
+    check(
+        "use io::{stdout};
+use io::sync::{write_all};
+use string::{format, to_bytes};
+fn main() {}
+",
+        "use io::stdout;
+use io::sync::write_all;
+use string::{format, to_bytes};
+
+fn main() {}
+",
+    )?;
+}
+
+test("blank line between use groups is kept") {
+    stable("use io::stdout;
+
+use string::format;
+
+fn main() {}
+")?;
+}
+
+test("long signature wraps parameters not the return type") {
+    // #1743: `(params) -> Ret {` is measured as a whole; when it does not
+    // fit, the parameters go one per line and `-> Ret {` stays together.
+    check(
+        "fn lock_write_all(string path, Vec<string> packages, Vec<string> allow_include, Vec<string> scripts) -> Result<int, string> {
+    return Result::Ok(0);
+}
+
+fn lock_count_entries(string path, Vec<string> packages, Vec<string> allow_include, Vec<string> sc) {
+}
+",
+        "fn lock_write_all(
+    string path,
+    Vec<string> packages,
+    Vec<string> allow_include,
+    Vec<string> scripts,
+) -> Result<int, string> {
+    return Result::Ok(0);
+}
+
+fn lock_count_entries(
+    string path,
+    Vec<string> packages,
+    Vec<string> allow_include,
+    Vec<string> sc,
+) {}
+",
+    )?;
+}
+
+test("round trips derive and quote") {
+    stable(
+        "derive D(TypeDecl t) -> Items attrs(h) {
+    return quote items { impl X for ${t.name} {} };
+}
+",
+    )?;
+}
+
+test("keeps method attributes before pub") {
+    stable("impl C {
+    #[twice]
+    pub fn get() -> int {
+        return 1;
+    }
+}
+")?;
+}
+
+test("round trips fn macro and call") {
+    stable(
+        "macro twice(Expr e) -> Code {
+    return quote expr { ${e} * 2 };
+}
+
+fn main() {
+    let x = twice!(1 + 2, [a, b]);
+    log!();
+}
+",
+    )?;
+}
+
+test("puts each contract on its own line") {
+    check(
+        "fn isqrt(int n) -> int requires n >= 0 ensures result * result <= n, \"too big\" { return 0; }
+",
+        "fn isqrt(int n) -> int
+    requires n >= 0
+    ensures result * result <= n, \"too big\"
+{
+    return 0;
+}
+",
+    )?;
+    stable("impl Ring {
+    fn push(int x)
+        requires x > 0
+    {
+        return;
+    }
+}
+")?;
+}
+
+test("round trips declarations") {
+    stable(
+        "pure fn add(int a, int b) -> int {
+    return a + b;
+}
+
+fn load(string p) -> int uses {read, write} {
+    return 1;
+}
+
+trait Shape {
+    pure fn area() -> int {}
+    fn draw() uses {write} {}
+}
+",
+    )?;
+}
+
+test("fn types format round trip") {
+    stable(
+        "type F = fn(int, string) -> int;
+
+fn apply(fn(int x) -> int f, (int -> int) -> int g) -> int {
+    return f(1);
+}
+",
+    )?;
+}
+
+test("nullary fn types format round trip") {
+    stable(
+        "type T = fn() -> int;
+
+fn at(fn() -> int f, fn(fn() -> int g) -> int run) -> fn() -> int {
+    return f;
+}
+",
+    )?;
+}
+
+test("clauses and their words as names round trip") {
+    stable("fn requires(int ensures) -> int {
+    let result = ensures;
+    return result;
+}
+")?;
+    stable("fn uses(int pure) -> int {
+    let uses = pure;
+    return uses;
+}
+")?;
+    stable(
+        "fn f(int n) {
+    let i = 0;
+    while i < n
+        invariant i <= n, \"bounded\"
+        decreases n - i
+    {
+        i = i + 1;
+    }
+    for x in xs
+        invariant i >= 0
+    {
+        i = i + x;
+    }
+    while i > 0 {
+        i = i - 1;
+    }
+}
+",
+    )?;
+    stable("class Account
+    invariant self.balance >= 0, \"no overdraft\"
+{
+    balance: int,
+}
+")?;
+    stable("class P {
+    x: int,
+}
+")?;
+}
+
+test("wraps long and chain with hanging indent") {
+    check(
+        "fn main() {
+    if (object.veryLongPropertyName == other.notSoLongName && object.shortName == other.somewhatLongerNameButStillGrowing && object.extraFlag == other.anotherFlag) {
+        return;
+    }
+}
+",
+        "fn main() {
+    if object.veryLongPropertyName == other.notSoLongName &&
+       object.shortName == other.somewhatLongerNameButStillGrowing &&
+       object.extraFlag == other.anotherFlag {
+        return;
+    }
+}
+",
+    )?;
+}
+
+test("wraps long or and null coalesce chains") {
+    check(
+        "fn main() {
+    if (object.veryLongPropertyName == other.notSoLongName || object.shortName == other.somewhatLongerNameButStillGrowing || object.extraFlag == other.anotherFlag) {
+        return;
+    }
+    let x = object.veryLongOptionalProperty ?? other.alsoQuiteLongFallbackValue ?? yetAnotherFallbackValue;
+}
+",
+        "fn main() {
+    if object.veryLongPropertyName == other.notSoLongName ||
+       object.shortName == other.somewhatLongerNameButStillGrowing ||
+       object.extraFlag == other.anotherFlag {
+        return;
+    }
+    let x = object.veryLongOptionalProperty ??
+            other.alsoQuiteLongFallbackValue ??
+            yetAnotherFallbackValue;
+}
+",
+    )?;
+}
+
+test("long literal lists fill lines") {
+    let list = "0";
+    for i in 1..60 {
+        list += format(", %i", i);
+    }
+    let out = value("[" + list + "]")?;
+    let lines = out.split("\n");
+    assert!(lines.len() < 11, "packed, not one in a line:\n" + out);
+    for line in lines {
+        assert!(line.len() <= 100, line);
+    }
+}
+
+// No space is allowed between a literal or a `.field` and the `.` after it, so
+// a chain must not break there.
+test("a long receiver keeps its method on its line") {
+    let chain = repeat(".show().len()", 7);
+    value("t.len() == \"" + repeat("x", 110) + "\".len()")?;
+    for receiver in [
+        "1234567",
+        "12345.5",
+        "(\"a\")",
+        "x?",
+        "holder.field_with_a_rather_long_name",
+        "a.long_field_name_one.long_field_name_two.long_field_name_three.f",
+    ] {
+        value(receiver + chain)?;
+    }
+}
+
+// `(o.f)(1)` calls the function that the field `f` holds, and `o.f(1)` is the
+// method call.
+test("parentheses around a field that is called stay") {
+    for (written, want) in [
+        ("(o.f)(1)", "(o.f)(1)"),
+        ("((o.f))(1)", "(o.f)(1)"),
+        ("(a.b.f)(x)", "(a.b.f)(x)"),
+        ("(o.f)(1)(2)", "(o.f)(1)(2)"),
+        ("(o.f)(1).show()", "(o.f)(1).show()"),
+        ("(o?.f)(1)", "(o?.f)(1)"),
+        ("g((o.f)(1), (o.f)(2))", "g((o.f)(1), (o.f)(2))"),
+        // Around what else is called they say nothing.
+        ("(f)(1)", "f(1)"),
+        ("(m::f)(1)", "m::f(1)"),
+        ("(fs[0])(1)", "fs[0](1)"),
+        ("o.f(1)", "o.f(1)"),
+    ] {
+        let out = value(written)?;
+        assert!(out.contains("let n = " + want + ";"), written + " became:\n" + out);
+    }
+    let long = value("(o.f)(1)" + repeat(".show().len()", 7))?;
+    assert!(long.contains("(o.f)(1)"), long);
+    stable("fn main() {\n    (o.f)(1);\n}\n")?;
+}
+
+// `r? .len()` is `(r?).len()`; `r?.len()` would be optional access.
+test("what follows a `?` keeps its meaning") {
+    let chain = repeat(".show().len()", 7);
+    for written in [
+        "r? .len()",
+        "r?\n        .len()",
+        "r? .text",
+        "r? .text.len()",
+        "r? .text" + chain,
+        "r? " + chain,
+    ] {
+        let out = value(written)?;
+        assert!(out.contains("(r?)"), written + " became:\n" + out);
+    }
+    stable("fn main() {\n    let n = r?.text;\n}\n")?;
+    let optional = value("r?" + chain)?;
+    assert!(!optional.contains("(r?)"), optional);
+}
+
+test("parentheses that decide the order stay") {
+    for e in [
+        "a / (b * c)",
+        "a - (b - c)",
+        "a % (b * c)",
+        "(a ** b) ** c",
+        "a ** (b * c)",
+        "(a * b) ** c",
+        "-(a ** b)",
+        "a << (b | c)",
+        "a & (b | c)",
+        "(a ^ b) & c",
+        "a << (b << c)",
+        "a == (b == c)",
+        "a && (b || c)",
+    ] {
+        let out = value(e)?;
+        assert!(out.contains("let n = " + e + ";"), e + " became:\n" + out);
+    }
+}
+
+test("guards, alternatives, tuples and bytes in patterns") {
+    stable(
+        "fn f(S s, int c) -> int {
+    return match s {
+        S::A(n) if n > c => 1,
+        S::A(_) | S::B => 2,
+        S::C(1 | 2, x) => x,
+        default => match (c, s) {
+            (1, _) => 'a' as int,
+            default => '\\n' as int,
+        },
+    };
+}
+",
+    )?;
+}
+
+test("a comment stays where it was") {
+    stable(
+        "// The first line.
+enum E { // why
+    A, // one
+    /* two */
+    B(int),
+    // at the end
+}
+
+fn f(
+    int a, // the first
+    // the second
+    int b,
+) -> int {
+    let xs = [ // the list
+        1,
+        2,
+    ];
+    if a > b { // larger
+        return a;
+    } else { // not
+        // nothing
+    }
+    return xs // the chain
+        .iter()
+        // all of them
+        .sum();
+}
+
+// The last line.
+",
+    )?;
+}
+
+test("a comment in an empty body stays in it") {
+    stable("fn f() {
+    // nothing yet
+}
+
+class C {
+    // no field
+}
+")?;
+}
+
+test("a comment between operands stays between them") {
+    let out = laid_out("fn f() -> int {\n    return 1 + // one\n        2;\n}\n")?;
+    assert!(out.contains("// one"), out);
+    stable(out)?;
+}
+
+test("text of a template stays as it is written") {
+    stable(
+        "macro m(Expr e) -> Code {
+    return quote stmts {
+        let   x = ${e}; // of the template
+        $(e);*
+    };
+}
+",
+    )?;
+}
+
+test("what does not parse is an error and not text") {
+    let errors = match format_source("fn f( {\n") {
+        Result::Err(Failure::Syntax(list)) => list.len(),
+        default => 0,
+    };
+    assert!(errors > 0);
+}
