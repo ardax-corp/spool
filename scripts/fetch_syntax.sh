@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Fetch the packages of coil-lang that the tools written in Coil (tools/fmt and
-# tools/doc) read Coil with, into tools/.coil-lang, which their coil.toml has as a module
-# root. They are in coil-lang's self-hosted/, at the revision below.
+# Fetch the packages of coil-lang that the tools written in Coil (tools/fmt, tools/doc and
+# tools/lsp) read Coil with, into tools/.coil-lang, where their coil.toml has module roots.
+# They are in coil-lang's self-hosted/, at the revision below. tools/lsp also takes the docs
+# of the compiler's own modules into the program.
 #
 #   scripts/fetch_syntax.sh [--sources]
 #
@@ -10,12 +11,12 @@
 set -euo pipefail
 
 # coil-lang, branch feature/self-hosted.
-revision="e62d9f159072e60ea093f811bb4c86a8b8bccb7b"
+revision="6dc53141ea10ea291aa0fb62c843068bd65c0241"
 url="https://github.com/ardax-corp/coil-lang.git"
 
-wanted=(self-hosted/syntax)
+wanted=(self-hosted/syntax self-hosted/compiler self-hosted/mir compiler/src/builtin_docs)
 if [[ "${1:-}" == --sources ]]; then
-  wanted=(self-hosted tests examples compiler/src/prelude)
+  wanted=(self-hosted tests examples compiler/src/prelude compiler/src/builtin_docs)
 fi
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
