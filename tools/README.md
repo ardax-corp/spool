@@ -8,7 +8,7 @@ needs neither a build nor a release of coil.
 - [`coil-fmt/`](coil-fmt): [docs/fmt.md](docs/fmt.md)
 - [`coil-doc/`](coil-doc): [docs/coil-doc.md](docs/coil-doc.md)
 - [`coil-lsp/`](coil-lsp): [docs/lsp.md](docs/lsp.md)
-- [`coil-verify/`](coil-verify): coil-lang's
+- [`coil-verify/`](coil-verify): [docs/verify.md](docs/verify.md) and coil-lang's
   [contracts.md](https://github.com/ardax-corp/coil-lang/blob/main/docs/internals/contracts.md).
   The compiler turns contracts into SMT queries and reads the proofs back
   (`compiler::verify`); the command, the solver and the report are here. Its
@@ -24,13 +24,15 @@ They are moving from Rust to Coil, one after the other, the formatter first:
   [docs/coil-doc.md](docs/coil-doc.md#the-generator-in-coil) lists the
   differences. Its `themes/` are a copy of `coil-doc/themes`: change both.
   Releases still hold the Rust one.
-
 - [`lsp/`](lsp): `coil-lsp` in Coil, on the compiler of coil-lang's
   `self-hosted/`. It does what the Rust one does and more;
   [docs/lsp.md](docs/lsp.md#the-server-in-coil) lists the differences. Releases
   still hold the Rust one.
+- [`verify/`](verify): `coil-verify` in Coil, on the same compiler.
+  [docs/verify.md](docs/verify.md#the-prover-in-coil) lists the differences. Its
+  tests need `z3`. Releases still hold the Rust one.
 
-The others are Rust and read Coil with the `parser` crate of
+The ones in Rust read Coil with the `parser` crate of
 [coil-lang](https://github.com/ardax-corp/coil-lang), a git dependency on its
 `main`. The language server and the prover also type-check, with the
 `compiler` crate; the server's formatting and rewrites are `coil-fmt`'s
@@ -44,7 +46,7 @@ cargo run -p coil-fmt -- --check ../src
 ```
 
 The tools in Coil read it with the parser of coil-lang's `self-hosted/`, and the
-server checks it with the compiler there, which
+server and the prover check it with the compiler there, which
 `scripts/fetch_syntax.sh` gets at the revision it names:
 
 ```sh
@@ -56,7 +58,7 @@ spool build                     # target/coil-fmt
 target/coil-fmt --fix --check main.coil src tests tools
 ```
 
-`tools/doc` and `tools/lsp` are built and tested the same way.
+`tools/doc`, `tools/lsp` and `tools/verify` are built and tested the same way.
 
 **Syntax that is new in coil-lang.** `edge` release builds take coil-lang's
 newest parser and compiler and fall back to the locked revision when that does
