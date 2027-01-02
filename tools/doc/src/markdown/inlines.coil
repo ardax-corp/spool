@@ -1,0 +1,542 @@
+// The parts of a line: code, emphasis, links, HTML. The text is read into a
+// flat list of pieces, in which a run of `*` stays as it is until it is known
+// what it opens and closes; the list then folds into a tree.
+use collections::map::HashMap;
+use markdown::scan::Found;
+use markdown::scan::char_at;
+use markdown::scan::char_before;
+use markdown::scan::destination;
+use markdown::scan::html_end;
+use markdown::scan::is_mark;
+use markdown::scan::is_sign;
+use markdown::scan::is_white;
+use markdown::scan::label_end;
+use markdown::scan::mail_end;
+use markdown::scan::reference;
+use markdown::scan::same_label;
+use markdown::scan::skip_run;
+use markdown::scan::skip_space;
+use markdown::scan::title;
+use markdown::scan::uri_end;
+use markdown::tree::Inline;
+use markdown::tree::Target;
+use text::{Text, from_codepoints};
+use texts::{cut, starts_at, swap};
+
+/// What `[label]: url "title"` says.
+class Definition {
+    pub url: string,
+    pub title: string,
+}
+
+/// The labels that a text defines.
+shared class Labels {
+    pub links: HashMap<string, Definition>,
+    pub notes: HashMap<string, bool>,
+}
+
+impl Labels {
+    pub static fn new() -> Labels {
+        return new Labels(HashMap::new(), HashMap::new());
+    }
+}
+
+/// What a tag of the tree is.
+enum Wrap {
+    Emphasis,
+    Strong,
+    Struck,
+    Link(Definition),
+    Image(Definition),
+}
+
+enum Piece {
+    Leaf(Inline),
+    Open(Wrap),
+    Close,
+    Run(Run),
+}
+
+/// A run of `*`, `_` or `~`.
+shared class Run {
+    pub sign: byte,
+    /// How many signs the run had.
+    pub size: int,
+    /// How many are not used yet.
+    pub left: int,
+    pub opens: bool,
+    pub closes: bool,
+    /// What it opens, the innermost first.
+    pub opened: Vec<Wrap>,
+    /// How many it closes.
+    pub closed: int,
+}
+
+/// A `[` or `![` that may start a link.
+class Bracket {
+    /// Its piece.
+    pub at: int,
+    /// Where its text starts.
+    pub start: int,
+    pub image: bool,
+    /// Whether it may still become a link: a link holds no other link.
+    pub active: bool,
+}
+
+/// Where a link points to, and where it ends.
+class Pointed {
+    pub to: Definition,
+    pub end: int,
+}
+
+/// The parts of `text`.
+fn inlines(string text, Labels labels) -> Vec<Inline> {
+    let s = new Inliner(text, labels, 0, 0, Vec::new(), Vec::new());
+    s.run();
+    return fold(s.pieces);
+}
+
+class Inliner {
+    text: string,
+    labels: Labels,
+    i: int,
+    /// Where the plain text that is not a piece yet starts.
+    from: int,
+    pub pieces: Vec<Piece>,
+    brackets: Vec<Bracket>,
+}
+
+impl Inliner {
+    fn leaf(Inline x) {
+        self.pieces.push(Piece::Leaf(x));
+    }
+
+    /// The plain text before `end` as a piece.
+    fn flush(int end) {
+        if end > self.from {
+            self.leaf(Inline::Text(cut(self.text, self.from, end)));
+        }
+        self.from = end;
+    }
+
+    /// Replace the text from here to `end` with `x`.
+    fn take(Inline x, int end) {
+        self.flush(self.i);
+        self.leaf(x);
+        self.i = end;
+        self.from = end;
+    }
+
+    pub fn run() {
+        let s = self.text;
+        while self.i < s.len() {
+            let c = s[self.i] as int;
+            if c > 126 || (c >= 97 && c <= 122) || c == 32 {
+                self.i += 1;
+                continue;
+            }
+            match c {
+                10 => self.line_end(),
+                92 => self.backslash(),
+                96 => self.code(),
+                38 => self.entity(),
+                60 => self.angle(),
+                42 => self.signs(),
+                95 => self.signs(),
+                126 => self.signs(),
+                91 => self.bracket(1),
+                33 => {
+                    if starts_at(s, self.i + 1, "[") && !starts_at(s, self.i + 1, "[^") {
+                        self.bracket(2);
+                    } else {
+                        self.i += 1;
+                    }
+                },
+                93 => self.close(),
+                default => {
+                    self.i += 1;
+                },
+            }
+        }
+        self.flush(s.len());
+        self.match_runs(0);
+    }
+
+    fn line_end() {
+        let end = self.i;
+        while end > self.from && self.text[end - 1] == 32 {
+            end -= 1;
+        }
+        let hard = self.i - end >= 2;
+        self.flush(end);
+        self.leaf(
+            if hard {
+                Inline::Hard
+            } else {
+                Inline::Soft
+            },
+        );
+        self.i = skip_run(self.text, self.i + 1, 32 as byte);
+        self.from = self.i;
+    }
+
+    fn backslash() {
+        let n = self.i + 1;
+        if starts_at(self.text, n, "\n") {
+            self.take(Inline::Hard, skip_run(self.text, n + 1, 32 as byte));
+        } else if n < self.text.len() && is_mark(self.text[n]) {
+            self.flush(self.i);
+            self.from = n;
+            self.i = n + 1;
+        } else {
+            self.i = n;
+        }
+    }
+
+    fn code() {
+        let s = self.text;
+        let open = skip_run(s, self.i, 96 as byte);
+        let size = open - self.i;
+        let at = open;
+        while at < s.len() {
+            if s[at] != 96 {
+                at += 1;
+                continue;
+            }
+            let end = skip_run(s, at, 96 as byte);
+            if end - at == size {
+                self.take(Inline::Code(code_text(cut(s, open, at))), end);
+                return;
+            }
+            at = end;
+        }
+        self.i = open;
+    }
+
+    fn entity() {
+        match reference(self.text, self.i) {
+            Option::Some(r) => self.take(Inline::Text(r.text), r.end),
+            Option::None => {
+                self.i += 1;
+            },
+        }
+    }
+
+    fn angle() {
+        let s = self.text;
+        let uri = uri_end(s, self.i);
+        let mail = mail_end(s, self.i);
+        if uri > 0 || mail > 0 {
+            let end = if uri > 0 {
+                uri
+            } else {
+                mail
+            };
+            let shown = cut(s, self.i + 1, end - 1);
+            let url = if uri > 0 {
+                shown
+            } else {
+                "mailto:" + shown
+            };
+            self.take(Inline::Link(new Target(url, "", [Inline::Text(shown)])), end);
+            return;
+        }
+        let end = html_end(s, self.i);
+        if end > 0 {
+            self.take(Inline::Html(cut(s, self.i, end)), end);
+        } else {
+            self.i += 1;
+        }
+    }
+
+    // ---- emphasis ----
+    fn signs() {
+        let s = self.text;
+        let sign = s[self.i];
+        let end = skip_run(s, self.i, sign);
+        let size = end - self.i;
+        if sign == 126 && size > 2 {
+            self.i = end;
+            return;
+        }
+        let before = if self.i == 0 {
+            10
+        } else {
+            char_before(s, self.i)
+        };
+        let next = if end == s.len() {
+            10
+        } else {
+            char_at(s, end)
+        };
+        let left = !is_white(next) && (!is_sign(next) || is_white(before) || is_sign(before));
+        let right = !is_white(before) && (!is_sign(before) || is_white(next) || is_sign(next));
+        // `_` and `~` inside a word are part of it.
+        let inside = sign == 95 || (sign == 126 && size == 1);
+        let opens = (left || (sign == 126 && size == 2 && !is_white(next))) &&
+                    (!inside || !right || is_sign(before));
+        let closes = right && (!inside || !left || is_sign(next));
+        self.flush(self.i);
+        self.pieces.push(Piece::Run(new Run(sign, size, size, opens, closes, Vec::new(), 0)));
+        self.i = end;
+        self.from = end;
+    }
+
+    /// Match the runs after piece `from` with one another.
+    fn match_runs(int from) {
+        let runs: Vec<Run> = Vec::new();
+        for k in from..self.pieces.len() {
+            if let Piece::Run(r) = self.pieces[k] {
+                if r.left > 0 {
+                    runs.push(r);
+                }
+            }
+        }
+        // `open` holds the runs that may still open something.
+        let open: Vec<Run> = Vec::new();
+        for r in runs {
+            while r.closes && r.left > 0 {
+                let k = open.len() - 1;
+                while k >= 0 && !matches(open[k], r) {
+                    k -= 1;
+                }
+                if k < 0 {
+                    break;
+                }
+                let o = open[k];
+                // What stands between them stays as it is.
+                while open.len() > k + 1 {
+                    open.pop();
+                }
+                let wrap = Wrap::Emphasis;
+                let used = 1;
+                if r.sign == 126 {
+                    wrap = Wrap::Struck;
+                    used = r.left;
+                } else if o.left >= 2 && r.left >= 2 {
+                    wrap = Wrap::Strong;
+                    used = 2;
+                }
+                o.left -= used;
+                r.left -= used;
+                o.opened.push(wrap);
+                r.closed += 1;
+                if o.left == 0 {
+                    open.pop();
+                }
+            }
+            if r.opens && r.left > 0 {
+                open.push(r);
+            }
+        }
+        // None of them can match anything that comes later.
+        for r in runs {
+            r.opens = false;
+            r.closes = false;
+        }
+    }
+
+    // ---- links ----
+    /// Whether the label is `[^name]` and the text has that note.
+    fn is_note(int start, int end) -> bool {
+        return starts_at(self.text, start, "[^") &&
+               self.labels.notes.contains(same_label(cut(self.text, start + 2, end - 1)));
+    }
+
+    fn bracket(int size) {
+        let s = self.text;
+        let end = label_end(s, self.i);
+        if size == 1 && end > 0 && self.is_note(self.i, end) {
+            self.take(Inline::NoteRef(cut(s, self.i + 2, end - 1)), end);
+            return;
+        }
+        self.flush(self.i);
+        self.brackets.push(new Bracket(self.pieces.len(), self.i + size, size == 2, true));
+        self.leaf(Inline::Text(cut(s, self.i, self.i + size)));
+        self.i += size;
+        self.from = self.i;
+    }
+
+    fn close() {
+        let at = self.i;
+        let found: Option<Pointed> = Option::None;
+        if self.brackets.len() > 0 {
+            let b = self.brackets[self.brackets.len() - 1];
+            if b.active {
+                found = self.target(b, at);
+            }
+            if found.is_none() {
+                self.brackets.pop();
+            }
+        }
+        match found {
+            Option::None => {
+                self.i += 1;
+            },
+            Option::Some(p) => {
+                let last = self.brackets.len() - 1;
+                let b = self.brackets[last];
+                self.flush(at);
+                self.match_runs(b.at);
+                self.pieces[b.at] = Piece::Open(
+                    if b.image {
+                        Wrap::Image(p.to)
+                    } else {
+                        Wrap::Link(p.to)
+                    },
+                );
+                self.pieces.push(Piece::Close);
+                self.brackets.pop();
+                if !b.image {
+                    for k in 0..last {
+                        if !self.brackets[k].image {
+                            self.brackets[k].active = false;
+                        }
+                    }
+                }
+                self.i = p.end;
+                self.from = p.end;
+            },
+        }
+    }
+
+    /// What the link that closes at `at` points to, and where it ends.
+    fn target(Bracket b, int at) -> Option<Pointed> {
+        let s = self.text;
+        if starts_at(s, at + 1, "(") {
+            let direct = inline_target(s, at + 2);
+            if direct.is_some() {
+                return direct;
+            }
+        }
+        let end = at + 1;
+        let label = cut(s, b.start, at);
+        if starts_at(s, at + 1, "[]") {
+            end = at + 3;
+        } else {
+            let second = label_end(s, at + 1);
+            if second > 0 && !self.is_note(at + 1, second) {
+                label = cut(s, at + 2, second - 1);
+                end = second;
+            }
+        }
+        if label_end("[" + label + "]", 0) != label.len() + 2 {
+            return Option::None;
+        }
+        return match self.labels.links.get(same_label(label)) {
+            Option::Some(def) => Option::Some(new Pointed(def, end)),
+            Option::None => Option::None,
+        };
+    }
+}
+
+/// Whether `close` closes what `open` opens.
+fn matches(Run open, Run close) -> bool {
+    if open.sign != close.sign {
+        return false;
+    }
+    if open.sign == 126 {
+        return open.left == close.left;
+    }
+    // A run that can do both does not close one whose size adds up to a
+    // multiple of three with it.
+    return !((open.closes || close.opens) &&
+             close.size % 3 != 0 &&
+             (open.size + close.size) % 3 == 0);
+}
+
+/// `url "title")` after a `(`.
+fn inline_target(string s, int start) -> Option<Pointed> {
+    let i = skip_space(s, start);
+    if starts_at(s, i, ")") {
+        return Option::Some(new Pointed(new Definition("", ""), i + 1));
+    }
+    let url = destination(s, i)?;
+    i = skip_space(s, url.end);
+    let name = "";
+    if i > url.end {
+        if let Option::Some(t) = title(s, i) {
+            name = t.text;
+            i = skip_space(s, t.end);
+        }
+    }
+    return if starts_at(s, i, ")") {
+        Option::Some(new Pointed(new Definition(url.text, name), i + 1))
+    } else {
+        Option::None
+    };
+}
+
+/// The text of a code span: line ends are spaces, and one space at both ends
+/// goes.
+fn code_text(string s) -> string {
+    let out = swap(s, "\n", " ");
+    if out.len() > 2 && starts_at(out, 0, " ") && out[out.len() - 1] == 32 && out.trim() != "" {
+        return cut(out, 1, out.len() - 1);
+    }
+    return out;
+}
+
+// ---- the tree ----
+/// A part whose end is not read yet.
+class Level {
+    pub wrap: Option<Wrap>,
+    pub parts: Vec<Inline>,
+}
+
+fn fold(Vec<Piece> pieces) -> Vec<Inline> {
+    let tree = new Tree([new Level(Option::None, Vec::new())]);
+    for p in pieces {
+        tree.add(p);
+    }
+    return tree.levels[0].parts;
+}
+
+class Tree {
+    /// The open parts, each in the one before it.
+    pub levels: Vec<Level>,
+}
+
+impl Tree {
+    pub fn add(Piece p) {
+        match p {
+            Piece::Leaf(x) => self.push(x),
+            Piece::Open(w) => self.levels.push(new Level(Option::Some(w), Vec::new())),
+            Piece::Close => self.close(),
+            Piece::Run(r) => {
+                for _ in 0..r.closed {
+                    self.close();
+                }
+                if r.left > 0 {
+                    self.push(Inline::Text(from_codepoints([r.sign as int]).repeat(r.left)));
+                }
+                let k = r.opened.len() - 1;
+                while k >= 0 {
+                    self.levels.push(new Level(Option::Some(r.opened[k]), Vec::new()));
+                    k -= 1;
+                }
+            },
+        }
+    }
+
+    fn push(Inline x) {
+        self.levels[self.levels.len() - 1].parts.push(x);
+    }
+
+    fn close() {
+        let level = self.levels[self.levels.len() - 1];
+        self.levels.pop();
+        let parts = level.parts;
+        if let Option::Some(w) = level.wrap {
+            self.push(
+                match w {
+                    Wrap::Emphasis => Inline::Emphasis(parts),
+                    Wrap::Strong => Inline::Strong(parts),
+                    Wrap::Struck => Inline::Struck(parts),
+                    Wrap::Link(d) => Inline::Link(new Target(d.url, d.title, parts)),
+                    Wrap::Image(d) => Inline::Image(new Target(d.url, d.title, parts)),
+                },
+            );
+        }
+    }
+}

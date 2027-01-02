@@ -1,0 +1,99 @@
+// A Markdown text, parsed.
+/// A part of the text that stands on its own lines.
+enum Block {
+    Paragraph(Vec<Inline>),
+    /// The text of an item of a tight list, which is no paragraph.
+    Plain(Vec<Inline>),
+    Heading(Title),
+    Code(CodeText),
+    Quote(Vec<Block>),
+    List(ListOf),
+    Table(Grid),
+    Html(string),
+    Rule,
+    Note(NoteText),
+}
+
+class Title {
+    pub level: int,
+    /// From `{#id}` after the text.
+    pub id: Option<string>,
+    pub text: Vec<Inline>,
+}
+
+class CodeText {
+    /// What stands after the fence; none for an indented block.
+    pub info: Option<string>,
+    pub text: string,
+}
+
+class ListOf {
+    /// The first number, if the items have numbers.
+    pub start: Option<int>,
+    pub items: Vec<Vec<Block>>,
+}
+
+enum Align {
+    Unset,
+    Left,
+    Center,
+    Right,
+}
+
+class Grid {
+    pub aligns: Vec<Align>,
+    /// The heading row comes first.
+    pub rows: Vec<Vec<Vec<Inline>>>,
+}
+
+/// `[^name]: text`.
+class NoteText {
+    pub name: string,
+    pub body: Vec<Block>,
+}
+
+/// A part of a line.
+enum Inline {
+    Text(string),
+    Code(string),
+    Html(string),
+    /// A line end in the source.
+    Soft,
+    /// A line end that is kept.
+    Hard,
+    Emphasis(Vec<Inline>),
+    Strong(Vec<Inline>),
+    Struck(Vec<Inline>),
+    Link(Target),
+    Image(Target),
+    /// `[^name]`
+    NoteRef(string),
+}
+
+/// A link or an image.
+class Target {
+    pub url: string,
+    pub title: string,
+    pub text: Vec<Inline>,
+}
+
+/// The text without its markup.
+fn text_of(Vec<Inline> parts) -> string {
+    let out = "";
+    for p in parts {
+        out += match p {
+            Inline::Text(s) => s,
+            Inline::Code(s) => s,
+            Inline::Html(_) => "",
+            Inline::Soft => "",
+            Inline::Hard => "",
+            Inline::NoteRef(_) => "",
+            Inline::Emphasis(inner) => text_of(inner),
+            Inline::Strong(inner) => text_of(inner),
+            Inline::Struck(inner) => text_of(inner),
+            Inline::Link(t) => text_of(t.text),
+            Inline::Image(t) => text_of(t.text),
+        };
+    }
+    return out;
+}

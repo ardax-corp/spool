@@ -1,0 +1,133 @@
+// Markdown for a man page: headings are `.SS`, code is `.EX`, items `.IP`.
+use markdown::blocks::parse_markdown;
+use markdown::tree::Block;
+use markdown::tree::Inline;
+use text::Text;
+use texts::{lines_of, starts_at, swap};
+
+fn to_roff(string md) -> string {
+    let w = new Writer("", "");
+    w.blocks(parse_markdown(md), false);
+    w.flush();
+    return w.out;
+}
+
+/// `\` and `-` mean something to roff.
+fn escape_roff(string s) -> string {
+    return swap(swap(s, "\\", "\\e"), "-", "\\-");
+}
+
+/// A line that starts with `.` or `'` would be a request.
+fn roff_line(string s) -> string {
+    return if starts_at(s, 0, ".") || starts_at(s, 0, "'") {
+        "\\&" + s
+    } else {
+        s
+    };
+}
+
+class Writer {
+    pub out: string,
+    /// The text that is not written yet.
+    line: string,
+}
+
+impl Writer {
+    pub fn flush() {
+        let t = self.line.trim();
+        if t != "" {
+            self.out = self.out + roff_line(t) + "\n";
+        }
+        self.line = "";
+    }
+
+    pub fn blocks(Vec<Block> list, bool inside) {
+        for b in list {
+            match b {
+                Block::Plain(parts) => self.parts(parts),
+                Block::Paragraph(parts) => {
+                    self.flush();
+                    if !inside {
+                        self.out += ".PP\n";
+                    }
+                    self.parts(parts);
+                    self.flush();
+                },
+                Block::Heading(h) => {
+                    self.flush();
+                    self.line = ".SS ";
+                    self.parts(h.text);
+                    self.out = self.out + self.line.trim() + "\n";
+                    self.line = "";
+                },
+                Block::Code(c) => {
+                    self.flush();
+                    self.out += ".PP\n.RS 4\n.EX\n";
+                    for l in lines_of(c.text) {
+                        self.out = self.out + roff_line(escape_roff(l)) + "\n";
+                    }
+                    self.out += ".EE\n.RE\n";
+                },
+                Block::Quote(body) => self.blocks(body, inside),
+                Block::List(l) => {
+                    self.flush();
+                    for item in l.items {
+                        self.flush();
+                        self.out += ".IP \\(bu 2\n";
+                        self.blocks(item, true);
+                        self.flush();
+                    }
+                },
+                Block::Table(t) => {
+                    self.flush();
+                    for row in t.rows {
+                        for i in 0..row.len() {
+                            if i > 0 {
+                                self.line += " \\(em ";
+                            }
+                            self.parts(row[i]);
+                        }
+                        self.out += ".IP\n";
+                        self.flush();
+                    }
+                },
+                Block::Html(_) => {},
+                Block::Rule => {},
+                Block::Note(n) => self.blocks(n.body, inside),
+            }
+        }
+    }
+
+    fn font(string name, Vec<Inline> inner) {
+        self.line += name;
+        self.parts(inner);
+        self.line += "\\fR";
+    }
+
+    fn parts(Vec<Inline> list) {
+        for p in list {
+            match p {
+                Inline::Text(s) => {
+                    self.line += escape_roff(s);
+                },
+                Inline::Code(s) => {
+                    self.line = self.line + "\\fB" + escape_roff(s) + "\\fR";
+                },
+                Inline::Html(_) => {},
+                Inline::Soft => {
+                    self.line += " ";
+                },
+                Inline::Hard => {
+                    self.flush();
+                    self.out += ".br\n";
+                },
+                Inline::Emphasis(inner) => self.font("\\fI", inner),
+                Inline::Strong(inner) => self.font("\\fB", inner),
+                Inline::Struck(inner) => self.parts(inner),
+                Inline::Link(t) => self.parts(t.text),
+                Inline::Image(t) => self.parts(t.text),
+                Inline::NoteRef(_) => {},
+            }
+        }
+    }
+}

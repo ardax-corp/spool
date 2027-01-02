@@ -1,0 +1,1003 @@
+// The blocks of a Markdown text, line by line. Each line first goes on with
+// the blocks that are open, then may start new ones, and its rest is text of
+// the last one. The text is split into its parts once all link definitions
+// are known.
+use collections::map::HashMap;
+use conv::parse_int;
+use markdown::inlines::Definition;
+use markdown::inlines::Labels;
+use markdown::inlines::inlines;
+use markdown::scan::destination;
+use markdown::scan::html_end;
+use markdown::scan::label_end;
+use markdown::scan::next_line;
+use markdown::scan::same_label;
+use markdown::scan::skip_blank;
+use markdown::scan::skip_run;
+use markdown::scan::skip_space;
+use markdown::scan::tag_end;
+use markdown::scan::title;
+use markdown::scan::unescape;
+use markdown::tree::Align;
+use markdown::tree::Block;
+use markdown::tree::CodeText;
+use markdown::tree::Grid;
+use markdown::tree::Inline;
+use markdown::tree::ListOf;
+use markdown::tree::NoteText;
+use markdown::tree::Title;
+use text::{Joined, Searchable, Text};
+use texts::{cut, is_digit, is_space, lines_of, split_words, starts_at, tail};
+
+/// Parse a Markdown text: CommonMark with tables, `~~struck~~` text,
+/// footnotes and `{#id}` after headings.
+fn parse_markdown(string source) -> Vec<Block> {
+    let root = Node::new(Kind::Document, 0);
+    let reader = new Reader([root], Labels::new(), "", 0, 0, 0, 0, 0, 0, false, false);
+    return build(root.kids, reader.read_all(source));
+}
+
+enum Kind {
+    Document,
+    Quote,
+    List(Marker),
+    Item(Marker),
+    Note(string),
+    Paragraph,
+    Heading(int),
+    Fence(FenceMark),
+    Indented,
+    /// The kind of its start, 1 to 7.
+    Html(int),
+    Table(Vec<Align>),
+    Rule,
+}
+
+/// What an item starts with.
+class Marker {
+    /// `-`, `+`, `*`, `.` or `)`.
+    pub sign: byte,
+    pub number: Option<int>,
+    /// The byte after it.
+    pub end: int,
+    /// The columns before the text of the item.
+    pub width: int,
+}
+
+class FenceMark {
+    pub sign: byte,
+    pub size: int,
+    pub indent: int,
+    pub info: string,
+}
+
+/// A block while it is read.
+shared class Node {
+    pub kind: Kind,
+    pub kids: Vec<Node>,
+    pub text: string,
+    pub first: int,
+    pub last: int,
+}
+
+impl Node {
+    pub static fn new(Kind kind, int line) -> Node {
+        return new Node(kind, Vec::new(), "", line, line);
+    }
+
+    /// Whether lines go into it as they are.
+    pub fn takes_lines() -> bool {
+        return match self.kind {
+            Kind::Fence(_) => true,
+            Kind::Indented => true,
+            Kind::Html(_) => true,
+            default => false,
+        };
+    }
+
+    pub fn is_paragraph() -> bool {
+        return match self.kind {
+            Kind::Paragraph => true,
+            default => false,
+        };
+    }
+
+    pub fn is_note() -> bool {
+        return match self.kind {
+            Kind::Note(_) => true,
+            default => false,
+        };
+    }
+
+    pub fn can_hold(Kind kind) -> bool {
+        let item = match kind {
+            Kind::Item(_) => true,
+            default => false,
+        };
+        return match self.kind {
+            Kind::Document => !item,
+            Kind::Quote => !item,
+            Kind::Item(_) => !item,
+            Kind::Note(_) => !item,
+            Kind::List(_) => item,
+            default => false,
+        };
+    }
+}
+
+/// What an open block says about the next line.
+enum Goes {
+    On,
+    Ends,
+    /// The line is used up.
+    Done,
+}
+
+class Reader {
+    /// The open blocks, each in the one before it.
+    open: Vec<Node>,
+    labels: Labels,
+    line: string,
+    number: int,
+    /// The byte that is next, and its column.
+    at: int,
+    column: int,
+    /// The first byte that is no space, and its column.
+    word: int,
+    word_column: int,
+    indent: int,
+    blank: bool,
+    /// Whether `at` is a tab of which a part is used.
+    inside_tab: bool,
+}
+
+impl Reader {
+    fn find_word() {
+        let s = self.line;
+        let i = self.at;
+        let column = self.column;
+        while i < s.len() {
+            if s[i] == 32 {
+                column += 1;
+            } else if s[i] == 9 {
+                column += 4 - column % 4;
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        self.word = i;
+        self.word_column = column;
+        self.indent = column - self.column;
+        self.blank = i == s.len();
+    }
+
+    /// Go on by `n` columns, which are spaces and tabs.
+    fn skip_columns(int n) {
+        while n > 0 && self.at < self.line.len() {
+            if self.line[self.at] == 9 {
+                let wide = 4 - self.column % 4;
+                self.inside_tab = wide > n;
+                let step = if wide > n {
+                    n
+                } else {
+                    wide
+                };
+                self.column += step;
+                n -= step;
+                if !self.inside_tab {
+                    self.at += 1;
+                }
+            } else {
+                self.inside_tab = false;
+                self.at += 1;
+                self.column += 1;
+                n -= 1;
+            }
+        }
+    }
+
+    /// Go on to byte `at`, past text without tabs.
+    fn skip_to(int at) {
+        self.column += at - self.at;
+        self.at = at;
+        self.inside_tab = false;
+    }
+
+    fn to_word() {
+        self.at = self.word;
+        self.column = self.word_column;
+        self.inside_tab = false;
+    }
+
+    /// Past one space or one column of a tab, if there is one.
+    fn skip_one() {
+        if self.at < self.line.len() && (self.line[self.at] == 32 || self.line[self.at] == 9) {
+            self.skip_columns(1);
+        }
+    }
+
+    fn tip() -> Node {
+        return self.open[self.open.len() - 1];
+    }
+
+    /// Add the rest of the line to the last block.
+    fn add_line() {
+        let node = self.tip();
+        if self.inside_tab {
+            self.at += 1;
+            node.text += " ".repeat(4 - self.column % 4);
+        }
+        node.text += tail(self.line, self.at);
+        node.text += "\n";
+    }
+
+    /// Open a block in the innermost block that can hold it.
+    fn start(Kind kind) -> Node {
+        while !self.tip().can_hold(kind) {
+            self.finish(self.number - 1);
+        }
+        let node = Node::new(kind, self.number);
+        self.tip().kids.push(node);
+        self.open.push(node);
+        return node;
+    }
+
+    /// Close the blocks after the first `keep`.
+    fn close_to(int keep) {
+        while self.open.len() > keep {
+            self.finish(self.number - 1);
+        }
+    }
+
+    /// Close the last block, whose last line is `line`.
+    fn finish(int line) {
+        let node = self.tip();
+        self.open.pop();
+        node.last = line;
+        match node.kind {
+            Kind::Paragraph => {
+                self.define(node);
+                if node.text == "" {
+                    let parent = self.tip();
+                    parent.kids.pop();
+                }
+            },
+            Kind::Indented => {
+                let lines = lines_of(node.text);
+                while lines.len() > 0 && lines[lines.len() - 1].trim() == "" {
+                    lines.pop();
+                }
+                node.text = lines.join("\n") + "\n";
+                node.last = node.first + lines.len() - 1;
+            },
+            Kind::Item(_) => {
+                node.last = if node.kids.len() > 0 {
+                    node.kids[node.kids.len() - 1].last
+                } else {
+                    node.first
+                };
+            },
+            Kind::List(_) => {
+                node.last = node.kids[node.kids.len() - 1].last;
+            },
+            default => {},
+        }
+    }
+
+    /// Take the link definitions off the start of a paragraph.
+    fn define(Node node) {
+        let s = node.text;
+        let i = 0;
+        while starts_at(s, i, "[") {
+            match definition(s, i) {
+                Option::Some(d) => {
+                    if !self.labels.links.contains(d.label) {
+                        self.labels.links.insert(d.label, d.says);
+                    }
+                    i = skip_space(s, d.end);
+                },
+                Option::None => {
+                    break;
+                },
+            }
+        }
+        node.text = tail(s, i);
+    }
+
+    // ---- one line ----
+    pub fn read_all(string source) -> Labels {
+        for line in lines_of(source) {
+            self.number += 1;
+            self.line = line;
+            self.read();
+        }
+        while self.open.len() > 0 {
+            self.finish(self.number);
+        }
+        return self.labels;
+    }
+
+    fn read() {
+        self.at = 0;
+        self.column = 0;
+        self.inside_tab = false;
+        let kept = 1;
+        while kept < self.open.len() {
+            self.find_word();
+            match self.goes_on(self.open[kept]) {
+                Goes::On => {
+                    kept += 1;
+                },
+                Goes::Ends => {
+                    break;
+                },
+                Goes::Done => {
+                    return;
+                },
+            }
+        }
+        let all = kept == self.open.len();
+        let node = self.open[kept - 1];
+        let leaf = node.takes_lines();
+        while !leaf {
+            self.find_word();
+            if self.blank {
+                break;
+            }
+            let more = self.starts(node, kept);
+            if more == 0 {
+                break;
+            }
+            if more == 3 {
+                return;
+            }
+            // Something has started, so the blocks that did not go on ended.
+            all = true;
+            node = self.tip();
+            kept = self.open.len();
+            leaf = more == 2;
+        }
+        if !all && !self.blank && self.tip().is_paragraph() {
+            // A paragraph also goes on where its block does not.
+            self.to_word();
+            self.add_line();
+            return;
+        }
+        self.close_to(kept);
+        if node.takes_lines() {
+            self.add_line();
+            if let Kind::Html(n) = node.kind {
+                if html_ends(n, tail(self.line, self.at)) {
+                    self.finish(self.number);
+                }
+            }
+            return;
+        }
+        if self.blank || self.word >= self.line.len() {
+            return;
+        }
+        match node.kind {
+            Kind::Table(_) => {},
+            Kind::Paragraph => {},
+            Kind::Heading(_) => {
+                return;
+            },
+            Kind::Rule => {
+                return;
+            },
+            default => {
+                self.start(Kind::Paragraph);
+            },
+        }
+        self.to_word();
+        self.add_line();
+    }
+
+    fn goes_on(Node node) -> Goes {
+        return match node.kind {
+            Kind::Document => Goes::On,
+            Kind::List(_) => Goes::On,
+            Kind::Quote => {
+                if self.indent < 4 && starts_at(self.line, self.word, ">") {
+                    self.to_word();
+                    self.skip_to(self.at + 1);
+                    self.skip_one();
+                    Goes::On
+                } else {
+                    Goes::Ends
+                }
+            },
+            Kind::Item(m) => {
+                if self.blank {
+                    if node.kids.len() == 0 {
+                        Goes::Ends
+                    } else {
+                        self.to_word();
+                        Goes::On
+                    }
+                } else if self.indent >= m.width {
+                    self.skip_columns(m.width);
+                    Goes::On
+                } else {
+                    Goes::Ends
+                }
+            },
+            Kind::Note(_) => {
+                if self.blank {
+                    self.to_word();
+                    Goes::On
+                } else if self.indent >= 4 {
+                    self.skip_columns(4);
+                    Goes::On
+                } else {
+                    Goes::Ends
+                }
+            },
+            Kind::Fence(f) => {
+                if self.indent < 4 && closes_fence(tail(self.line, self.word), f) {
+                    self.finish(self.number);
+                    Goes::Done
+                } else {
+                    let n = f.indent;
+                    while n > 0 && self.at < self.line.len() && is_space(self.line[self.at]) {
+                        self.skip_columns(1);
+                        n -= 1;
+                    }
+                    Goes::On
+                }
+            },
+            Kind::Indented => {
+                if self.indent >= 4 {
+                    self.skip_columns(4);
+                    Goes::On
+                } else if self.blank {
+                    self.to_word();
+                    Goes::On
+                } else {
+                    Goes::Ends
+                }
+            },
+            Kind::Html(n) => ends_if(self.blank && n >= 6),
+            Kind::Paragraph => ends_if(self.blank),
+            // A lone `|` is no row.
+            Kind::Table(_) => ends_if(self.blank || tail(self.line, self.word).trim() == "|"),
+            Kind::Heading(_) => Goes::Ends,
+            Kind::Rule => Goes::Ends,
+        };
+    }
+
+    /// Start a block at the word of the line: 0 if there is none, 1 if more
+    /// may start in it, 2 if the rest is its text, 3 if the line is used up.
+    fn starts(Node node, int kept) -> int {
+        let s = self.line;
+        let paragraph = node.is_paragraph();
+        if self.indent >= 4 {
+            if self.tip().is_paragraph() {
+                return 0;
+            }
+            self.close_to(kept);
+            self.skip_columns(4);
+            self.start(Kind::Indented);
+            return 2;
+        }
+        let i = self.word;
+        let c = s[i] as int;
+        if c == 62 {
+            self.close_to(kept);
+            self.to_word();
+            self.skip_to(i + 1);
+            self.skip_one();
+            self.start(Kind::Quote);
+            return 1;
+        }
+        if c == 35 {
+            let end = skip_run(s, i, 35 as byte);
+            if end - i <= 6 && (end == s.len() || s[end] == 32 || s[end] == 9) {
+                self.close_to(kept);
+                let h = self.start(Kind::Heading(end - i));
+                h.text = heading_text(tail(s, end));
+                return 3;
+            }
+        }
+        if c == 96 || c == 126 {
+            let end = skip_run(s, i, s[i]);
+            let info = tail(s, end);
+            if end - i >= 3 && !(c == 96 && info.contains("`")) {
+                self.close_to(kept);
+                self.start(
+                    Kind::Fence(new FenceMark(s[i], end - i, self.indent, unescape(info.trim()))),
+                );
+                return 3;
+            }
+        }
+        if c == 60 {
+            let n = html_start(tail(s, i));
+            let lazy = kept < self.open.len() && self.tip().is_paragraph();
+            if n > 0 && (n < 7 || !(paragraph || lazy)) {
+                self.close_to(kept);
+                self.start(Kind::Html(n));
+                return 2;
+            }
+        }
+        if paragraph && (c == 61 || c == 45) {
+            let end = skip_run(s, i, s[i]);
+            if skip_blank(s, end) == s.len() {
+                self.define(node);
+                if node.text != "" {
+                    node.kind = Kind::Heading(
+                        if c == 61 {
+                            1
+                        } else {
+                            2
+                        },
+                    );
+                    self.close_to(kept);
+                    return 3;
+                }
+            }
+        }
+        if paragraph && (c == 124 || c == 45 || c == 58) && self.table(node) {
+            return 3;
+        }
+        if (c == 42 || c == 45 || c == 95) && is_rule(s, i) {
+            self.close_to(kept);
+            self.start(Kind::Rule);
+            return 3;
+        }
+        if c == 91 && starts_at(s, i, "[^") {
+            let end = label_end(s, i);
+            let name = cut(s, i + 2, end - 1);
+            if name.trim() != "" && starts_at(s, end, ":") {
+                // A note does not stand in another one.
+                let note = 0;
+                while note < kept && !self.open[note].is_note() {
+                    note += 1;
+                }
+                self.close_to(note);
+                self.start(Kind::Note(name));
+                self.labels.notes.insert(same_label(name), true);
+                self.to_word();
+                self.skip_to(end + 1);
+                return 1;
+            }
+        }
+        if let Option::Some(m) = marker(s, i) {
+            if !paragraph || (tail(s, m.end).trim() != "" && (m.number ?? 1) == 1) {
+                self.close_to(kept);
+                self.item(m);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    /// Start an item.
+    fn item(Marker m) {
+        let end = m.end;
+        let indent = self.indent;
+        let sign = end - self.word;
+        self.to_word();
+        self.skip_to(end);
+        let at = self.at;
+        let column = self.column;
+        let inside = self.inside_tab;
+        self.find_word();
+        let space = self.indent;
+        if self.blank || space > 4 {
+            // Only one space belongs to the item: the rest is empty or code.
+            space = 1;
+        }
+        self.at = at;
+        self.column = column;
+        self.inside_tab = inside;
+        self.skip_columns(space);
+        m.width = indent + sign + space;
+        let goes = match self.tip().kind {
+            Kind::List(l) => l.sign == m.sign,
+            default => false,
+        };
+        if !goes {
+            if let Kind::List(_) = self.tip().kind {
+                self.finish(self.number - 1);
+            }
+            self.start(Kind::List(m));
+        }
+        self.start(Kind::Item(m));
+    }
+
+    /// Make a table of a paragraph whose last line is its heading, if this
+    /// line is the one under the heading.
+    fn table(Node node) -> bool {
+        let aligns = match table_line(tail(self.line, self.word)) {
+            Option::Some(a) => a,
+            Option::None => {
+                return false;
+            },
+        };
+        let lines = lines_of(node.text);
+        let head = lines[lines.len() - 1];
+        // In the middle of a paragraph, the heading starts with `|`.
+        if cells(head).len() != aligns.len() || (lines.len() > 1 && !starts_at(head, 0, "|")) {
+            return false;
+        }
+        lines.pop();
+        node.text = if lines.len() > 0 {
+            lines.join("\n") + "\n"
+        } else {
+            ""
+        };
+        if lines.len() > 0 {
+            self.finish(self.number - 2);
+            self.start(Kind::Table(aligns)).text = head + "\n";
+        } else {
+            node.kind = Kind::Table(aligns);
+            node.text = head + "\n";
+        }
+        return true;
+    }
+}
+
+fn ends_if(bool ends) -> Goes {
+    return if ends {
+        Goes::Ends
+    } else {
+        Goes::On
+    };
+}
+
+// ---- starts and ends of blocks ----
+/// Where `{…}` at the end of a heading starts, or its end if it has none.
+fn block_start(string s) -> int {
+    let n = s.len();
+    if n == 0 || s[n - 1] != 125 {
+        return n;
+    }
+    let i = n - 2;
+    while i >= 0 && s[i] != 123 {
+        let c = s[i] as int;
+        if c == 125 || c == 60 || c == 62 || c == 92 || c == 10 {
+            return n;
+        }
+        i -= 1;
+    }
+    return if i < 0 {
+        n
+    } else {
+        i
+    };
+}
+
+/// The text of `# text ## {#id}`, without the signs.
+fn heading_text(string rest) -> string {
+    let s = rest.trim();
+    let open = block_start(s);
+    return if open < s.len() {
+        without_signs(cut(s, 0, open).trim()) + " " + tail(s, open)
+    } else {
+        without_signs(s)
+    };
+}
+
+fn without_signs(string s) -> string {
+    let end = s.len();
+    while end > 0 && s[end - 1] == 35 {
+        end -= 1;
+    }
+    if end == 0 {
+        return "";
+    }
+    return if is_space(s[end - 1]) {
+        cut(s, 0, end).trim()
+    } else {
+        s
+    };
+}
+
+fn closes_fence(string s, FenceMark f) -> bool {
+    let end = skip_run(s, 0, f.sign);
+    return end >= f.size && skip_blank(s, end) == s.len();
+}
+
+/// Three or more of one sign, with spaces anywhere.
+fn is_rule(string s, int i) -> bool {
+    let sign = s[i];
+    let n = 0;
+    while i < s.len() {
+        if s[i] == sign {
+            n += 1;
+        } else if s[i] != 32 && s[i] != 9 {
+            return false;
+        }
+        i += 1;
+    }
+    return n >= 3;
+}
+
+/// The sign and the number of an item that starts here.
+fn marker(string s, int start) -> Option<Marker> {
+    let i = start;
+    let number: Option<int> = Option::None;
+    while i < s.len() && is_digit(s[i]) {
+        i += 1;
+    }
+    if i >= s.len() || i - start > 9 {
+        return Option::None;
+    }
+    let c = s[i] as int;
+    if i > start {
+        if c != 46 && c != 41 {
+            return Option::None;
+        }
+        number = parse_int(cut(s, start, i)).ok();
+    } else if c != 42 && c != 43 && c != 45 {
+        return Option::None;
+    }
+    if i + 1 < s.len() && s[i + 1] != 32 && s[i + 1] != 9 {
+        return Option::None;
+    }
+    return Option::Some(new Marker(s[i], number, i + 1, 0));
+}
+
+const BLOCK_TAGS = " address article aside base basefont blockquote body caption center col colgroup dd details dialog dir div dl dt" + " fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link" + " main menu menuitem nav noframes ol optgroup option p param search section summary table tbody td tfoot th thead" +
+                   " title tr track ul ";
+
+const TEXT_TAGS = " script pre textarea style ";
+
+/// Which kind of HTML block the line starts, 1 to 7; 0 if none.
+fn html_start(string s) -> int {
+    if starts_at(s, 0, "<!--") {
+        return 2;
+    }
+    if starts_at(s, 0, "<?") {
+        return 3;
+    }
+    if starts_at(s, 0, "<![CDATA[") {
+        return 5;
+    }
+    if starts_at(s, 0, "<!") {
+        return if html_end(s + ">", 0) > 0 {
+            4
+        } else {
+            0
+        };
+    }
+    let close = starts_at(s, 0, "</");
+    let from = if close {
+        2
+    } else {
+        1
+    };
+    let end = from;
+    while end < s.len() && !is_space(s[end]) && s[end] != 62 && s[end] != 47 {
+        end += 1;
+    }
+    let name = " " + cut(s, from, end).to_lower() + " ";
+    let plain = end == s.len() || s[end] != 47;
+    if end > from && !close && plain && TEXT_TAGS.contains(name) {
+        return 1;
+    }
+    if end > from && (plain || starts_at(s, end, "/>")) && BLOCK_TAGS.contains(name) {
+        return 6;
+    }
+    let whole = tag_end(s, 0);
+    return if whole > 0 && skip_blank(s, whole) == s.len() {
+        7
+    } else {
+        0
+    };
+}
+
+/// Whether the line ends an HTML block of kind `n`.
+fn html_ends(int n, string s) -> bool {
+    return match n {
+        1 => {
+            let low = s.to_lower();
+            low.contains("</script>") ||
+            low.contains("</pre>") ||
+            low.contains("</textarea>") ||
+            low.contains("</style>")
+        },
+        2 => s.contains("-->"),
+        3 => s.contains("?>"),
+        4 => s.contains(">"),
+        5 => s.contains("]]>"),
+        default => false,
+    };
+}
+
+/// A definition that was read.
+class Defined {
+    pub label: string,
+    pub says: Definition,
+    pub end: int,
+}
+
+/// `[label]: url "title"`.
+fn definition(string s, int start) -> Option<Defined> {
+    let end = label_end(s, start);
+    if end < 0 || !starts_at(s, end, ":") {
+        return Option::None;
+    }
+    let label = same_label(cut(s, start + 1, end - 1));
+    let url = destination(s, skip_space(s, end + 1))?;
+    let after = skip_blank(s, url.end);
+    let ends_line = after >= s.len() || s[after] == 10;
+    let at = skip_space(s, url.end);
+    if at > url.end {
+        if let Option::Some(t) = title(s, at) {
+            let rest = skip_blank(s, t.end);
+            if rest >= s.len() || s[rest] == 10 {
+                return Option::Some(
+                    new Defined(label, new Definition(url.text, t.text), next_line(s, rest)),
+                );
+            }
+        }
+    }
+    // What follows is no title, so the line ends after the URL.
+    return if ends_line {
+        Option::Some(new Defined(label, new Definition(url.text, ""), next_line(s, after)))
+    } else {
+        Option::None
+    };
+}
+
+// ---- tables ----
+/// The columns of `| --- | :-: |`.
+fn table_line(string line) -> Option<Vec<Align>> {
+    let out: Vec<Align> = Vec::new();
+    if !line.contains("|") || !line.contains("-") {
+        return Option::None;
+    }
+    for cell in cells(line) {
+        let n = cell.len();
+        let left = starts_at(cell, 0, ":");
+        let right = n > 1 && cell[n - 1] == 58;
+        let from = if left {
+            1
+        } else {
+            0
+        };
+        let end = skip_run(cell, from, 45 as byte);
+        let stop = if right {
+            n - 1
+        } else {
+            n
+        };
+        if end == from || end != stop {
+            return Option::None;
+        }
+        out.push(
+            if left && right {
+                Align::Center
+            } else if left {
+                Align::Left
+            } else if right {
+                Align::Right
+            } else {
+                Align::Unset
+            },
+        );
+    }
+    return Option::Some(out);
+}
+
+/// The cells of a table line; `\|` does not end one.
+fn cells(string line) -> Vec<string> {
+    let s = line.trim();
+    let out: Vec<string> = Vec::new();
+    let cell = "";
+    let start = if starts_at(s, 0, "|") {
+        1
+    } else {
+        0
+    };
+    let i = start;
+    while i < s.len() {
+        if starts_at(s, i, "\\|") {
+            cell += cut(s, start, i);
+            start = i + 1;
+            i += 2;
+            continue;
+        }
+        if s[i] == 124 {
+            out.push((cell + cut(s, start, i)).trim());
+            cell = "";
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < s.len() || cell != "" {
+        out.push((cell + tail(s, start)).trim());
+    }
+    return out;
+}
+
+// ---- the tree ----
+fn build(Vec<Node> nodes, Labels labels) -> Vec<Block> {
+    let out: Vec<Block> = Vec::new();
+    for n in nodes {
+        out.push(
+            match n.kind {
+                Kind::Quote => Block::Quote(build(n.kids, labels)),
+                Kind::List(m) => Block::List(new ListOf(m.number, items(n, labels))),
+                Kind::Note(name) => Block::Note(new NoteText(name, build(n.kids, labels))),
+                Kind::Paragraph => Block::Paragraph(inlines(n.text.trim(), labels)),
+                Kind::Heading(level) => heading(level, n.text.trim(), labels),
+                Kind::Fence(f) => Block::Code(new CodeText(Option::Some(f.info), n.text)),
+                Kind::Indented => Block::Code(new CodeText(Option::None, n.text)),
+                Kind::Html(_) => Block::Html(n.text),
+                Kind::Table(aligns) => Block::Table(
+                    new Grid(aligns, rows(n.text, aligns.len(), labels)),
+                ),
+                default => Block::Rule,
+            },
+        );
+    }
+    return out;
+}
+
+/// `text {#id}`
+fn heading(int level, string text, Labels labels) -> Block {
+    let id: Option<string> = Option::None;
+    let open = block_start(text);
+    if open < text.len() {
+        for word in split_words(cut(text, open + 1, text.len() - 1)) {
+            if starts_at(word, 0, "#") && word.len() > 1 {
+                id = Option::Some(tail(word, 1));
+            }
+        }
+        text = cut(text, 0, open).trim();
+    }
+    return Block::Heading(new Title(level, id, inlines(text, labels)));
+}
+
+fn items(Node list, Labels labels) -> Vec<Vec<Block>> {
+    let tight = is_tight(list);
+    let out: Vec<Vec<Block>> = Vec::new();
+    for item in list.kids {
+        let body = build(item.kids, labels);
+        if tight {
+            for i in 0..body.len() {
+                if let Block::Paragraph(p) = body[i] {
+                    body[i] = Block::Plain(p);
+                }
+            }
+        }
+        out.push(body);
+    }
+    return out;
+}
+
+/// Whether no blank line stands between the items or inside one.
+fn is_tight(Node list) -> bool {
+    for i in 0..list.kids.len() {
+        let item = list.kids[i];
+        if i + 1 < list.kids.len() && item.last + 1 != list.kids[i + 1].first {
+            return false;
+        }
+        for k in 1..item.kids.len() {
+            if item.kids[k - 1].last + 1 != item.kids[k].first {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn rows(string text, int width, Labels labels) -> Vec<Vec<Vec<Inline>>> {
+    let out: Vec<Vec<Vec<Inline>>> = Vec::new();
+    for line in lines_of(text) {
+        let row: Vec<Vec<Inline>> = Vec::new();
+        for cell in cells(line) {
+            if row.len() < width {
+                row.push(inlines(cell, labels));
+            }
+        }
+        while row.len() < width {
+            row.push(Vec::new());
+        }
+        out.push(row);
+    }
+    return out;
+}
