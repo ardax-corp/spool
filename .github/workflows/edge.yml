@@ -6,9 +6,10 @@ name: Edge
 # could not build (no macOS runner, say), which stay. A pushed v* tag builds the same
 # archives for a release of its own.
 #
-# The release also holds coil-fmt, coil-doc, coil-lsp and coil-verify (tools/), which are built with
-# the parser and compiler of coil-lang's main: the daily run brings them syntax that landed
-# there since.
+# The release also holds coil-fmt, coil-doc, coil-lsp and coil-verify (tools/). The first
+# two are in Coil, and each row of `build` makes them with the spool and coil it has. The
+# others are built with the compiler of coil-lang's main: the daily run brings them syntax
+# that landed there since.
 
 on:
   workflow_run:
@@ -21,9 +22,10 @@ on:
     - cron: "41 4 * * *"
   workflow_dispatch:
 
-# A newer main build supersedes one still running; each tag builds once.
+# A newer main build supersedes one still running; each tag builds once. A dispatch on
+# another branch publishes nothing and leaves the build of main alone.
 concurrency:
-  group: ${{ github.ref_type == 'tag' && github.ref || 'edge' }}
+  group: ${{ github.ref != 'refs/heads/main' && github.ref || 'edge' }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
@@ -67,6 +69,9 @@ jobs:
           - os: ubuntu-latest
             triple: x86_64-unknown-linux-musl
             musl: true
+          - os: ubuntu-24.04-arm
+            triple: aarch64-unknown-linux-musl
+            musl: true
           # In MSYS2 (spool runs git and its scripts through `sh`), with
           # coil's windows-gnu toolkit.
           - os: windows-latest
@@ -79,11 +84,14 @@ jobs:
 
       # Every row builds spool with the newest spool and coil of the channel
       # (scripts/self_build.sh): no Rust toolchain and no coil source build.
+      # That spool then builds the tools that are in Coil.
       - name: Build spool with spool and coil ${{ env.COIL_CHANNEL }}
         if: ${{ !matrix.musl && !matrix.windows && !matrix.rosetta }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: scripts/self_build.sh "${{ matrix.triple }}" "target/spool" "$COIL_CHANNEL"
+        run: |
+          scripts/self_build.sh "${{ matrix.triple }}" "target/spool" "$COIL_CHANNEL"
+          scripts/build_coil_tools.sh "${{ matrix.triple }}" dist
 
       - name: Build spool (x86_64 under Rosetta 2)
         if: matrix.rosetta
@@ -93,6 +101,7 @@ jobs:
           arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
           arch -x86_64 /bin/bash scripts/self_build.sh "${{ matrix.triple }}" "target/spool" "$COIL_CHANNEL"
           file target/spool
+          arch -x86_64 /bin/bash scripts/build_coil_tools.sh "${{ matrix.triple }}" dist
 
       # JavaScript actions cannot run in an Alpine job container, so the
       # musl build runs in one by hand.
@@ -107,6 +116,7 @@ jobs:
             apk add --no-cache bash build-base curl git libffi pcre2-dev tar
             git config --global --add safe.directory "*"
             scripts/self_build.sh "$TRIPLE" target/spool "$COIL_CHANNEL"
+            scripts/build_coil_tools.sh "$TRIPLE" dist
           '
           sudo chown -R "$(id -u):$(id -g)" .
 
@@ -126,7 +136,9 @@ jobs:
         shell: msys2 {0}
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: scripts/self_build.sh "${{ matrix.triple }}" "target/spool.exe" "$COIL_CHANNEL"
+        run: |
+          scripts/self_build.sh "${{ matrix.triple }}" "target/spool.exe" "$COIL_CHANNEL"
+          scripts/build_coil_tools.sh "${{ matrix.triple }}" dist
 
       - name: Package
         shell: bash
@@ -147,7 +159,8 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # coil-fmt, coil-doc, coil-lsp and coil-verify, for the triples spool setup asks for.
+  # coil-lsp and coil-verify, for the triples spool setup asks for. `publish` packs them
+  # with the two of `build`.
   tools:
     name: coil-tools (${{ matrix.triples }})
     if: >-
@@ -176,16 +189,12 @@ jobs:
         with:
           triples: ${{ matrix.triples }}
 
-      - name: Build and pack
+      - name: Build
         shell: bash
         run: |
           for triple in ${{ matrix.triples }}; do
             scripts/build_tools.sh ${{ github.ref_type == 'tag' && '--locked' || '' }} "$triple" dist
           done
-          sum() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
-          cd dist
-          for f in *.tar.gz; do sum "$f" > "$f.sha256"; done
-          cat ./*.sha256
 
       - uses: actions/upload-artifact@v4
         with:
@@ -215,6 +224,9 @@ jobs:
           pattern: edge-*
           path: dist
           merge-multiple: true
+
+      - name: Pack the tools
+        run: scripts/pack_tools.sh dist
 
       - name: Checksums
         run: |
