@@ -1,0 +1,41 @@
+// Formats the sources in directories, as they are and without their
+// indentation, and checks that each keeps its meaning and that a second run
+// changes nothing. Files that do not parse are passed over.
+//
+//   spool run tools/round_trip.coil -- DIR...
+use env::{args, exit};
+use formatter::command::sources;
+use formatter::meaning::dedented;
+use formatter::meaning::fault;
+use formatter::meaning::shape;
+use io::file::read_text;
+use io::sync::println;
+use string::format;
+
+fn main() {
+    let words = args().unwrap_or(Vec::new());
+    let checked = 0;
+    let faults = 0;
+    for i in 1..words.len() {
+        for path in sources(words[i]).unwrap_or(Vec::new()) {
+            let source = read_text(path).unwrap_or("");
+            if shape(source) == "" {
+                continue;
+            }
+            checked += 1;
+            for text in [source, dedented(source)] {
+                let wrong = fault(text);
+                if wrong != "" {
+                    faults += 1;
+                    println(path + ": " + wrong)?;
+                }
+            }
+        }
+    }
+    println(format("round_trip: %i files, %i faults", checked, faults))?;
+    exit(if faults > 0 || checked == 0 {
+        1
+    } else {
+        0
+    });
+}

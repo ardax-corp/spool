@@ -1,0 +1,84 @@
+// Whether formatting keeps the meaning of a source: for tests.
+use formatter::layout::{Failure, format_source};
+use string::slice_bytes;
+use syntax::dump::item;
+use syntax::parser::parse;
+
+/// The tree of a source as text, without parentheses, or nothing when it does
+/// not parse.
+fn shape(string source) -> string {
+    let parsed = parse(source);
+    if parsed.diagnostics.len() > 0 {
+        return "";
+    }
+    let text = "";
+    for x in parsed.tree.items {
+        text += item(x);
+    }
+    let out = "";
+    // For each `(` that is open, whether it is that of a `(group …)`.
+    let open: Vec<bool> = Vec::new();
+    let quoted = false;
+    let i = 0;
+    while i < text.len() {
+        let c = slice_bytes(text, i, i + 1).unwrap_or("?");
+        if quoted && c == "\\" {
+            out += slice_bytes(text, i, i + 2).unwrap_or("");
+            i += 2;
+            continue;
+        }
+        if c == "\"" {
+            quoted = !quoted;
+        }
+        let kept = true;
+        if !quoted && c == "(" {
+            let group = slice_bytes(text, i, i + 7).unwrap_or("") == "(group ";
+            open.push(group);
+            kept = !group;
+            if group {
+                i += 6;
+            }
+        } else if !quoted && c == ")" {
+            kept = !open.pop().unwrap_or(false);
+        } else if !quoted && (c == " " || c == "\n") {
+            kept = false;
+        }
+        if kept {
+            out += c;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+/// What is wrong with the formatted `source`, or nothing.
+fn fault(string source) -> string {
+    return match format_source(source) {
+        Result::Ok(once) => {
+            if shape(once) != shape(source) {
+                "the meaning changed: " + once
+            } else if format_source(once).unwrap_or("") != once {
+                "a second run changes it: " + once
+            } else {
+                ""
+            }
+        },
+        Result::Err(Failure::Syntax(list)) => list[0].message,
+        Result::Err(Failure::Bug(what)) => what,
+    };
+}
+
+/// The source without the space at the start of its lines.
+fn dedented(string source) -> string {
+    let out = "";
+    let start = true;
+    for i in 0..source.len() {
+        let c = slice_bytes(source, i, i + 1).unwrap_or("");
+        if start && c == " " {
+            continue;
+        }
+        start = c == "\n";
+        out += c;
+    }
+    return out;
+}
