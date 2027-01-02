@@ -1,0 +1,179 @@
+// What a command line says of the program that the compiler reads: what it may do, where
+// its modules are and what is defined.
+use options::{Given, Opt, Times};
+use server::files::absolute;
+use text::{Searchable, Text, find_at};
+use texts::{cut, tail};
+
+/// A dependency as `--package` and `--dep` name it.
+class Package {
+    pub name: string,
+    pub root: string,
+    /// What the project has before the names of its modules.
+    pub prefixes: Vec<string>,
+}
+
+fn flag(string long, string help) -> Opt {
+    return new Opt(long, "", "", Times::Flag, "", help);
+}
+
+fn one(string long, string value, string hint, string help) -> Opt {
+    return new Opt(long, "", value, Times::Once, hint, help);
+}
+
+fn many(string long, string value, string hint, string help) -> Opt {
+    return new Opt(long, "", value, Times::Many, hint, help);
+}
+
+/// `writes` and `connects` say what comes of files that compile-time code writes and of
+/// hosts that it reads from.
+fn program_options(string writes, string connects) -> Vec<Opt> {
+    return [
+        flag("allow-exit", "Allow env::exit"),
+        flag("allow-exec", "Allow running programs (the `process` module)"),
+        flag("allow-ffi-exec", "Allow FFI process-exec symbols (system, execve, …)"),
+        flag(
+            "allow-libc",
+            "Allow `extern \"c\"` blocks and the system libraries the OS ships, which reach past every other grant (not part of `--allow-all`)",
+        ),
+        new Opt(
+            "allow-memory",
+            "",
+            "MODULE",
+            Times::Attached,
+            "",
+            "Allow raw memory (`mem::raw`) in every module, or with `=MODULE` in that module and the modules under it (repeatable; not part of `--allow-all`)",
+        ),
+        flag("allow-read", "Allow opening files for reading and inspecting the file system"),
+        flag("allow-write", "Allow opening files for writing, creating, removing and renaming"),
+        flag("allow-net", "Allow connecting, listening on and binding sockets"),
+        flag(
+            "allow-env",
+            "Allow reading and changing environment variables and the working directory",
+        ),
+        new Opt("allow-all", "A", "", Times::Flag, "", "Allow everything above (not dload)"),
+        many("allow-dload", "STEM", "", "Allow dload of STEM (repeatable)"),
+        many(
+            "comptime-read",
+            "[MODULE=]PATH",
+            "",
+            "Let compile-time code read files under PATH; `MODULE=PATH` for code in MODULE and the modules under it only (repeatable)",
+        ),
+        many(
+            "comptime-env",
+            "[MODULE=]NAME",
+            "",
+            "Let compile-time code read environment variable NAME (repeatable, `MODULE=` as above)",
+        ),
+        many("comptime-write", "[MODULE=]PATH", "", writes),
+        many("comptime-net", "[MODULE=]HOST[:PORT]", "", connects),
+        one(
+            "comptime-steps",
+            "N",
+            "",
+            "Most steps (loop iterations + calls) one compile-time evaluation may run, such as a macro call",
+        ),
+        one(
+            "comptime-mem",
+            "MIB",
+            "",
+            "Most memory, in MiB, one compile-time evaluation may keep live (default 1024)",
+        ),
+        one(
+            "comptime-timeout",
+            "SECS",
+            "",
+            "Most seconds one compile-time evaluation may take, checked at each IO call",
+        ),
+        many(
+            "define",
+            "NAME[=VALUE]",
+            "",
+            "Define NAME for `comptime if` (repeatable): `target::defined(\"NAME\")` is true and `target::value(\"NAME\")` is VALUE (or \"\")",
+        ),
+        many("root", "DIR", "file", "Extra module search directory (repeatable)"),
+        many("package", "NAME=DIR", "", "Module root of dependency package NAME (repeatable)"),
+        many(
+            "dep",
+            "[FROM/]NAME[:PREFIX]",
+            "",
+            "The project imports package NAME, under PREFIX when given (`use PREFIX::module`). Repeatable",
+        ),
+    ];
+}
+
+/// `words` as the compiler reads them: each value a word of its own.
+fn plain(Given given) -> Vec<string> {
+    let out: Vec<string> = [];
+    for (name, value) in given.values {
+        // Of memory it takes `--allow-memory=MODULE` as one word.
+        if name == "allow-memory" && value != "" {
+            out.push("--allow-memory=" + value);
+            continue;
+        }
+        out.push("--" + name);
+        if value != "" {
+            out.push(value);
+        }
+    }
+    return out;
+}
+
+/// The packages and what the project calls their modules.
+fn packages(Given given, string base) -> Result<Vec<Package>, string> {
+    let out: Vec<Package> = [];
+    for p in given.all("package") {
+        let at = find_at(p, "=", 0);
+        if at < 1 {
+            raise "`--package " + p + "`: write `NAME=DIR`";
+        }
+        out.push(new Package(cut(p, 0, at), absolute(tail(p, at + 1), base), []));
+    }
+    for d in given.all("dep") {
+        // What a dependency imports is found in any of them.
+        if d.contains("/") {
+            continue;
+        }
+        let at = find_at(d, ":", 0);
+        let name = if at < 0 {
+            d
+        } else {
+            cut(d, 0, at)
+        };
+        let known = false;
+        for i in 0..out.len() {
+            if out[i].name == name {
+                known = true;
+                if at >= 0 {
+                    out[i].prefixes.push(tail(d, at + 1));
+                }
+            }
+        }
+        if !known {
+            raise "`--dep " + d + "`: there is no `--package " + name + "=DIR`";
+        }
+    }
+    return Result::Ok(out);
+}
+
+/// The files that the module `a/b` may be, the likeliest first.
+fn places(string module, Vec<string> roots, Vec<Package> packages) -> Vec<string> {
+    let out: Vec<string> = [];
+    for p in packages {
+        for x in p.prefixes {
+            let before = x.replace_all("::", "/") + "/";
+            if module.starts_with(before) {
+                out.push(
+                    p.root + "/" + module.slice(before.len(), module.len()).unwrap_or("") + ".coil",
+                );
+            }
+        }
+    }
+    for r in roots {
+        out.push(r + "/" + module + ".coil");
+    }
+    for p in packages {
+        out.push(p.root + "/" + module + ".coil");
+    }
+    return out;
+}

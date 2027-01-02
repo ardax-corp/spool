@@ -13,6 +13,8 @@ use server::files::MOST_FILES;
 use server::files::absolute;
 use server::files::sources;
 use server::files::text_of;
+use server::flags::Package;
+use server::flags::places;
 use server::names::Names;
 use server::names::names_of;
 use server::text::Source;
@@ -103,14 +105,6 @@ impl Analysis {
         }
         self.reports = out;
     }
-}
-
-/// A dependency as `--package` and `--dep` name it.
-class Package {
-    pub name: string,
-    pub root: string,
-    /// What the project has before the names of its modules.
-    pub prefixes: Vec<string>,
 }
 
 shared class Project {
@@ -234,32 +228,9 @@ impl Project {
         return out;
     }
 
-    /// The files that the module `a/b` may be, the likeliest first.
-    fn places(string module) -> Vec<string> {
-        let out: Vec<string> = [];
-        for p in self.packages {
-            for x in p.prefixes {
-                let before = x.replace_all("::", "/") + "/";
-                if module.starts_with(before) {
-                    out.push(
-                        p.root + "/" + module.slice(before.len(), module.len()).unwrap_or("") +
-                        ".coil",
-                    );
-                }
-            }
-        }
-        for r in self.roots {
-            out.push(r + "/" + module + ".coil");
-        }
-        for p in self.packages {
-            out.push(p.root + "/" + module + ".coil");
-        }
-        return out;
-    }
-
     /// The file of the module `a/b`.
     pub fn file(string module) -> Option<string> {
-        for path in self.places(module) {
+        for path in places(module, self.roots, self.packages) {
             if self.open.contains(path) || text_of(path).is_some() {
                 return Option::Some(path);
             }
@@ -315,7 +286,7 @@ impl Project {
     }
 
     fn found(string module, Paths paths) -> Option<string> {
-        for path in self.places(module) {
+        for path in places(module, self.roots, self.packages) {
             if let Option::Some(text) = self.text(path) {
                 paths.of.insert(module, path);
                 return Option::Some(text);
