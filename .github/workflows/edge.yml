@@ -22,9 +22,10 @@ on:
     - cron: "41 4 * * *"
   workflow_dispatch:
 
-# A newer main build supersedes one still running; each tag builds once.
+# A newer main build supersedes one still running; each tag builds once. A dispatch on
+# another branch publishes nothing and leaves the build of main alone.
 concurrency:
-  group: ${{ github.ref_type == 'tag' && github.ref || 'edge' }}
+  group: ${{ github.ref != 'refs/heads/main' && github.ref || 'edge' }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
