@@ -2,7 +2,7 @@
 # Ask a language server over its pipes: that it starts, hovers, tells what is wrong and
 # ends with exit code 0.
 #
-#   scripts/smoke_lsp.sh path/to/coil-lsp
+#   scripts/ask_lsp.sh path/to/coil-lsp
 set -euo pipefail
 
 server="$(realpath "$1")"
@@ -27,9 +27,9 @@ text='/// Twice `n`.\nfn twice(int n) -> int {\n    return n * 2;\n}\nfn main() 
 for wanted in '"hoverProvider":true' 'fn twice(int n) -> int' 'Twice `n`.' \
   'expected `bool`, found `int`' '"id":3'; do
   if ! grep -qF -- "$wanted" "$root/said"; then
-    echo "smoke_lsp: no $wanted in:" >&2
+    echo "ask_lsp: no $wanted in:" >&2
     cat "$root/said" >&2
     exit 1
   fi
 done
-echo "smoke_lsp: ok"
+echo "ask_lsp: ok"

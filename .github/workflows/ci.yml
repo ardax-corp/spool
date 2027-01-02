@@ -147,7 +147,7 @@ jobs:
           ../../target/spool test
           ../../target/spool build
           ../fmt/target/coil-fmt --fix --check main.coil src tests
-          ../../scripts/smoke_lsp.sh target/coil-lsp
+          ../../scripts/ask_lsp.sh target/coil-lsp
 
   # The musl build edge.yml publishes, inside Alpine (JavaScript actions
   # cannot run in an Alpine job container): coil from its musl archive.
