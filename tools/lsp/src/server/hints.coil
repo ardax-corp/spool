@@ -1,0 +1,185 @@
+// What the editor shows in the lines: the types of `let`s and the names of parameters.
+use collections::map::HashMap;
+use collections::sort_by;
+use compiler::types::{Ty, ty_text};
+use server::names::Kind;
+use server::names::nth;
+use server::out::list;
+use server::out::object;
+use server::out::place as place_text;
+use server::out::quoted;
+use server::project::Analysis;
+use server::signature::parameters;
+use server::text::Source;
+use server::text::Span;
+use server::walk::uses_of;
+use syntax::ast::Arg;
+use syntax::ast::ExprKind;
+use syntax::ast::PatternKind;
+use syntax::ast::StmtKind;
+use syntax::walk::Node;
+use syntax::walk::children;
+use syntax::walk::roots;
+use text::Searchable;
+
+/// Text to show at a place.
+class Hint {
+    pub at: int,
+    pub text: string,
+    /// Whether it is a type, else the name of a parameter.
+    pub is_type: bool,
+}
+
+/// The hints of module `m`.
+fn hints_of(Analysis a, int m) -> Vec<Hint> {
+    let calls: HashMap<int, int> = HashMap::new();
+    for u in uses_of(a.names, m) {
+        calls.insert(u.start, u.symbol);
+    }
+    let finder = new Finder(a, m, calls, []);
+    for n in roots(a.names.modules[m].tree) {
+        finder.visit(n);
+    }
+    return sort_by(finder.out, fn (Hint h) => h.at);
+}
+
+/// `textDocument/inlayHint`
+fn inlay_hints(Analysis a, int m, Source s, Span r) -> string {
+    let out: Vec<string> = [];
+    for h in hints_of(a, m) {
+        if h.at < r.start || h.at > r.end {
+            continue;
+        }
+        out.push(
+            object(
+                [
+                    ("position", place_text(s.position(h.at))),
+                    (
+                        "label",
+                        quoted(
+                            if h.is_type {
+                                ": " + h.text
+                            } else {
+                                h.text + ":"
+                            },
+                        ),
+                    ),
+                    (
+                        "kind",
+                        if h.is_type {
+                            "1"
+                        } else {
+                            "2"
+                        },
+                    ),
+                    (
+                        "paddingRight",
+                        if h.is_type {
+                            ""
+                        } else {
+                            "true"
+                        },
+                    ),
+                ],
+            ),
+        );
+    }
+    return list(out);
+}
+
+shared class Finder {
+    pub a: Analysis,
+    pub m: int,
+    /// What is used, by its place in the file.
+    pub calls: HashMap<int, int>,
+    pub out: Vec<Hint>,
+}
+
+impl Finder {
+    pub fn visit(Node n) {
+        match n {
+            Node::Stmt(s) => {
+                if let StmtKind::Let(l) = s.kind {
+                    if let PatternKind::Bind(name) = l.pattern.kind {
+                        if l.ty.is_none() && !name.starts_with("_") {
+                            if let Option::Some(init) = l.init {
+                                let told = false;
+                                if let ExprKind::New(_, _) = init.kind {
+                                    told = true;
+                                }
+                                if !told {
+                                    self.of_type(l.pattern.start, l.pattern.end, init.id);
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            Node::Expr(e) => {
+                if let ExprKind::Call(f, args) = e.kind {
+                    match f.kind {
+                        ExprKind::Name(_) => self.of_call(f.start, args),
+                        ExprKind::Path(p) => self.of_call(p.leaf().start, args),
+                        default => {},
+                    }
+                }
+            },
+            default => {},
+        }
+        for c in children(n) {
+            self.visit(c);
+        }
+    }
+
+    fn of_type(int start, int end, int id) {
+        let c = self.a.names.checked;
+        let ty = c.seen.get(id) ?? nth(c.types, id).unwrap_or(Ty::Unknown);
+        let text = ty_text(ty);
+        if text == "" || text == "never" || text.contains("?") || text.contains("_>") || text == "_" {
+            return;
+        }
+        if let Option::Some(pair) = self.a.names.in_source(self.m, start, end) {
+            let (_, at) = pair;
+            self.out.push(new Hint(at, text, true));
+        }
+    }
+
+    fn of_call(int start, Vec<Arg> args) {
+        let names = self.a.names;
+        let (at, _) = match names.in_source(self.m, start, start + 1) {
+            Option::Some(p) => p,
+            Option::None => {
+                return;
+            },
+        };
+        let symbol = self.calls.get(at).unwrap_or(-1);
+        if symbol < 0 {
+            return;
+        }
+        match names.symbols[symbol].kind {
+            Kind::Function => {},
+            Kind::Method => {},
+            default => {
+                return;
+            },
+        }
+        let params = parameters(names, symbol);
+        for i in 0..args.len() {
+            if i >= params.len() || args[i].name.is_some() || args[i].spread {
+                break;
+            }
+            // `f(count)` for the parameter `count` says it already.
+            let said = match args[i].value.kind {
+                ExprKind::Name(n) => n == params[i],
+                ExprKind::Field(_, n) => n.text == params[i],
+                default => false,
+            };
+            if !said {
+                if let Option::Some(pair) = names.in_source(self.m, args[i].start, args[i].end) {
+                    let (p, _) = pair;
+                    self.out.push(new Hint(p, params[i], false));
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,1003 @@
+// What can stand where the cursor is: completion, and the parameters of a call.
+//
+// The text is checked with a name of its own at the cursor, so that what is half written
+// around it can be read. Then the index says what is in scope there.
+use collections::map::HashMap;
+use compiler::types::{Ty, bare, ty_text};
+use server::files::module_path;
+use server::names::Kind;
+use server::names::Names;
+use server::names::last;
+use server::out::list;
+use server::out::markdown;
+use server::out::object;
+use server::out::quoted;
+use server::outline::outline;
+use server::project::Analysis;
+use server::project::Project;
+use server::signature::docs_of;
+use server::signature::parameters;
+use server::signature::signature;
+use server::signature::tidy;
+use server::signature::type_of;
+use server::signature::written;
+use server::text::CONTEXTUAL;
+use server::text::KEYWORDS;
+use server::text::Source;
+use server::text::cut;
+use server::text::is_word;
+use server::walk::use_at;
+use server::walk::uses_of;
+use io::fs::{is_dir, list_dir};
+use syntax::ast::Expr;
+use syntax::ast::ExprKind;
+use syntax::ast::Ident;
+use syntax::ast::Path;
+use syntax::lexer::lex;
+use syntax::token::Tok;
+use syntax::token::Tokens;
+use syntax::token::is_word as is_word_token;
+use syntax::walk::Node;
+use syntax::walk::children;
+use syntax::walk::roots;
+use text::{Joined, Searchable, Text};
+
+/// What stands at the cursor while the text is checked.
+const HERE: string = "coil_lsp_here";
+
+/// One proposal.
+class Item {
+    pub label: string,
+    /// As the protocol counts them.
+    pub kind: int,
+    pub detail: string,
+    pub docs: string,
+    /// For a function the names of its parameters.
+    pub takes: Option<Vec<string>>,
+    /// Those with a smaller one come first.
+    pub rank: int,
+}
+
+const METHOD: int = 2;
+
+const FUNCTION: int = 3;
+
+const FIELD: int = 5;
+
+const VARIABLE: int = 6;
+
+const CLASS: int = 7;
+
+const INTERFACE: int = 8;
+
+const MODULE: int = 9;
+
+const ENUM: int = 13;
+
+const KEYWORD: int = 14;
+
+const CASE: int = 20;
+
+const CONSTANT: int = 21;
+
+const TYPE_PARAMETER: int = 25;
+
+/// The cursor in the words of a text.
+class Cursor {
+    pub tokens: Tokens,
+    /// The first token that does not end before the word at the cursor.
+    pub next: int,
+    /// The word at the cursor.
+    pub start: int,
+    pub end: int,
+}
+
+/// None in a comment or a string.
+fn cursor(string text, int at) -> Option<Cursor> {
+    let all = lex(text);
+    for c in all.comments {
+        if at > c.start && (at < c.end || at == c.end && !c.block) {
+            return Option::None;
+        }
+    }
+    let start = at;
+    while start > 0 && is_word(text[start - 1] as int) {
+        start -= 1;
+    }
+    let end = at;
+    while end < text.len() && is_word(text[end] as int) {
+        end += 1;
+    }
+    let t = all.tokens;
+    let next = 0;
+    while next < t.len() - 1 && t.end(next) <= start {
+        next += 1;
+    }
+    if t.start(next) < at && at < t.end(next) && !is_word_token(t.kinds[next]) && start == end {
+        match t.kinds[next] {
+            Tok::Str => {
+                return Option::None;
+            },
+            Tok::Doc => {
+                return Option::None;
+            },
+            Tok::Byte => {
+                return Option::None;
+            },
+            default => {},
+        }
+    }
+    if let Tok::Str = t.kinds[next] {
+        if t.start(next) < start {
+            return Option::None;
+        }
+    }
+    if let Tok::Doc = t.kinds[next] {
+        if t.start(next) < at {
+            return Option::None;
+        }
+    }
+    return Option::Some(new Cursor(t, next, start, end));
+}
+
+/// `textDocument/completion`
+fn completion(Project p, string path, Source s, int at) -> string {
+    let c = match cursor(s.text, at) {
+        Option::Some(c) => c,
+        Option::None => {
+            return "[]";
+        },
+    };
+    let kinds = c.tokens.kinds;
+    let before = if c.next > 0 {
+        kinds[c.next - 1]
+    } else {
+        Tok::Eof
+    };
+    let follows = c.next < kinds.len() && s.text.len() > c.end && s.text[c.end] as int == 40;
+    let prefix = s.slice(c.start, at);
+    if let Option::Some(parts) = in_use(s.text, c) {
+        return answer(of_module(p, parts, true), prefix, true);
+    }
+    if let Tok::Int = before {
+        // `1.` is a number.
+        if c.start == c.end && c.tokens.end(c.next - 1) == at {
+            return "[]";
+        }
+    }
+    let text = s.slice(0, c.start) + HERE + s.slice(c.end, s.text.len());
+    let a = match p.analyse(path, text) {
+        Result::Ok(a) => a,
+        Result::Err(_) => {
+            return "[]";
+        },
+    };
+    let items = match before {
+        Tok::Dot => of_value(a),
+        Tok::QuestionDot => of_value(a),
+        Tok::ColonColon => of_path(p, a, path_before(s.text, c)),
+        default => in_scope(a),
+    };
+    return answer(items, prefix, follows);
+}
+
+/// The names of the `use` that the cursor is in, up to it.
+fn in_use(string text, Cursor c) -> Option<Vec<string>> {
+    let t = c.tokens;
+    let from = c.next - 1;
+    while from >= 0 {
+        match t.kinds[from] {
+            Tok::Use => {
+                break;
+            },
+            Tok::Semi => {
+                return Option::None;
+            },
+            Tok::RBrace => {
+                return Option::None;
+            },
+            Tok::LParen => {
+                return Option::None;
+            },
+            default => {},
+        }
+        from -= 1;
+    }
+    if from < 0 {
+        return Option::None;
+    }
+    let out: Vec<string> = [];
+    let base = 0;
+    for i in from + 1..c.next {
+        match t.kinds[i] {
+            Tok::ColonColon => {},
+            Tok::LBrace => {
+                base = out.len();
+            },
+            Tok::Comma => {
+                while out.len() > base {
+                    out.pop();
+                }
+            },
+            default => {
+                out.push(cut(text, t.start(i), t.end(i)));
+            },
+        }
+    }
+    return Option::Some(out);
+}
+
+/// The names of `a::b::` before the cursor.
+fn path_before(string text, Cursor c) -> Vec<string> {
+    let out: Vec<string> = [];
+    let t = c.tokens;
+    let i = c.next - 1;
+    while i > 0 && t.kinds[i] == Tok::ColonColon && is_word_token(t.kinds[i - 1]) {
+        out.push(cut(text, t.start(i - 1), t.end(i - 1)));
+        i -= 2;
+    }
+    let right: Vec<string> = [];
+    let n = out.len() - 1;
+    while n >= 0 {
+        right.push(out[n]);
+        n -= 1;
+    }
+    return right;
+}
+
+fn kind_of(Kind k) -> int {
+    return match k {
+        Kind::Module => MODULE,
+        Kind::Function => FUNCTION,
+        Kind::Method => METHOD,
+        Kind::Class => CLASS,
+        Kind::Enum => ENUM,
+        Kind::Case => CASE,
+        Kind::Field => FIELD,
+        Kind::Trait => INTERFACE,
+        Kind::Alias => CLASS,
+        Kind::Const => CONSTANT,
+        Kind::Static => VARIABLE,
+        Kind::TypeParam => TYPE_PARAMETER,
+        Kind::Macro => FUNCTION,
+        default => VARIABLE,
+    };
+}
+
+/// A symbol as a proposal.
+fn proposal(Names n, int symbol, int rank) -> Item {
+    let s = n.symbols[symbol];
+    let shown = match s.kind {
+        Kind::Local => symbol,
+        Kind::Param => symbol,
+        Kind::SelfValue => symbol,
+        default => n.documented(symbol),
+    };
+    let takes: Option<Vec<string>> = match s.kind {
+        Kind::Function => Option::Some(parameters(n, shown)),
+        Kind::Method => Option::Some(parameters(n, shown)),
+        Kind::Macro => Option::Some(parameters(n, shown)),
+        default => Option::None,
+    };
+    return new Item(
+        if let Kind::Macro = s.kind {
+            s.name + "!"
+        } else {
+            s.name
+        },
+        kind_of(s.kind),
+        signature(n, shown),
+        docs_of(n, symbol),
+        takes,
+        rank,
+    );
+}
+
+/// What is there without anything before it.
+fn in_scope(Analysis a) -> Vec<Item> {
+    let n = a.names;
+    n.wanted = HERE;
+    let _ = uses_of(n, 0);
+    let out: Vec<Item> = [];
+    // The innermost first, which hides those outside it.
+    let i = n.scope.len() - 1;
+    while i >= 0 {
+        out.push(proposal(n, n.scope[i], 1));
+        i -= 1;
+    }
+    let top = n.tops[0];
+    for names in [top.values, top.types, top.macros] {
+        for e in names {
+            out.push(proposal(n, e.value, 2));
+        }
+    }
+    for i in n.modules[0].imports {
+        for what in 0..3 {
+            let at = n.in_module(0, i.name, what);
+            if at >= 0 {
+                let x = proposal(n, at, 3);
+                x.label = if what == 2 {
+                    i.name + "!"
+                } else {
+                    i.name
+                };
+                out.push(x);
+            }
+        }
+        if let Option::Some(m) = n.by_path.get(i.path) {
+            out.push(proposal(n, n.files[m], 3));
+        }
+    }
+    for m in 0..n.modules.len() {
+        let path = n.modules[m].path;
+        if n.is_book(m) && (path == "prelude" || path == "types") {
+            for names in [n.tops[m].values, n.tops[m].types, n.tops[m].macros] {
+                for e in names {
+                    out.push(proposal(n, e.value, 4));
+                    let name = n.symbols[e.value].name;
+                    if name == "Option" || name == "Result" {
+                        for c in n.symbols[e.value].members {
+                            out.push(proposal(n, c, 4));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for words in [KEYWORDS, CONTEXTUAL] {
+        for w in words {
+            out.push(new Item(w, KEYWORD, "keyword", "", Option::None, 5));
+        }
+    }
+    return out;
+}
+
+/// The expression before `.` at the cursor.
+fn receiver(Node n) -> Option<Expr> {
+    if let Node::Expr(e) = n {
+        match e.kind {
+            ExprKind::Field(on, name) => {
+                if name.text == HERE {
+                    return Option::Some(on);
+                }
+            },
+            ExprKind::OptionalField(on, name) => {
+                if name.text == HERE {
+                    return Option::Some(on);
+                }
+            },
+            default => {},
+        }
+    }
+    for c in children(n) {
+        if let Option::Some(e) = receiver(c) {
+            return Option::Some(e);
+        }
+    }
+    return Option::None;
+}
+
+/// What the value before the cursor has.
+fn of_value(Analysis a) -> Vec<Item> {
+    let n = a.names;
+    for r in roots(n.modules[0].tree) {
+        if let Option::Some(e) = receiver(r) {
+            let ty = n.checked.seen.get(e.id) ?? n.checked.types[e.id];
+            return members(n, bare(ty));
+        }
+    }
+    return [];
+}
+
+/// The fields of a type, then its methods and those of the traits it has.
+fn members(Names n, Ty ty) -> Vec<Item> {
+    let out: Vec<Item> = [];
+    if let Ty::Param(_, _) = ty {
+        // What the traits have that it may be bound to. The checker knows which, but any
+        // that is not fits no call.
+        for t in bounds(n, ty) {
+            for x in n.symbols[t].members {
+                add_method(n, x, out);
+            }
+        }
+        return out;
+    }
+    let owner = n.of_type(ty);
+    if owner < 0 {
+        return out;
+    }
+    let own = n.symbols[owner];
+    for x in own.members {
+        if let Kind::Field = n.symbols[x].kind {
+            if own.module == 0 || is_public(n, x) {
+                out.push(proposal(n, x, 1));
+            }
+        }
+    }
+    let traits: Vec<int> = [];
+    for i in 0..n.symbols.len() {
+        let s = n.symbols[i];
+        if s.of != own.name {
+            continue;
+        }
+        if let Kind::Method = s.kind {
+            // Another type may have the name in a module of its own.
+            if s.module != own.module &&
+               n.in_module(s.module, own.name, 1) >= 0 &&
+               n.in_module(s.module, own.name, 1) != owner &&
+               !n.modules[s.module].native {
+                continue;
+            }
+            // What the compiler derives has names that no one writes.
+            if written(n, i).contains(" __") {
+                continue;
+            }
+            if s.on.starts_with("impl ") && s.on.contains(" for ") {
+                let f = n.function(i);
+                for (member, of, _, _) in n.checked.members {
+                    if member == f && of >= 0 {
+                        let t = n.symbols[n.of_function(of)].owner;
+                        if t >= 0 {
+                            traits.push(t);
+                        }
+                    }
+                }
+            } else if s.module != 0 && !n.modules[s.module].native && !is_public(n, i) {
+                continue;
+            }
+            add_method(n, i, out);
+        }
+    }
+    for t in traits {
+        for x in n.symbols[t].members {
+            add_method(n, x, out);
+        }
+    }
+    return out;
+}
+
+/// The traits that a type parameter has by the function it is of, by symbol.
+fn bounds(Names n, Ty ty) -> Vec<int> {
+    let out: Vec<int> = [];
+    for f in n.checked.functions {
+        if f.module != 0 {
+            continue;
+        }
+        for b in f.bounds {
+            if f.type_params.len() > b.param && Ty::Param(b.param, f.type_params[b.param]) == ty {
+                let t = n.type_called(n.checked.traits.all[b.of].name);
+                let known = t < 0;
+                for x in out {
+                    known = known || x == t;
+                }
+                if !known {
+                    out.push(t);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn is_public(Names n, int symbol) -> bool {
+    let s = n.symbols[symbol];
+    return n.modules[s.module].native ||
+           tidy(written(n, symbol)).starts_with("pub ") ||
+           s.on.starts_with("trait ");
+}
+
+fn add_method(Names n, int symbol, Vec<Item> out) {
+    let s = n.symbols[symbol];
+    if let Kind::Method = s.kind {
+        if !s.is_static {
+            for x in out {
+                if x.label == s.name {
+                    return;
+                }
+            }
+            out.push(proposal(n, symbol, 2));
+        }
+    }
+}
+
+/// What can stand behind `a::b::`.
+fn of_path(Project p, Analysis a, Vec<string> parts) -> Vec<Item> {
+    let n = a.names;
+    let segments: Vec<Ident> = [];
+    for x in parts {
+        segments.push(new Ident(0, 0, x));
+    }
+    if segments.len() == 0 {
+        return [];
+    }
+    let path = new Path(0, 0, segments);
+    let leaf = path.leaf().text;
+    let owner = if segments.len() == 1 {
+        n.in_scope(0, leaf, 1)
+    } else {
+        n.in_module(n.module_of(0, path, segments.len() - 1), leaf, 1)
+    };
+    let out: Vec<Item> = [];
+    if owner >= 0 {
+        let own = n.symbols[owner];
+        for x in n.symbols[n.documented(owner)].members {
+            match n.symbols[x].kind {
+                Kind::Case => {
+                    out.push(proposal(n, x, 1));
+                },
+                Kind::Method => {
+                    out.push(proposal(n, x, 2));
+                },
+                default => {},
+            }
+        }
+        let seen: HashMap<string, bool> = HashMap::new();
+        for i in 0..n.symbols.len() {
+            let s = n.symbols[i];
+            if s.of == own.name &&
+               s.is_static &&
+               !seen.contains(s.name) &&
+               (s.module == 0 || is_public(n, i)) {
+                seen.insert(s.name, true);
+                out.push(proposal(n, i, 2));
+            }
+        }
+    }
+    let m = n.module_of(0, path, segments.len());
+    if m >= 0 {
+        for names in [n.tops[m].values, n.tops[m].types, n.tops[m].macros] {
+            for e in names {
+                out.push(proposal(n, e.value, 1));
+            }
+        }
+    }
+    if out.len() == 0 {
+        return of_module(p, parts, false);
+    }
+    return out;
+}
+
+/// What a module of the project, of a package or of the compiler has, and the modules
+/// below it. `bare` is whether only the name of a macro is wanted, as in a `use`.
+fn of_module(Project p, Vec<string> parts, bool bare) -> Vec<Item> {
+    let out: Vec<Item> = [];
+    let path = parts.join("::");
+    let below: HashMap<string, bool> = HashMap::new();
+    for m in p.library {
+        if m.path == path && path != "" {
+            let _ = entries(m.source, bare, out);
+        } else if path == "" || m.path.starts_with(path + "::") {
+            let rest = if path == "" {
+                m.path
+            } else {
+                cut(m.path, path.len() + 2, m.path.len())
+            };
+            let name = rest.split("::")[0];
+            if name != "types" && name != "" {
+                below.insert(name, true);
+            }
+        }
+    }
+    let inner = parts.join("/");
+    for r in p.roots {
+        let dir = if inner == "" {
+            r
+        } else {
+            r + "/" + inner
+        };
+        if path != "" {
+            if let Option::Some(text) = p.text(dir + ".coil") {
+                let _ = entries(text, bare, out);
+            }
+        }
+        for name in list_dir(dir).unwrap_or(Vec::new()) {
+            if name.ends_with(".coil") {
+                below.insert(cut(name, 0, name.len() - 5), true);
+            } else if !name.starts_with(".") &&
+                      name != "target" &&
+                      is_name_like(name) &&
+                      is_dir(dir + "/" + name).unwrap_or(false) {
+                below.insert(name, true);
+            }
+        }
+    }
+    for e in below {
+        out.push(new Item(e.key, MODULE, "module", "", Option::None, 2));
+    }
+    return out;
+}
+
+fn is_name_like(string s) -> bool {
+    for i in 0..s.len() {
+        if !is_word(s[i] as int) {
+            return false;
+        }
+    }
+    return s != "";
+}
+
+/// The declarations of a file that is not read by the program.
+fn entries(string source, bool bare, Vec<Item> out) -> int {
+    for e in outline(source) {
+        let kind = match e.kind {
+            12 => FUNCTION,
+            6 => FUNCTION,
+            5 => CLASS,
+            10 => ENUM,
+            11 => INTERFACE,
+            13 => CONSTANT,
+            26 => CLASS,
+            default => 0,
+        };
+        if kind == 0 || e.name == "impl" || e.name == "test" {
+            continue;
+        }
+        let text = cut(source, e.start, e.end);
+        let head = "";
+        for l in text.split("\n") {
+            let line = l.trim();
+            if line != "" && !line.starts_with("///") && !line.starts_with("#[") {
+                head = tidy(line);
+                break;
+            }
+        }
+        out.push(new Item(e.name, kind, head, "", Option::None, 1));
+    }
+    return out.len();
+}
+
+/// The proposals that begin with `prefix`, each name once. `bare` is whether a function is
+/// only named, as its parameters are there or not wanted.
+fn answer(Vec<Item> items, string prefix, bool bare) -> string {
+    let low = prefix.to_lower();
+    let seen: HashMap<string, bool> = HashMap::new();
+    let out: Vec<string> = [];
+    for x in items {
+        if x.label == HERE || seen.contains(x.label) || !x.label.to_lower().starts_with(low) {
+            continue;
+        }
+        seen.insert(x.label, true);
+        let fields: Vec<(string, string)> = [
+            ("label", quoted(x.label)),
+            ("kind", x.kind.show()),
+            (
+                "detail",
+                if x.detail == "" {
+                    ""
+                } else {
+                    quoted(x.detail)
+                },
+            ),
+            (
+                "documentation",
+                if x.docs == "" {
+                    ""
+                } else {
+                    markdown(x.docs)
+                },
+            ),
+            ("sortText", quoted(x.rank.show() + x.label)),
+        ];
+        let name = x.label;
+        if let Option::Some(takes) = x.takes {
+            if bare {
+                if name.ends_with("!") {
+                    name = cut(name, 0, name.len() - 1);
+                }
+                fields.push(("insertText", quoted(name)));
+            } else {
+                fields.push(("insertText", quoted(snippet(name, takes))));
+                fields.push(("insertTextFormat", "2"));
+                fields
+                    .push(
+                        (
+                            "command",
+                            "{\"title\":\"Trigger parameter hints\",\"command\":\"editor.action.triggerParameterHints\"}",
+                        ),
+                    );
+            }
+        } else {
+            fields.push(("insertText", quoted(name)));
+        }
+        out.push(object(fields));
+    }
+    return list(out);
+}
+
+/// `f(${1:a}, ${2:b})$0`
+fn snippet(string name, Vec<string> takes) -> string {
+    let args: Vec<string> = [];
+    for i in 0..takes.len() {
+        args.push("${" + (i + 1).show() + ":" + takes[i] + "}");
+    }
+    return name + "(" + args.join(", ") + ")" + "$0";
+}
+
+// ----------------------------------------------------------------------- calls
+
+/// The call that the cursor is in: the token that names what is called, and the
+/// argument.
+class Called {
+    pub at: int,
+    pub argument: int,
+    /// The name before `:` in the argument, or "".
+    pub named: string,
+}
+
+fn called(string text, Cursor c) -> Option<Called> {
+    let t = c.tokens;
+    let depth = 0;
+    let argument = 0;
+    let named = "";
+    let i = c.next - 1;
+    while i >= 0 {
+        match t.kinds[i] {
+            Tok::RParen => {
+                depth += 1;
+            },
+            Tok::RBracket => {
+                depth += 1;
+            },
+            Tok::RBrace => {
+                depth += 1;
+            },
+            Tok::LBracket => {
+                depth -= 1;
+            },
+            Tok::LBrace => {
+                if depth == 0 {
+                    return Option::None;
+                }
+                depth -= 1;
+            },
+            Tok::Semi => {
+                if depth == 0 {
+                    return Option::None;
+                }
+            },
+            Tok::Comma => {
+                if depth == 0 {
+                    argument += 1;
+                }
+            },
+            Tok::Colon => {
+                if depth == 0 &&
+                   argument == 0 &&
+                   named == "" &&
+                   i > 1 &&
+                   is_word_token(t.kinds[i - 1]) &&
+                   (t.kinds[i - 2] == Tok::Comma || t.kinds[i - 2] == Tok::LParen) {
+                    named = cut(text, t.start(i - 1), t.end(i - 1));
+                }
+            },
+            Tok::LParen => {
+                if depth == 0 {
+                    let name = i - 1;
+                    if name > 0 && t.kinds[name] == Tok::Bang {
+                        name -= 1;
+                    }
+                    return if name >= 0 &&
+                              is_word_token(t.kinds[name]) &&
+                              (name == 0 || t.kinds[name - 1] != Tok::Fn) {
+                        Option::Some(new Called(name, argument, named))
+                    } else {
+                        Option::None
+                    };
+                }
+                depth -= 1;
+            },
+            default => {},
+        }
+        if depth < 0 {
+            // `f([a, |`: the commas counted are not those of the call.
+            depth = 0;
+            argument = 0;
+        }
+        i -= 1;
+    }
+    return Option::None;
+}
+
+/// What closes the brackets that a text leaves open.
+fn closers(Tokens t) -> string {
+    let round = 0;
+    let square = 0;
+    for k in t.kinds {
+        match k {
+            Tok::LParen => {
+                round += 1;
+            },
+            Tok::RParen => {
+                round -= 1;
+            },
+            Tok::LBracket => {
+                square += 1;
+            },
+            Tok::RBracket => {
+                square -= 1;
+            },
+            default => {},
+        }
+    }
+    let out = "";
+    while square > 0 {
+        out += "]";
+        square -= 1;
+    }
+    while round > 0 {
+        out += ")";
+        round -= 1;
+    }
+    return if out == "" {
+        ""
+    } else {
+        out + ";"
+    };
+}
+
+/// `textDocument/signatureHelp`
+fn signature_help(Project p, string path, Source s, int at) -> string {
+    let c = match cursor(s.text, at) {
+        Option::Some(c) => c,
+        Option::None => {
+            return "null";
+        },
+    };
+    let call = match called(s.text, c) {
+        Option::Some(x) => x,
+        Option::None => {
+            return "null";
+        },
+    };
+    let fill = if c.start == c.end {
+        HERE
+    } else {
+        s.slice(c.start, c.end)
+    };
+    let text = s.slice(0, c.start) + fill + closers(c.tokens) + s.slice(c.end, s.text.len());
+    let a = match p.analyse(path, text) {
+        Result::Ok(a) => a,
+        Result::Err(_) => {
+            return "null";
+        },
+    };
+    let n = a.names;
+    let u = match use_at(n, 0, c.tokens.start(call.at)) {
+        Option::Some(u) => u,
+        Option::None => {
+            return "null";
+        },
+    };
+    let own = n.symbols[u.symbol];
+    let shown = n.documented(u.symbol);
+    let line = signature(n, shown);
+    let params: Vec<(string, string)> = [];
+    let names: Vec<string> = [];
+    let label = "";
+    match own.kind {
+        Kind::Class => {
+            for f in n.symbols[shown].members {
+                let written_as = tidy(written(n, f));
+                if !written_as.contains("static ") && !written_as.contains("const ") {
+                    let one = if written_as.starts_with("pub ") {
+                        cut(written_as, 4, written_as.len())
+                    } else {
+                        written_as
+                    };
+                    params.push((one, docs_of(n, f)));
+                    names.push(n.symbols[f].name);
+                }
+            }
+            label = own.name + "(" + texts(params) + ")";
+        },
+        Kind::Case => {
+            label = own.name + after(line, own.name);
+            let inside = cut(label, own.name.len() + 1, label.len() - 1);
+            for x in items_of(inside) {
+                params.push((x, ""));
+                names.push("");
+            }
+        },
+        default => {
+            for m in n.symbols[shown].members {
+                if let Kind::Param = n.symbols[m].kind {
+                    params.push((tidy(written(n, m)), docs_of(n, m)));
+                    names.push(n.symbols[m].name);
+                }
+            }
+            label = own.name + after(line, own.name);
+            if params.len() == 0 && !label.contains("(") {
+                // A value that is a function.
+                label = line;
+                if !type_of(n, shown).contains("->") {
+                    return "null";
+                }
+            }
+        },
+    }
+    let active = call.argument;
+    for i in 0..names.len() {
+        if names[i] == call.named && names[i] != "" {
+            active = i;
+        }
+    }
+    let shown_params: Vec<string> = [];
+    for (text, docs) in params {
+        shown_params
+            .push(
+                object(
+                    [
+                        ("label", quoted(text)),
+                        (
+                            "documentation",
+                            if docs == "" {
+                                ""
+                            } else {
+                                markdown(docs)
+                            },
+                        ),
+                    ],
+                ),
+            );
+    }
+    let docs = docs_of(n, u.symbol);
+    let one = object(
+        [
+            ("label", quoted(label)),
+            (
+                "documentation",
+                if docs == "" {
+                    ""
+                } else {
+                    markdown(docs)
+                },
+            ),
+            ("parameters", list(shown_params)),
+            ("activeParameter", active.show()),
+        ],
+    );
+    return object(
+        [("signatures", list([one])), ("activeSignature", "0"), ("activeParameter", active.show())],
+    );
+}
+
+fn texts(Vec<(string, string)> params) -> string {
+    let out: Vec<string> = [];
+    for (text, _) in params {
+        out.push(text);
+    }
+    return out.join(", ");
+}
+
+/// What is behind the first `name(` or `name<` in `line`, with the bracket.
+fn after(string line, string name) -> string {
+    for mark in ["(", "<"] {
+        if let Option::Some(pair) = line.split_once(name + mark) {
+            let (_, rest) = pair;
+            return mark + rest;
+        }
+    }
+    return "";
+}
+
+/// `a, b<c, d>` at the commas that are in no bracket.
+fn items_of(string s) -> Vec<string> {
+    let out: Vec<string> = [];
+    let depth = 0;
+    let start = 0;
+    for i in 0..s.len() {
+        let b = s[i] as int;
+        if b == 40 || b == 60 || b == 91 || b == 123 {
+            depth += 1;
+        } else if b == 41 || b == 62 || b == 93 || b == 125 {
+            depth -= 1;
+        } else if b == 44 && depth == 0 {
+            out.push(cut(s, start, i).trim());
+            start = i + 1;
+        }
+    }
+    if cut(s, start, s.len()).trim() != "" {
+        out.push(cut(s, start, s.len()).trim());
+    }
+    return out;
+}
