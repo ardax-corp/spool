@@ -8,3 +8,5 @@ out.hyc
 /tmp/
 /scratch/
 /.bootstrap/
+/tools/*/target/
+/tools/.coil-lang
