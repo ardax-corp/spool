@@ -1,0 +1,1739 @@
+// Idiomatic rewrites: `coil fmt --fix` and the suggestions of the editor.
+//
+// A rule recognizes one longhand spelling and offers the construct Coil has
+// for it. The rules see one parsed file and no types, so each one fires only
+// where the source alone shows that the program does the same after it, and
+// none may cost run time.
+//
+// Code under `#[allow(rule)]` or `#[allow(rewrites)]`, the arguments of macros
+// and `quote` templates are left as written.
+use collections::sort_by;
+use formatter::layout::Failure;
+use formatter::tree::slice;
+use formatter::tree::strip;
+use syntax::ast::Arg;
+use syntax::ast::Attribute;
+use syntax::ast::AttrValue;
+use syntax::ast::BinaryOp;
+use syntax::ast::Block;
+use syntax::ast::Capture;
+use syntax::ast::CasePayload;
+use syntax::ast::Condition;
+use syntax::ast::Expr;
+use syntax::ast::ExprKind;
+use syntax::ast::File;
+use syntax::ast::For;
+use syntax::ast::IfExpr;
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::ast::MatchArm;
+use syntax::ast::Param;
+use syntax::ast::Path;
+use syntax::ast::Pattern;
+use syntax::ast::PatternKind;
+use syntax::ast::Stmt;
+use syntax::ast::StmtKind;
+use syntax::ast::Type;
+use syntax::ast::TypeKind;
+use syntax::ast::UnaryOp;
+use syntax::ast::While;
+use syntax::lexer::lex;
+use syntax::parser::Parsed;
+use syntax::parser::parse;
+use syntax::token::Comment;
+use syntax::token::Tokens;
+use syntax::token::is_word;
+use syntax::walk::Node;
+use syntax::walk::children;
+use syntax::walk::roots;
+use text::Text;
+
+enum Rule {
+    /// `x = x + 1;` to `x += 1;`
+    CompoundAssign,
+    /// `match e { Some(v) => v, None => d }` to `e ?? d`
+    Coalesce,
+    /// `match e { Ok(v) => v, Err(e) => { return Err(e); } }` to `e?`
+    QuestionMark,
+    /// A `match` whose second arm does nothing, to `if let`
+    IfLet,
+    /// `while true` around a `match` that breaks, to `while let`
+    WhileLet,
+    /// `if c { return true; } else { return false; }` to `return c;`
+    NeedlessBool,
+    /// `if c == true` to `if c`
+    BoolComparison,
+    /// `!(a == b)` to `a != b`
+    NegatedEquality,
+    /// `if a { if b { … } }` to `if a && b { … }`
+    CollapsibleIf,
+    /// `else { if … }` to `else if …`
+    CollapsibleElseIf,
+    /// `let x = e; return x;` to `return e;`
+    LetReturn,
+    /// A counting `while` to `for i in a..b`
+    RangeLoop,
+    /// `for i in 0..xs.len() { let x = xs[i]; … }` to `for x in xs`
+    IterLoop,
+}
+
+impl Rule {
+    /// As `#[allow(name)]` spells it.
+    pub fn name() -> string {
+        return match self {
+            Rule::CompoundAssign => "compound_assign",
+            Rule::Coalesce => "coalesce",
+            Rule::QuestionMark => "question_mark",
+            Rule::IfLet => "if_let",
+            Rule::WhileLet => "while_let",
+            Rule::NeedlessBool => "needless_bool",
+            Rule::BoolComparison => "bool_comparison",
+            Rule::NegatedEquality => "negated_equality",
+            Rule::CollapsibleIf => "collapsible_if",
+            Rule::CollapsibleElseIf => "collapsible_else_if",
+            Rule::LetReturn => "let_return",
+            Rule::RangeLoop => "range_loop",
+            Rule::IterLoop => "iter_loop",
+        };
+    }
+
+    /// What to write instead, for the text of a suggestion.
+    pub fn advice() -> string {
+        return match self {
+            Rule::CompoundAssign => "use a compound assignment",
+            Rule::Coalesce => "use `??` for the fallback",
+            Rule::QuestionMark => "use `?` to hand the failure on",
+            Rule::IfLet => "use `if let` for a `match` with one arm that does something",
+            Rule::WhileLet => "use `while let` for a loop that ends when the pattern does not match",
+            Rule::NeedlessBool => "use the condition itself",
+            Rule::BoolComparison => "leave out the comparison with a `bool` literal",
+            Rule::NegatedEquality => "use the opposite comparison",
+            Rule::CollapsibleIf => "join the conditions with `&&`",
+            Rule::CollapsibleElseIf => "use `else if`",
+            Rule::LetReturn => "return the value itself",
+            Rule::RangeLoop => "use `for` over a range",
+            Rule::IterLoop => "loop over the values instead of their indices",
+        };
+    }
+}
+
+/// One place where a rule fires.
+class Rewrite {
+    pub rule: Rule,
+    /// The bytes it replaces.
+    pub start: int,
+    pub end: int,
+    /// The new text, not laid out.
+    pub text: string,
+}
+
+/// A source with its rewrites applied.
+class Fixed {
+    /// Not laid out.
+    pub text: string,
+    /// The rules that fired.
+    pub rules: Vec<Rule>,
+}
+
+/// Every place where a rule fires, in the order of the source. Rewrites may
+/// nest: apply one, or use `fix_source` for all.
+fn suggestions(Parsed<File> parsed, string source) -> Vec<Rewrite> {
+    let finder = new Finder(
+        source,
+        parsed.tokens,
+        parsed.comments,
+        Vec::new(),
+        Vec::new(),
+        Option::None,
+    );
+    for n in roots(parsed.tree) {
+        finder.visit(n);
+    }
+    // By the start, and the longer one first.
+    let most = source.len() + 1;
+    return sort_by(finder.found, fn (Rewrite r) use (most) => r.start * most - r.end);
+}
+
+/// `source` with every rewrite applied.
+fn fix_source(string source) -> Result<Fixed, Failure> {
+    let text = source;
+    let rules: Vec<Rule> = Vec::new();
+    // One rewrite can make room for the next (a `while` becomes a loop over a
+    // range, which becomes one over the values). Each makes the tree smaller,
+    // so this ends; the bound is there for a mistake in a rule.
+    for round in 0..64 {
+        let parsed = parse(text);
+        if parsed.diagnostics.len() > 0 {
+            if round == 0 {
+                raise Failure::Syntax(parsed.diagnostics);
+            }
+            raise Failure::Bug("a rewrite does not parse");
+        }
+        let found = suggestions(parsed, text);
+        if found.len() == 0 {
+            break;
+        }
+        let out = "";
+        let at = 0;
+        for r in found {
+            if r.start < at {
+                continue;
+            }
+            out += slice(text, at, r.start);
+            out += r.text;
+            at = r.end;
+            rules.push(r.rule);
+        }
+        text = out + slice(text, at, text.len());
+    }
+    return new Fixed(text, rules);
+}
+
+// ------------------------------------------------------ questions about nodes
+
+/// The value of an arm or a branch: an expression, or the one that is all its
+/// block has.
+fn value_of(Expr e) -> Option<Expr> {
+    if let ExprKind::Block(b) = e.kind {
+        return if b.stmts.len() == 0 {
+            b.tail
+        } else {
+            Option::None
+        };
+    }
+    return Option::Some(e);
+}
+
+/// The only statement of a block, with an expression before its `}` as one.
+fn only(Block b) -> Option<Stmt> {
+    if let Option::Some(e) = b.tail {
+        return if b.stmts.len() == 0 {
+            Option::Some(new Stmt(e.id, e.start, e.end, StmtKind::Expr(e)))
+        } else {
+            Option::None
+        };
+    }
+    return if b.stmts.len() == 1 {
+        Option::Some(b.stmts[0])
+    } else {
+        Option::None
+    };
+}
+
+fn only_if(Block b) -> Option<Expr> {
+    if let Option::Some(s) = only(b) {
+        if let StmtKind::Expr(e) = s.kind {
+            if let ExprKind::If(_) = e.kind {
+                return Option::Some(e);
+            }
+        }
+    }
+    return Option::None;
+}
+
+fn as_block(Expr e) -> Option<Block> {
+    return match e.kind {
+        ExprKind::Block(b) => Option::Some(b),
+        default => Option::None,
+    };
+}
+
+/// `{}`, or `{ break; }` for an arm that ends a loop.
+fn idles(Expr e, bool in_loop) -> bool {
+    if let Option::Some(b) = as_block(e) {
+        if !in_loop {
+            return b.stmts.len() == 0 && b.tail.is_none();
+        }
+        if let Option::Some(s) = only(b) {
+            return match s.kind {
+                StmtKind::Break => true,
+                default => false,
+            };
+        }
+    }
+    return false;
+}
+
+/// Whether a block ends in a statement rather than a value.
+fn has_no_value(Block b) -> bool {
+    return match b.tail {
+        Option::Some(e) => match e.kind {
+            ExprKind::If(i) => i.otherwise.is_none(),
+            ExprKind::Assign(_, _, _) => true,
+            default => false,
+        },
+        Option::None => true,
+    };
+}
+
+/// The name that `e` is, or nothing, which no name is.
+fn name_of(Expr e) -> string {
+    return match strip(e).kind {
+        ExprKind::Name(n) => n,
+        default => "",
+    };
+}
+
+fn is_int(Expr e, int value) -> bool {
+    return match strip(e).kind {
+        ExprKind::Int(n) => n == value,
+        default => false,
+    };
+}
+
+fn is_number(Expr e) -> bool {
+    return match strip(e).kind {
+        ExprKind::Int(_) => true,
+        default => false,
+    };
+}
+
+/// A number, a `bool` or a string as written.
+fn is_literal(Expr e) -> bool {
+    return match strip(e).kind {
+        ExprKind::Int(_) => true,
+        ExprKind::Float(_) => true,
+        ExprKind::Byte(_) => true,
+        ExprKind::Bool(_) => true,
+        ExprKind::Str(_) => true,
+        ExprKind::Unary(UnaryOp::Neg, x) => is_literal(x),
+        default => false,
+    };
+}
+
+/// `mut place`
+fn is_borrow(Expr e) -> bool {
+    return match strip(e).kind {
+        ExprKind::Unary(UnaryOp::Mut, _) => true,
+        default => false,
+    };
+}
+
+/// Whether `e` is a `bool` whatever its operands are.
+fn is_bool(Expr e) -> bool {
+    return match strip(e).kind {
+        ExprKind::Unary(UnaryOp::Not, _) => true,
+        ExprKind::Binary(op, _, _) => compares(op) || op == BinaryOp::And || op == BinaryOp::Or,
+        default => false,
+    };
+}
+
+fn compares(BinaryOp op) -> bool {
+    return op == BinaryOp::Eq ||
+           op == BinaryOp::Ne ||
+           op == BinaryOp::Lt ||
+           op == BinaryOp::Le ||
+           op == BinaryOp::Gt ||
+           op == BinaryOp::Ge;
+}
+
+/// No value to fall back on.
+fn diverges(Expr e) -> bool {
+    return match strip(e).kind {
+        ExprKind::Raise(_) => true,
+        ExprKind::Panic(_) => true,
+        ExprKind::Yield(_) => true,
+        ExprKind::YieldFrom(_) => true,
+        ExprKind::Assign(_, _, _) => true,
+        default => false,
+    };
+}
+
+/// Whether `e` can stand before a `?` or a `{`, or beside any operator, with
+/// no parentheses.
+fn is_closed(Expr e) -> bool {
+    return match e.kind {
+        ExprKind::Group(_) => true,
+        ExprKind::Name(_) => true,
+        ExprKind::Path(_) => true,
+        ExprKind::Int(_) => true,
+        ExprKind::Float(_) => true,
+        ExprKind::Byte(_) => true,
+        ExprKind::Str(_) => true,
+        ExprKind::Bool(_) => true,
+        ExprKind::Field(_, _) => true,
+        ExprKind::OptionalField(_, _) => true,
+        ExprKind::Index(_, _) => true,
+        ExprKind::Call(_, _) => true,
+        ExprKind::Construct(_, _) => true,
+        ExprKind::Try(_) => true,
+        ExprKind::Array(_) => true,
+        ExprKind::Tuple(_) => true,
+        default => false,
+    };
+}
+
+/// Whether `e` can stand beside `&&`.
+fn joins(Expr e) -> bool {
+    return is_closed(e) ||
+           match e.kind {
+        ExprKind::Unary(UnaryOp::Not, _) => true,
+        ExprKind::Binary(op, _, _) => compares(op) || op == BinaryOp::And,
+        default => false,
+    };
+}
+
+/// A place that reads the same twice: names, and fields and elements at names,
+/// numbers and their sums.
+fn is_stable(Expr e) -> bool {
+    return match strip(e).kind {
+        ExprKind::Name(_) => true,
+        ExprKind::Field(base, _) => is_stable(base),
+        ExprKind::Index(base, at) => is_stable(base) && is_stable_index(at),
+        default => false,
+    };
+}
+
+fn is_stable_index(Expr e) -> bool {
+    return match strip(e).kind {
+        ExprKind::Int(_) => true,
+        ExprKind::Binary(op, a, b) => adds(op) && is_stable_index(a) && is_stable_index(b),
+        default => is_stable(e),
+    };
+}
+
+/// `+`, `-` and `*`.
+fn adds(BinaryOp op) -> bool {
+    return op == BinaryOp::Add || op == BinaryOp::Sub || op == BinaryOp::Mul;
+}
+
+/// Whether two stable places are the same.
+fn same_place(Expr a, Expr b) -> bool {
+    return match strip(a).kind {
+        ExprKind::Name(x) => name_of(b) == x,
+        ExprKind::Int(x) => is_int(b, x),
+        ExprKind::Field(x, f) => match strip(b).kind {
+            ExprKind::Field(y, g) => f.text == g.text && same_place(x, y),
+            default => false,
+        },
+        ExprKind::Index(x, i) => match strip(b).kind {
+            ExprKind::Index(y, j) => same_place(x, y) && same_place(i, j),
+            default => false,
+        },
+        ExprKind::Binary(op, x, i) => match strip(b).kind {
+            ExprKind::Binary(o, y, j) => op == o && same_place(x, y) && same_place(i, j),
+            default => false,
+        },
+        default => false,
+    };
+}
+
+/// How `target = target op value` is written shorter.
+fn compound(BinaryOp op) -> Option<string> {
+    return match op {
+        BinaryOp::Add => Option::Some("+="),
+        BinaryOp::Sub => Option::Some("-="),
+        BinaryOp::Mul => Option::Some("*="),
+        BinaryOp::Div => Option::Some("/="),
+        BinaryOp::Mod => Option::Some("%="),
+        BinaryOp::Pow => Option::Some("**="),
+        BinaryOp::Shl => Option::Some("<<="),
+        BinaryOp::Shr => Option::Some(">>="),
+        BinaryOp::BitAnd => Option::Some("&="),
+        BinaryOp::BitOr => Option::Some("|="),
+        BinaryOp::BitXor => Option::Some("^="),
+        default => Option::None,
+    };
+}
+
+/// `xs` of `xs.len()`, or nothing.
+fn len_of(Expr e) -> string {
+    if let ExprKind::Call(callee, args) = strip(e).kind {
+        if let ExprKind::Field(xs, method) = callee.kind {
+            if method.text == "len" && args.len() == 0 {
+                return name_of(xs);
+            }
+        }
+    }
+    return "";
+}
+
+/// `i += 1;`, `i = i + 1;` or `i++;`
+fn is_increment(Stmt s, string i) -> bool {
+    if let StmtKind::Expr(e) = s.kind {
+        return match strip(e).kind {
+            ExprKind::Assign(p, Option::Some(BinaryOp::Add), by) => name_of(p) == i && is_int(by, 1),
+            ExprKind::Assign(p, Option::None, v) => match strip(v).kind {
+                ExprKind::Binary(BinaryOp::Add, a, b) => name_of(p) == i &&
+                                                         name_of(a) == i &&
+                                                         is_int(b, 1),
+                default => false,
+            },
+            ExprKind::Adjust(a) => a.increment && name_of(a.target) == i,
+            default => false,
+        };
+    }
+    return false;
+}
+
+/// `let name: ty = init;`
+class Named {
+    pub name: string,
+    pub ty: Option<Type>,
+    pub init: Expr,
+}
+
+fn named_let(Stmt s) -> Option<Named> {
+    if let StmtKind::Let(l) = s.kind {
+        if let PatternKind::Bind(name) = l.pattern.kind {
+            if let Option::Some(init) = l.init {
+                return Option::Some(new Named(name, l.ty, init));
+            }
+        }
+    }
+    return Option::None;
+}
+
+/// Whether a type is the one named `name`.
+fn is_named(Type t, string name) -> bool {
+    return match t.kind {
+        TypeKind::Named(path, _) => path.text() == name,
+        default => false,
+    };
+}
+
+/// Whether `t` is the generic type `name`, with a first argument that the
+/// failure cannot belong to as well.
+fn fails_as(Type t, string name) -> bool {
+    return match t.kind {
+        TypeKind::Named(path, args) => path.text() == name &&
+                                       args.len() > 0 &&
+                                       !is_named(args[0], "Option") &&
+                                       !is_named(args[0], "Result"),
+        default => false,
+    };
+}
+
+/// A case of `Option` or `Result` in a pattern.
+class Case {
+    /// `Some`, `None`, `Ok`, `Err`, or `default` for what matches the rest.
+    pub name: string,
+    /// The name its value gets; empty for none.
+    pub bound: string,
+}
+
+fn owner_of(string name) -> string {
+    return if name == "Some" || name == "None" {
+        "Option"
+    } else if name == "Ok" || name == "Err" {
+        "Result"
+    } else {
+        ""
+    };
+}
+
+/// The case `name` of `Option` or `Result` that `path` names.
+fn case_name(Path path) -> string {
+    let name = path.leaf().text;
+    let owner = owner_of(name);
+    let n = path.segments.len();
+    return if owner != "" && (n == 1 || (n == 2 && path.segments[0].text == owner)) {
+        name
+    } else {
+        ""
+    };
+}
+
+fn case_of(Pattern p) -> Option<Case> {
+    return match p.kind {
+        PatternKind::Default => Option::Some(new Case("default", "")),
+        // A bare `None` reads as a name.
+        PatternKind::Bind(name) => if name == "None" {
+            Option::Some(new Case(name, ""))
+        } else {
+            Option::None
+        },
+        PatternKind::Case(path, payload) => {
+            let name = case_name(path);
+            if name == "" {
+                Option::None
+            } else {
+                match payload {
+                    CasePayload::Unit => Option::Some(new Case(name, "")),
+                    CasePayload::Tuple(parts) => if parts.len() == 1 {
+                        match parts[0].kind {
+                            PatternKind::Wildcard => Option::Some(new Case(name, "")),
+                            PatternKind::Bind(x) => if x == "None" {
+                                Option::None
+                            } else {
+                                Option::Some(new Case(name, x))
+                            },
+                            default => Option::None,
+                        }
+                    } else {
+                        Option::None
+                    },
+                    default => Option::None,
+                }
+            }
+        },
+        default => Option::None,
+    };
+}
+
+/// A `match` that takes the value out of an `Option` or a `Result`.
+class Unwrap {
+    /// Whether it is an `Option`.
+    pub option: bool,
+    /// The name of the error, empty for none.
+    pub error: string,
+    /// Whether the other arm is for `Err`.
+    pub on_err: bool,
+    /// What the other arm does.
+    pub fallback: Expr,
+}
+
+fn unwraps(Vec<MatchArm> arms) -> Option<Unwrap> {
+    if arms.len() != 2 || arms[0].guard.is_some() || arms[1].guard.is_some() {
+        return Option::None;
+    }
+    let first = case_of(arms[0].pattern)?;
+    let second = case_of(arms[1].pattern)?;
+    let good = arms[0];
+    let bad = arms[1];
+    if first.name == "None" || first.name == "Err" {
+        let other = first;
+        first = second;
+        second = other;
+        good = arms[1];
+        bad = arms[0];
+    }
+    let option = first.name == "Some";
+    if !(option && (second.name == "None" || second.name == "default")) &&
+       !(first.name == "Ok" && (second.name == "Err" || second.name == "default")) {
+        return Option::None;
+    }
+    // The good arm hands its value on as it is.
+    let value = value_of(good.body)?;
+    if first.bound == "" || name_of(value) != first.bound {
+        return Option::None;
+    }
+    return Option::Some(new Unwrap(option, second.bound, second.name == "Err", bad.body));
+}
+
+/// The only argument of `name(e)` or `Owner::name(e)`, by name.
+fn built_with(Expr e, string name) -> string {
+    if let ExprKind::Call(callee, args) = strip(e).kind {
+        if args.len() == 1 && is_case(callee, name) {
+            return name_of(args[0].value);
+        }
+    }
+    return "";
+}
+
+/// Whether `e` is the case `name` of `Option` or `Result`.
+fn is_case(Expr e, string name) -> bool {
+    return match strip(e).kind {
+        ExprKind::Name(n) => n == name,
+        ExprKind::Path(path) => case_name(path) == name,
+        default => false,
+    };
+}
+
+/// The literal that a block returns (`{ return true; }`, for `returned`) or is
+/// worth (`{ true }`).
+fn bool_of(Block b, bool returned) -> Option<bool> {
+    if returned {
+        return returned_bool(only(b)?);
+    }
+    return if b.stmts.len() == 0 {
+        literal_bool(b.tail?)
+    } else {
+        Option::None
+    };
+}
+
+fn returned_bool(Stmt s) -> Option<bool> {
+    return match s.kind {
+        StmtKind::Return(Option::Some(e)) => literal_bool(e),
+        default => Option::None,
+    };
+}
+
+fn literal_bool(Expr e) -> Option<bool> {
+    return match strip(e).kind {
+        ExprKind::Bool(b) => Option::Some(b),
+        default => Option::None,
+    };
+}
+
+/// `n` and every node under it.
+fn under(Node n) -> Vec<Node> {
+    let all: Vec<Node> = Vec::new();
+    let open: Vec<Node> = Vec::new();
+    open.push(n);
+    while let Option::Some(next) = open.pop() {
+        all.push(next);
+        for x in children(next) {
+            open.push(x);
+        }
+    }
+    return all;
+}
+
+/// Whether `n` holds a `continue` that acts on a loop around it.
+fn continues(Node n) -> bool {
+    match n {
+        Node::Stmt(s) => match s.kind {
+            StmtKind::Continue => {
+                return true;
+            },
+            StmtKind::For(_) => {
+                return false;
+            },
+            StmtKind::While(_) => {
+                return false;
+            },
+            default => {},
+        },
+        Node::Expr(e) => {
+            if let ExprKind::Lambda(_) = e.kind {
+                return false;
+            }
+        },
+        default => {},
+    }
+    for x in children(n) {
+        if continues(x) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether `n` does with the sequence `xs` more than read or store its
+/// elements and read its length.
+fn may_resize(Node n, string xs) -> bool {
+    if let Node::Expr(e) = n {
+        if len_of(e) == xs {
+            return false;
+        }
+        match e.kind {
+            ExprKind::Name(name) => {
+                return name == xs;
+            },
+            ExprKind::Index(base, at) => {
+                if name_of(base) == xs {
+                    return may_resize(Node::Expr(at), xs);
+                }
+            },
+            ExprKind::Lambda(l) => {
+                if captures(l.captures, xs, false) {
+                    return true;
+                }
+            },
+            default => {},
+        }
+    }
+    if let Node::Stmt(s) = n {
+        if let StmtKind::Defer(d) = s.kind {
+            if captures(d.captures, xs, false) {
+                return true;
+            }
+        }
+    }
+    for x in children(n) {
+        if may_resize(x, xs) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether `name` is in `list`; only as `mut name` for `borrowed`.
+fn captures(Vec<Capture> list, string name, bool borrowed) -> bool {
+    for c in list {
+        if c.name.text == name && (c.borrow || !borrowed) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ------------------------------------------------------------------ the rules
+
+/// The function whose body is read.
+class Scope {
+    pub params: Vec<Param>,
+    pub body: Node,
+    /// None where the source does not show how it can fail: in a lambda, a
+    /// generator or a test.
+    pub returns: Option<Type>,
+}
+
+/// How a function declares a name.
+enum Declared {
+    /// `T x` or `let x: T = …`
+    Type(Type),
+    /// `let x = value`
+    Value(Expr),
+}
+
+class Finder {
+    source: string,
+    tokens: Tokens,
+    comments: Vec<Comment>,
+    pub found: Vec<Rewrite>,
+    /// The names of the `#[allow]`s around this code.
+    off: Vec<string>,
+    scope: Option<Scope>,
+}
+
+impl Finder {
+    // ------------------------------------------------------------------ text
+
+    fn text(Expr e) -> string {
+        return slice(self.source, e.start, e.end);
+    }
+
+    /// `e`, in parentheses unless it can do without before a `?` or a `{`.
+    fn closed(Expr e) -> string {
+        return if is_closed(e) {
+            self.text(e)
+        } else {
+            "(" + self.text(e) + ")"
+        };
+    }
+
+    /// `e` beside a `&&`.
+    fn joined(Expr e) -> string {
+        return if joins(e) {
+            self.text(e)
+        } else {
+            "(" + self.text(e) + ")"
+        };
+    }
+
+    /// `e` as an end of a range.
+    fn bound(Expr e) -> string {
+        return match strip(e).kind {
+            ExprKind::Binary(op, _, _) => if adds(op) {
+                self.text(e)
+            } else {
+                self.closed(e)
+            },
+            default => self.closed(e),
+        };
+    }
+
+    /// `cond`, or its opposite.
+    fn condition(Expr cond, bool holds) -> string {
+        return if holds {
+            self.text(cond)
+        } else {
+            "!(" + self.text(cond) + ")"
+        };
+    }
+
+    /// Whether the word `name` stands in `start..end`, outside comments and
+    /// strings. A field `a.name` counts: who asks wants to be sure that there
+    /// is none.
+    fn mentions(int start, int end, string name) -> bool {
+        let lo = 0;
+        let hi = self.tokens.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.tokens.start(mid) < start {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        while lo < self.tokens.len() && self.tokens.start(lo) < end {
+            let from = self.tokens.start(lo);
+            let to = self.tokens.end(lo);
+            if to - from == name.len() &&
+               is_word(self.tokens.kinds[lo]) &&
+               slice(self.source, from, to) == name {
+                return true;
+            }
+            lo += 1;
+        }
+        return false;
+    }
+
+    fn says(Expr e, string name) -> bool {
+        return self.mentions(e.start, e.end, name);
+    }
+
+    fn comments_in(int start, int end) -> int {
+        let n = 0;
+        for c in self.comments {
+            if c.start >= end {
+                break;
+            }
+            if c.start >= start && c.end <= end {
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    fn offer(Rule rule, int start, int end, string text) {
+        let name = rule.name();
+        for x in self.off {
+            if x == "rewrites" || x == name {
+                return;
+            }
+        }
+        // A rewrite never drops a comment.
+        let held = self.comments_in(start, end);
+        if held > 0 && lex(text).comments.len() != held {
+            return;
+        }
+        self.found.push(new Rewrite(rule, start, end, text));
+    }
+
+    // --------------------------------------------------------- going through
+
+    pub fn visit(Node n) {
+        match n {
+            Node::Item(x) => self.item(x),
+            Node::Stmt(x) => self.stmt(x),
+            Node::Block(x) => {
+                self.block_rules(x);
+                self.below(n);
+            },
+            Node::Expr(x) => self.expr(x),
+            // A length is all a type has of expressions.
+            default => {},
+        }
+    }
+
+    fn below(Node n) {
+        for x in children(n) {
+            self.visit(x);
+        }
+    }
+
+    /// Turns off what the attributes name.
+    fn allow(Vec<Attribute> attrs) {
+        for a in attrs {
+            if a.name.text == "allow" {
+                for x in a.args {
+                    if let AttrValue::Name(name) = x.value {
+                        self.off.push(name);
+                    }
+                }
+            }
+        }
+    }
+
+    /// What is below `n`, in the function `scope`.
+    fn within(Scope scope, Node n) {
+        let outer = self.scope;
+        self.scope = Option::Some(scope);
+        self.below(n);
+        self.scope = outer;
+    }
+
+    fn item(Item i) {
+        let off = self.off;
+        self.allow(i.attrs);
+        match i.kind {
+            ItemKind::Function(f) => {
+                if let Option::Some(body) = f.body {
+                    let returns = if f.is_gen {
+                        Option::None
+                    } else {
+                        f.returns
+                    };
+                    self.within(
+                        new Scope(f.params.params, Node::Block(body), returns),
+                        Node::Item(i),
+                    );
+                }
+            },
+            ItemKind::Test(_, body) => {
+                self.within(new Scope(Vec::new(), Node::Block(body), Option::None), Node::Item(i));
+            },
+            default => self.below(Node::Item(i)),
+        }
+        self.off = off;
+    }
+
+    fn stmt(Stmt s) {
+        match s.kind {
+            StmtKind::Expr(e) => {
+                match e.kind {
+                    ExprKind::Match(value, arms) => {
+                        self.if_let(s, value, arms);
+                        self.expr(e);
+                    },
+                    // With the `;`, if it has one.
+                    ExprKind::If(i) => {
+                        self.if_rules(i, s.start, s.end);
+                        self.below_if(i);
+                    },
+                    default => self.expr(e),
+                }
+            },
+            StmtKind::While(w) => {
+                self.while_let(s, w);
+                if let Condition::Test(c) = w.cond {
+                    if w.contracts.len() == 0 {
+                        self.bool_comparison(c);
+                    }
+                }
+                self.below(Node::Stmt(s));
+            },
+            StmtKind::For(f) => {
+                self.iter_loop(s, f);
+                self.below(Node::Stmt(s));
+            },
+            StmtKind::Region(r) => {
+                let off = self.off;
+                self.allow(r.attrs);
+                self.below(Node::Stmt(s));
+                self.off = off;
+            },
+            default => self.below(Node::Stmt(s)),
+        }
+    }
+
+    fn expr(Expr e) {
+        match e.kind {
+            // What a macro is given is its business, and so is a template.
+            ExprKind::MacroCall(_, _) => {
+                return;
+            },
+            ExprKind::Quote(_, _) => {
+                return;
+            },
+            ExprKind::If(i) => {
+                self.if_rules(i, e.start, e.end);
+                self.below_if(i);
+                return;
+            },
+            ExprKind::Lambda(l) => {
+                let scope = new Scope(l.params.params, Node::Expr(l.body), Option::None);
+                self.within(scope, Node::Expr(e));
+                return;
+            },
+            ExprKind::Assign(place, Option::None, value) => self.compound_assign(e, place, value),
+            ExprKind::Match(value, arms) => {
+                self.coalesce(e, value, arms);
+                self.question_mark(e, value, arms);
+            },
+            ExprKind::Unary(UnaryOp::Not, x) => self.negated_equality(e, x),
+            default => {},
+        }
+        self.below(Node::Expr(e));
+    }
+
+    /// The parts of an `if`. An `else if` is not one of its own.
+    fn below_if(IfExpr i) {
+        match i.cond {
+            Condition::Test(c) => self.expr(c),
+            Condition::Let(_, value) => self.expr(value),
+        }
+        self.visit(Node::Block(i.then));
+        if let Option::Some(other) = i.otherwise {
+            if let ExprKind::If(next) = other.kind {
+                self.branch_rules(next);
+                self.below_if(next);
+            } else {
+                self.expr(other);
+            }
+        }
+    }
+
+    // ----------------------------------------------------------- expressions
+
+    fn compound_assign(Expr e, Expr place, Expr value) {
+        // `x = (x + 1)` too, but not `x = x + 1 + y`, which adds `1` first.
+        if let ExprKind::Binary(op, left, right) = strip(value).kind {
+            if let Option::Some(sign) = compound(op) {
+                if is_stable(place) && same_place(place, left) {
+                    self.offer(
+                        Rule::CompoundAssign,
+                        e.start,
+                        e.end,
+                        self.text(place) + " " + sign + " " + self.text(strip(right)),
+                    );
+                }
+            }
+        }
+    }
+
+    fn negated_equality(Expr e, Expr inner) {
+        if let ExprKind::Binary(op, a, b) = strip(inner).kind {
+            if op == BinaryOp::Eq || op == BinaryOp::Ne {
+                let opposite = if op == BinaryOp::Eq {
+                    " != "
+                } else {
+                    " == "
+                };
+                self.offer(
+                    Rule::NegatedEquality,
+                    e.start,
+                    e.end,
+                    "(" + self.text(a) + opposite + self.text(b) + ")",
+                );
+            }
+        }
+    }
+
+    /// In a condition only: elsewhere `x == true` may be a `bool` made of an
+    /// enum that is backed by one.
+    fn bool_comparison(Expr cond) {
+        let e = strip(cond);
+        if let ExprKind::Binary(op, a, b) = e.kind {
+            if op == BinaryOp::And || op == BinaryOp::Or {
+                self.bool_comparison(a);
+                self.bool_comparison(b);
+                return;
+            }
+            if op != BinaryOp::Eq && op != BinaryOp::Ne {
+                return;
+            }
+            let value = a;
+            let literal = literal_bool(b);
+            if literal.is_none() {
+                value = b;
+                literal = literal_bool(a);
+            }
+            if let Option::Some(wanted) = literal {
+                let text = if wanted == (op == BinaryOp::Eq) {
+                    "(" + self.text(value) + ")"
+                } else {
+                    "!" + self.closed(value)
+                };
+                self.offer(Rule::BoolComparison, e.start, e.end, text);
+            }
+        }
+    }
+
+    fn coalesce(Expr e, Expr value, Vec<MatchArm> arms) {
+        if let Option::Some(u) = unwraps(arms) {
+            if let Option::Some(other) = value_of(u.fallback) {
+                // It must not look at the error.
+                if diverges(other) || (u.error != "" && self.says(other, u.error)) {
+                    return;
+                }
+                // `??` takes an `Option`. A `Result` has `unwrap_or`, which
+                // computes the other value on success too: only a literal
+                // costs nothing there.
+                if u.option {
+                    self.offer(
+                        Rule::Coalesce,
+                        e.start,
+                        e.end,
+                        "(" + self.closed(value) + " ?? " + self.closed(other) + ")",
+                    );
+                } else if is_literal(other) {
+                    self.offer(
+                        Rule::Coalesce,
+                        e.start,
+                        e.end,
+                        self.closed(value) + ".unwrap_or(" + self.text(other) + ")",
+                    );
+                }
+            }
+        }
+    }
+
+    fn question_mark(Expr e, Expr value, Vec<MatchArm> arms) {
+        if let Option::Some(u) = unwraps(arms) {
+            if self.hands_on(u) {
+                self.offer(Rule::QuestionMark, e.start, e.end, self.closed(value) + "?");
+            }
+        }
+    }
+
+    /// Whether the other arm leaves the function with the failure it got.
+    fn hands_on(Unwrap u) -> bool {
+        let returns = match self.scope {
+            Option::Some(s) => s.returns,
+            Option::None => Option::None,
+        };
+        if let Option::Some(t) = returns {
+            let given = Option::None;
+            let raised = Option::None;
+            if let ExprKind::Block(b) = u.fallback.kind {
+                if let Option::Some(s) = only(b) {
+                    match s.kind {
+                        StmtKind::Return(x) => {
+                            given = x;
+                        },
+                        StmtKind::Expr(x) => {
+                            raised = Option::Some(x);
+                        },
+                        default => {},
+                    }
+                }
+            } else {
+                raised = Option::Some(u.fallback);
+            }
+            if u.option {
+                return match given {
+                    Option::Some(x) => fails_as(t, "Option") && is_case(x, "None"),
+                    Option::None => false,
+                };
+            }
+            if !u.on_err || u.error == "" || !fails_as(t, "Result") {
+                return false;
+            }
+            if let Option::Some(x) = given {
+                return built_with(x, "Err") == u.error;
+            }
+            if let Option::Some(x) = raised {
+                if let ExprKind::Raise(what) = strip(x).kind {
+                    return name_of(what) == u.error;
+                }
+            }
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------ statements
+
+    /// The arm of a `match` of two that does something, when the other does
+    /// nothing, or leaves the loop (`in_loop`), as the text of `let pattern = value { … }`.
+    fn only_arm(Expr value, Vec<MatchArm> arms, bool in_loop) -> Option<string> {
+        if arms.len() != 2 || arms[0].guard.is_some() || arms[1].guard.is_some() {
+            return Option::None;
+        }
+        let arm = arms[0];
+        let other = arms[1];
+        if idles(arm.body, in_loop) {
+            arm = arms[1];
+            other = arms[0];
+        }
+        if idles(arm.body, in_loop) || !idles(other.body, in_loop) {
+            return Option::None;
+        }
+        // A name there takes every value, unless it is `None`.
+        if let PatternKind::Bind(name) = other.pattern.kind {
+            if name != "None" {
+                return Option::None;
+            }
+        }
+        let body = as_block(arm.body)?;
+        return match arm.pattern.kind {
+            PatternKind::Case(_, _) => if has_no_value(body) {
+                let pattern = slice(self.source, arm.pattern.start, arm.pattern.end);
+                let block = slice(self.source, body.start, body.end);
+                Option::Some("let " + pattern + " = " + self.closed(value) + " " + block)
+            } else {
+                Option::None
+            },
+            default => Option::None,
+        };
+    }
+
+    fn if_let(Stmt s, Expr value, Vec<MatchArm> arms) {
+        if let Option::Some(text) = self.only_arm(value, arms, false) {
+            self.offer(Rule::IfLet, s.start, s.end, "if " + text);
+        }
+    }
+
+    fn while_let(Stmt s, While w) {
+        let endless = match w.cond {
+            Condition::Test(c) => literal_bool(c).unwrap_or(false),
+            default => false,
+        };
+        if !endless || w.contracts.len() > 0 {
+            return;
+        }
+        if let Option::Some(one) = only(w.body) {
+            if let StmtKind::Expr(e) = one.kind {
+                if let ExprKind::Match(value, arms) = strip(e).kind {
+                    if let Option::Some(text) = self.only_arm(value, arms, true) {
+                        self.offer(Rule::WhileLet, s.start, s.end, "while " + text);
+                    }
+                }
+            }
+        }
+    }
+
+    /// What holds for every branch of an `if`.
+    fn branch_rules(IfExpr i) {
+        if let Condition::Test(c) = i.cond {
+            self.bool_comparison(c);
+        }
+        if let Option::Some(other) = i.otherwise {
+            if let ExprKind::Block(b) = other.kind {
+                if let Option::Some(inner) = only_if(b) {
+                    // A comment would land between `else` and `if`.
+                    if self.comments_in(b.start, b.end) == self.comments_in(inner.start, inner.end) {
+                        self.offer(Rule::CollapsibleElseIf, b.start, b.end, " " + self.text(inner));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The rules of an `if` that is no `else if`. It stands in `start..end`.
+    fn if_rules(IfExpr i, int start, int end) {
+        self.branch_rules(i);
+        if let Condition::Test(cond) = i.cond {
+            if let Option::Some(other) = i.otherwise {
+                if let ExprKind::Block(b) = other.kind {
+                    self.needless_bool(cond, i.then, b, start, end);
+                }
+            } else if let Option::Some(inner) = only_if(i.then) {
+                if let ExprKind::If(next) = inner.kind {
+                    self.collapsible_if(cond, next, start, end);
+                }
+            }
+        }
+    }
+
+    fn needless_bool(Expr cond, Block then, Block other, int start, int end) {
+        if !is_bool(cond) {
+            return;
+        }
+        if let Option::Some(yes) = bool_of(then, true) {
+            if bool_of(other, true) == Option::Some(!yes) {
+                self.offer(
+                    Rule::NeedlessBool,
+                    start,
+                    end,
+                    "return " + self.condition(cond, yes) + ";",
+                );
+            }
+        }
+        if let Option::Some(yes) = bool_of(then, false) {
+            if bool_of(other, false) == Option::Some(!yes) {
+                self.offer(Rule::NeedlessBool, start, end, "(" + self.condition(cond, yes) + ")");
+            }
+        }
+    }
+
+    fn collapsible_if(Expr cond, IfExpr inner, int start, int end) {
+        if let Condition::Test(c) = inner.cond {
+            if inner.otherwise.is_none() && has_no_value(inner.then) {
+                let block = slice(self.source, inner.then.start, inner.then.end);
+                self.offer(
+                    Rule::CollapsibleIf,
+                    start,
+                    end,
+                    "if " + self.joined(cond) + " && " + self.joined(c) + " " + block,
+                );
+            }
+        }
+    }
+
+    /// Rules over statements next to each other.
+    fn block_rules(Block b) {
+        let n = b.stmts.len();
+        for i in 1..n {
+            let s = b.stmts[i - 1];
+            let next = b.stmts[i];
+            if i + 1 == n && b.tail.is_none() {
+                self.bool_returns(s, next);
+            }
+            self.let_return(s, next);
+            self.range_loop(b, i);
+        }
+    }
+
+    /// `if c { return true; } return false;`
+    fn bool_returns(Stmt s, Stmt next) {
+        if let StmtKind::Expr(e) = s.kind {
+            if let ExprKind::If(i) = e.kind {
+                if let Condition::Test(cond) = i.cond {
+                    if let Option::Some(yes) = bool_of(i.then, true) {
+                        if i.otherwise.is_none() &&
+                           is_bool(cond) &&
+                           returned_bool(next) == Option::Some(!yes) {
+                            self.offer(
+                                Rule::NeedlessBool,
+                                s.start,
+                                next.end,
+                                "return " + self.condition(cond, yes) + ";",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `let x = e; return x;`
+    fn let_return(Stmt s, Stmt next) {
+        if let Option::Some(l) = named_let(s) {
+            if let StmtKind::Return(Option::Some(value)) = next.kind {
+                // A type may be what decides the value.
+                if l.ty.is_none() && name_of(value) == l.name && !is_borrow(l.init) {
+                    self.offer(
+                        Rule::LetReturn,
+                        s.start,
+                        next.end,
+                        "return " + self.text(l.init) + ";",
+                    );
+                }
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------- loops
+
+    /// `let i = a; … while i < b { …; i += 1; }` with `i` used nowhere else.
+    fn range_loop(Block b, int at) {
+        if let StmtKind::While(w) = b.stmts[at].kind {
+            if let Condition::Test(c) = w.cond {
+                if let ExprKind::Binary(op, index, bound) = strip(c).kind {
+                    let i = name_of(index);
+                    if i == "" || w.contracts.len() > 0 {
+                        return;
+                    }
+                    // Another end than a number may be the largest `int`, and
+                    // `..=` tests for that on every round. Past the largest
+                    // one `i += 1` panics and `..=` ends.
+                    let inclusive = op == BinaryOp::Le &&
+                                    is_number(bound) &&
+                                    !is_int(bound, 9223372036854775807);
+                    if op == BinaryOp::Lt || inclusive {
+                        let from = self.counter(b, at, i);
+                        if from >= 0 && self.counts(w.body, bound, i) {
+                            self.offer_range(b, from, at, w.body, bound, inclusive);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The `let i = …` for the loop `b.stmts[at]`, or -1 if `i` is not only
+    /// that loop's counter.
+    fn counter(Block b, int at, string i) -> int {
+        let from = at - 1;
+        while from >= 0 && !self.mentions(b.stmts[from].start, b.stmts[from].end, i) {
+            from -= 1;
+        }
+        if from < 0 {
+            return -1;
+        }
+        if let Option::Some(l) = named_let(b.stmts[from]) {
+            let typed = match l.ty {
+                Option::Some(t) => {
+                    if !is_named(t, "int") {
+                        return -1;
+                    }
+                    true
+                },
+                Option::None => false,
+            };
+            if l.name != i || self.says(l.init, i) {
+                return -1;
+            }
+            // It is read later now, so it has to be one that stays, and an
+            // `int`: a range of another type steps in another way.
+            if !is_number(l.init) && (from + 1 != at || !(typed || self.is_int(l.init))) {
+                return -1;
+            }
+        } else {
+            return -1;
+        }
+        // Past the loop `i` is gone, unless a new `let` makes one.
+        for k in at + 1..b.stmts.len() {
+            let s = b.stmts[k];
+            if let Option::Some(l) = named_let(s) {
+                if l.name == i && !self.says(l.init, i) {
+                    return from;
+                }
+            }
+            if self.mentions(s.start, s.end, i) {
+                return -1;
+            }
+        }
+        if let Option::Some(e) = b.tail {
+            if self.says(e, i) {
+                return -1;
+            }
+        }
+        return from;
+    }
+
+    /// Whether the body of a `while i < bound` does nothing to `i` but add one
+    /// at its end, and nothing to `bound`.
+    fn counts(Block body, Expr bound, string i) -> bool {
+        let n = body.stmts.len() - 1;
+        if n < 1 || body.tail.is_some() || !is_increment(body.stmts[n], i) {
+            return false;
+        }
+        let steps: Vec<Node> = Vec::new();
+        for k in 0..n {
+            let s = Node::Stmt(body.stmts[k]);
+            // `continue` skips the increment, and would not in a `for`.
+            if continues(s) || self.rebinds(s, i) {
+                return false;
+            }
+            steps.push(s);
+        }
+        return self.stays(bound, steps, i);
+    }
+
+    fn offer_range(Block b, int from, int at, Block body, Expr bound, bool inclusive) {
+        if let Option::Some(l) = named_let(b.stmts[from]) {
+            let last = body.stmts[body.stmts.len() - 1];
+            let dots = if inclusive {
+                "..="
+            } else {
+                ".."
+            };
+            let text = slice(self.source, b.stmts[from].end, b.stmts[at].start).trim_start();
+            text = text + "for " + l.name + " in " + self.bound(l.init) + dots + self.bound(bound);
+            text = text + " " + slice(self.source, body.start, last.start);
+            text += slice(self.source, last.end, body.end);
+            self.offer(Rule::RangeLoop, b.stmts[from].start, b.stmts[at].end, text);
+        }
+    }
+
+    /// `for i in 0..xs.len() { let x = xs[i]; … }` with `i` and `xs` used
+    /// nowhere else in the body.
+    fn iter_loop(Stmt s, For f) {
+        if f.borrow || f.contracts.len() > 0 || f.body.stmts.len() < 2 {
+            return;
+        }
+        let i = match f.pattern.kind {
+            PatternKind::Bind(name) => name,
+            default => {
+                return;
+            },
+        };
+        let xs = match strip(f.iter).kind {
+            ExprKind::Range(start, end, inclusive) => if is_int(start, 0) && !inclusive {
+                len_of(end)
+            } else {
+                ""
+            },
+            default => "",
+        };
+        if xs == "" || xs == i || !self.is_sequence(xs, false) || self.borrowed(xs) {
+            return;
+        }
+        let first = f.body.stmts[0];
+        if let Option::Some(l) = named_let(first) {
+            let x = l.name;
+            let element = match strip(l.init).kind {
+                ExprKind::Index(base, at) => name_of(base) == xs && name_of(at) == i,
+                default => false,
+            };
+            if !element || l.ty.is_some() || x == xs || x == i {
+                return;
+            }
+            // What follows the `let`, up to the `}`.
+            if self.mentions(first.end, f.body.end, i) || self.mentions(first.end, f.body.end, xs) {
+                return;
+            }
+            for k in 1..f.body.stmts.len() {
+                if self.rebinds(Node::Stmt(f.body.stmts[k]), x) {
+                    return;
+                }
+            }
+            let lead = slice(self.source, f.body.start, first.start);
+            let kept = slice(self.source, first.end, f.body.end);
+            self.offer(
+                Rule::IterLoop,
+                s.start,
+                s.end,
+                "for " + x + " in " + xs + " " + lead + kept,
+            );
+        }
+    }
+
+    // ----------------------------------------------------------------- names
+
+    /// Whether the end of a loop is the same on every round of `steps`.
+    fn stays(Expr bound, Vec<Node> steps, string i) -> bool {
+        let xs = len_of(bound);
+        if xs != "" {
+            if xs == i || !self.is_sequence(xs, true) || self.borrowed(xs) {
+                return false;
+            }
+            for s in steps {
+                if may_resize(s, xs) || self.rebinds(s, xs) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return match strip(bound).kind {
+            ExprKind::Int(_) => true,
+            ExprKind::Name(n) => {
+                if n == i || !self.is_int(bound) || self.borrowed(n) {
+                    return false;
+                }
+                for s in steps {
+                    if self.rebinds(s, n) {
+                        return false;
+                    }
+                }
+                true
+            },
+            ExprKind::Binary(op, a, b) => {
+                adds(op) && self.stays(a, steps, i) && self.stays(b, steps, i)
+            },
+            default => false,
+        };
+    }
+
+    /// Whether `e` is an `int` for sure: numbers, lengths, `int` parameters and
+    /// variables, and what arithmetic makes of them.
+    fn is_int(Expr e) -> bool {
+        return match strip(e).kind {
+            ExprKind::Int(_) => true,
+            ExprKind::Name(name) => match self.declared(name) {
+                Option::Some(Declared::Type(t)) => is_named(t, "int"),
+                Option::Some(Declared::Value(v)) => is_number(v),
+                Option::None => false,
+            },
+            ExprKind::Binary(op, a, b) => adds(op) && self.is_int(a) && self.is_int(b),
+            default => {
+                let xs = len_of(e);
+                xs != "" && self.is_sequence(xs, true)
+            },
+        };
+    }
+
+    /// Whether `name` is a `Vec` or an array (or a `string`, for `text`) by its
+    /// declaration: a value with one owner, whose length changes only through
+    /// that name.
+    fn is_sequence(string name, bool text) -> bool {
+        return match self.declared(name) {
+            Option::Some(Declared::Type(t)) => {
+                let inner = match t.kind {
+                    TypeKind::Readonly(x) => x,
+                    default => t,
+                };
+                match inner.kind {
+                    TypeKind::Array(_, _) => true,
+                    default => is_named(inner, "Vec") || (text && is_named(inner, "string")),
+                }
+            },
+            Option::Some(Declared::Value(v)) => match strip(v).kind {
+                ExprKind::Array(items) => items.len() > 0,
+                ExprKind::Str(_) => text,
+                default => false,
+            },
+            Option::None => false,
+        };
+    }
+
+    /// The one declaration of `name` in this function: a parameter or a `let`.
+    /// None when there is no such one, or more.
+    fn declared(string name) -> Option<Declared> {
+        let scope = self.scope?;
+        let found: Vec<Declared> = Vec::new();
+        let params = scope.params;
+        // The patterns that name it, of which each `let` has one.
+        let patterns = 0;
+        for n in under(scope.body) {
+            match n {
+                Node::Stmt(s) => {
+                    if let Option::Some(l) = named_let(s) {
+                        if l.name == name {
+                            patterns -= 1;
+                            found
+                                .push(
+                                    match l.ty {
+                                        Option::Some(t) => Declared::Type(t),
+                                        Option::None => Declared::Value(l.init),
+                                    },
+                                );
+                        }
+                    }
+                },
+                Node::Pattern(p) => {
+                    if self.mentions(p.start, p.end, name) {
+                        patterns += 1;
+                    }
+                },
+                Node::Expr(e) => {
+                    if let ExprKind::Lambda(l) = e.kind {
+                        for p in l.params.params {
+                            params.push(p);
+                        }
+                    }
+                },
+                Node::Item(i) => {
+                    if let ItemKind::Binding(b) = i.kind {
+                        if b.name.text == name {
+                            return Option::None;
+                        }
+                    }
+                },
+                default => {},
+            }
+        }
+        for p in params {
+            if let Option::Some(x) = p.name {
+                if x.text == name {
+                    if p.rest {
+                        return Option::None;
+                    }
+                    found.push(Declared::Type(p.ty?));
+                }
+            }
+        }
+        return if found.len() == 1 && patterns == 0 {
+            Option::Some(found[0])
+        } else {
+            Option::None
+        };
+    }
+
+    /// Whether something in the function borrows `name` with `mut`: what is
+    /// written through the borrow changes it.
+    fn borrowed(string name) -> bool {
+        if let Option::Some(scope) = self.scope {
+            for n in under(scope.body) {
+                let found = match n {
+                    Node::Expr(e) => match e.kind {
+                        ExprKind::Unary(UnaryOp::Mut, x) => self.says(x, name),
+                        ExprKind::Lambda(l) => captures(l.captures, name, true),
+                        default => false,
+                    },
+                    Node::Stmt(s) => match s.kind {
+                        StmtKind::For(f) => f.borrow && self.says(f.iter, name),
+                        StmtKind::Defer(d) => captures(d.captures, name, true),
+                        default => false,
+                    },
+                    default => false,
+                };
+                if found {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return true;
+    }
+
+    /// Whether `node` assigns `name` or declares another one.
+    fn rebinds(Node node, string name) -> bool {
+        for n in under(node) {
+            let found = match n {
+                Node::Pattern(p) => self.mentions(p.start, p.end, name),
+                Node::Expr(e) => match e.kind {
+                    ExprKind::Assign(p, _, _) => name_of(p) == name,
+                    ExprKind::Adjust(a) => name_of(a.target) == name,
+                    ExprKind::Lambda(l) => {
+                        captures(l.captures, name, true) ||
+                        self.mentions(l.params.start, l.params.end, name)
+                    },
+                    // Not read here.
+                    ExprKind::Quote(_, _) => true,
+                    ExprKind::Comptime(_) => true,
+                    default => false,
+                },
+                Node::Stmt(s) => match s.kind {
+                    StmtKind::Defer(d) => captures(d.captures, name, true),
+                    default => false,
+                },
+                Node::Item(i) => match i.kind {
+                    ItemKind::Binding(b) => b.name.text == name,
+                    default => true,
+                },
+                default => false,
+            };
+            if found {
+                return true;
+            }
+        }
+        return false;
+    }
+}
