@@ -1,0 +1,1079 @@
+// Goes through a module and notes what each name in it stands for.
+use collections::map::HashMap;
+use collections::sort_by;
+use compiler::check::Local;
+use compiler::types::Ty;
+use server::names::{Kind, Names, Use, nth};
+use syntax::ast::{Arg, Attribute, AttrValue, Block, Capture, CasePayload, Condition, Constraint, Contract, Expr, ExprKind, FieldInit, FieldPattern, Function, Ident, Item, ItemKind, Lambda, ParamList, Path, Pattern, PatternKind, QuotePart, Stmt, StmtKind, Type, TypeKind, TypeParam, VariantPayload};
+use text::{Searchable, Text};
+
+/// What module `m` uses, in the order of its text. Places are those of its file.
+fn uses_of(Names names, int m) -> Vec<Use> {
+    if let Option::Some(known) = names.uses.get(m) {
+        return known;
+    }
+    let w = new Walk(names, m, -1, [], [], [], (0, 0), [], HashMap::new());
+    w.items(names.modules[m].tree.items);
+    w.macros();
+    let out: Vec<Use> = [];
+    let seen: HashMap<int, int> = HashMap::new();
+    for u in w.out {
+        if let Option::Some(pair) = names.in_source(m, u.start, u.end) {
+            let (a, b) = pair;
+            if b > a && !seen.contains(a) {
+                seen.insert(a, 1);
+                out.push(new Use(a, b, u.symbol, u.declares, u.field));
+            }
+        }
+    }
+    let sorted = sort_by(out, fn (Use u) => u.start);
+    names.uses.insert(m, sorted);
+    return sorted;
+}
+
+/// What is used at byte `at` of module `m`.
+fn use_at(Names names, int m, int at) -> Option<Use> {
+    let best: Option<Use> = Option::None;
+    for u in uses_of(names, m) {
+        if at >= u.start && at <= u.end {
+            best = Option::Some(u);
+            if at < u.end {
+                return best;
+            }
+        }
+    }
+    return best;
+}
+
+shared class Walk {
+    pub names: Names,
+    pub module: int,
+    /// The function it is in, as the checker has it, or -1.
+    pub function: int,
+    /// The locals of that function or of the lambda.
+    pub locals: Vec<Local>,
+    /// The values and types in scope: a name and its symbol.
+    pub scope: Vec<(string, int)>,
+    pub types: Vec<(string, int)>,
+    /// While it is in an alternative of `a | b` after the first: the part of `scope` that
+    /// the first has.
+    pub first: (int, int),
+    pub out: Vec<Use>,
+    /// The `self` of each function, by its number.
+    pub itself: HashMap<int, int>,
+}
+
+impl Walk {
+    fn note(int start, int end, int symbol) {
+        if symbol >= 0 && end > start {
+            self.out.push(new Use(start, end, symbol, false, -1));
+        }
+    }
+
+    fn name(Ident at, int symbol) {
+        self.note(at.start, at.end, symbol);
+    }
+
+    /// Keeps what is in scope where the name is the one that is asked for.
+    fn notice(string name) {
+        if name == self.names.wanted && name != "" && self.names.scope.len() == 0 {
+            for (_, s) in self.scope {
+                self.names.scope.push(s);
+            }
+            for (_, s) in self.types {
+                self.names.scope.push(s);
+            }
+            let of = self.names.receiver(self.function);
+            if of >= 0 && !self.names.checked.functions[self.function].is_static {
+                self
+                    .names
+                    .scope
+                    .push(
+                        self
+                            .names
+                            .self_value(
+                                self.module,
+                                of,
+                                self.names.checked.functions[self.function].of,
+                            ),
+                    );
+            }
+        }
+    }
+
+    fn declared(Ident at) -> int {
+        let s = self.names.at_place(self.module, at.start);
+        if s >= 0 {
+            // A macro is named elsewhere than the function that was made of it.
+            let d = self.names.symbols[s];
+            self.out.push(new Use(d.start, d.end, s, true, -1));
+        }
+        return s;
+    }
+
+    // ----------------------------------------------------------- declarations
+
+    pub fn items(Vec<Item> items) {
+        for x in items {
+            self.item(x);
+        }
+    }
+
+    fn item(Item x) {
+        for a in x.attrs {
+            self.attribute(a);
+        }
+        let depth = self.types.len();
+        match x.kind {
+            ItemKind::Function(f) => self.function_of(f),
+            ItemKind::Class(c) => {
+                self.declared(c.name);
+                self.type_params(c.type_params);
+                self.contracts(c.invariants);
+                for f in c.fields {
+                    for a in f.attrs {
+                        self.attribute(a);
+                    }
+                    self.declared(f.name);
+                    self.ty(f.ty);
+                    self.maybe(f.init);
+                }
+            },
+            ItemKind::Enum(e) => {
+                self.declared(e.name);
+                self.type_params(e.type_params);
+                for v in e.variants {
+                    self.declared(v.name);
+                    match v.payload {
+                        VariantPayload::Unit => {},
+                        VariantPayload::Tuple(ts) => self.all_types(ts),
+                        VariantPayload::Record(fs) => {
+                            for f in fs {
+                                self.declared(f.name);
+                                self.ty(f.ty);
+                            }
+                        },
+                    }
+                    self.maybe(v.value);
+                }
+            },
+            ItemKind::Trait(t) => {
+                self.declared(t.name);
+                self.type_params(t.type_params);
+                self.items(t.members);
+            },
+            ItemKind::Impl(i) => {
+                if i.type_params.len() > 0 {
+                    self.type_params(i.type_params);
+                } else {
+                    // `impl Cell<T>` declares `T`.
+                    self.open_params(i.target);
+                }
+                if let Option::Some(p) = i.of {
+                    self.type_path(p);
+                }
+                self.all_types(i.of_args);
+                self.ty(i.target);
+                self.items(i.members);
+            },
+            ItemKind::TypeAlias(a) => {
+                self.declared(a.name);
+                self.type_params(a.type_params);
+                if let Option::Some(t) = a.ty {
+                    self.ty(t);
+                }
+            },
+            ItemKind::Binding(b) => {
+                if self.function >= 0 {
+                    // In a body it is a local.
+                    self.maybe_type(b.ty);
+                    self.expr(b.init);
+                    self.local(b.name, x.id, x.start, x.end, self.type_of(b.init.id));
+                } else {
+                    self.declared(b.name);
+                    self.maybe_type(b.ty);
+                    self.expr(b.init);
+                }
+            },
+            ItemKind::Use(u) => {
+                for n in u.names {
+                    let whole = new Path(x.start, x.end, []);
+                    for p in u.prefix {
+                        whole.segments.push(p);
+                    }
+                    for p in n.path.segments {
+                        whole.segments.push(p);
+                    }
+                    self.import(whole, n.rename);
+                }
+            },
+            ItemKind::Mod(name) => {
+                let at = self.names.by_path.get(name.text).unwrap_or(-1);
+                if at >= 0 {
+                    self.name(name, self.names.files[at]);
+                }
+            },
+            ItemKind::ExternBlock(e) => {
+                for f in e.functions {
+                    self.declared(f.name);
+                    self.param_list(f.params);
+                    self.maybe_type(f.returns);
+                }
+            },
+            ItemKind::ExternStruct(s) => {
+                self.declared(s.name);
+                for f in s.fields {
+                    self.declared(f.name);
+                    self.ty(f.ty);
+                }
+            },
+            ItemKind::Macro(d) => {
+                self.declared(d.name);
+                self.type_params(d.type_params);
+                let depth = self.scope.len();
+                self.param_list(d.params);
+                self.maybe_type(d.returns);
+                self.constraints(d.constraints);
+                self.block(d.body);
+                self.leave(depth);
+            },
+            ItemKind::Test(n, b) => {
+                self.expr(n);
+                self.inside(self.test_at(n), b);
+            },
+            ItemKind::Comptime(b) => self.block(b),
+            ItemKind::ComptimeIf(branches) => {
+                for b in branches {
+                    self.maybe(b.cond);
+                    self.items(b.body);
+                }
+            },
+            ItemKind::Stmt(s) => self.stmt(s),
+            default => {},
+        }
+        while self.types.len() > depth {
+            self.types.pop();
+        }
+    }
+
+    /// The function that the checker makes of the test with the name `n`.
+    fn test_at(Expr n) -> int {
+        let all = self.names.checked.functions;
+        for i in 0..all.len() {
+            if all[i].module == self.module &&
+               all[i].test.is_some() &&
+               all[i].decl.name.start <= n.start {
+                if let Option::Some(b) = all[i].decl.body {
+                    if b.start >= n.end {
+                        // The last one that fits is the nearest.
+                        if b.start - n.end < 8 {
+                            return i;
+                        }
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
+    /// A body of its own.
+    fn inside(int function, Block b) {
+        let before = self.function;
+        let locals = self.locals;
+        self.function = function;
+        self.locals = nth(self.names.checked.locals, function).unwrap_or(Vec::new());
+        let depth = self.scope.len();
+        self.block(b);
+        self.leave(depth);
+        self.function = before;
+        self.locals = locals;
+    }
+
+    fn function_of(Function f) {
+        let own = self.declared(f.name);
+        let function = if own >= 0 {
+            self.names.function(own)
+        } else {
+            -1
+        };
+        let before = self.function;
+        let locals = self.locals;
+        self.function = function;
+        self.locals = nth(self.names.checked.locals, function).unwrap_or(Vec::new());
+        let depth = self.scope.len();
+        let many = self.types.len();
+        self.type_params(f.type_params);
+        self.param_list(f.params);
+        self.maybe_type(f.returns);
+        self.constraints(f.constraints);
+        self.contracts(f.contracts);
+        if let Option::Some(b) = f.body {
+            self.block(b);
+        }
+        self.leave(depth);
+        while self.types.len() > many {
+            self.types.pop();
+        }
+        self.function = before;
+        self.locals = locals;
+    }
+
+    fn type_params(Vec<TypeParam> list) {
+        for p in list {
+            let at = self
+                .names
+                .fresh(
+                    Kind::TypeParam,
+                    p.name.text,
+                    p.name.start,
+                    p.name.end,
+                    self.module,
+                    p.name.start,
+                    p.name.end,
+                    Ty::Unknown,
+                );
+            self.out.push(new Use(p.name.start, p.name.end, at, true, -1));
+            self.types.push((p.name.text, at));
+        }
+        for p in list {
+            for b in p.bounds {
+                self.name(b, self.names.in_scope(self.module, b.text, 1));
+            }
+        }
+    }
+
+    /// The names in the brackets of the target of an `impl` that are no types.
+    fn open_params(Type target) {
+        if let TypeKind::Named(_, args) = target.kind {
+            for a in args {
+                if let TypeKind::Named(p, inner) = a.kind {
+                    let n = p.segments[0];
+                    if p.segments.len() == 1 &&
+                       inner.len() == 0 &&
+                       self.names.in_scope(self.module, n.text, 1) < 0 {
+                        let at = self
+                            .names
+                            .fresh(
+                                Kind::TypeParam,
+                                n.text,
+                                n.start,
+                                n.end,
+                                self.module,
+                                n.start,
+                                n.end,
+                                Ty::Unknown,
+                            );
+                        self.types.push((n.text, at));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Parameters, which are in scope from here on.
+    fn param_list(ParamList list) {
+        for p in list.params {
+            self.maybe_type(p.ty);
+            if let Option::Some(n) = p.name {
+                let at = self.declared(n);
+                if at < 0 {
+                    at = self
+                        .names
+                        .fresh(
+                            Kind::Param,
+                            n.text,
+                            n.start,
+                            n.end,
+                            self.module,
+                            p.start,
+                            p.end,
+                            Ty::Unknown,
+                        );
+                    self.out.push(new Use(n.start, n.end, at, true, -1));
+                }
+                self.names.symbols[at].ty = self.param_type(n.text);
+                self.scope.push((n.text, at));
+            }
+        }
+    }
+
+    fn param_type(string name) -> Ty {
+        for l in self.locals {
+            if l.name == name {
+                return l.seen ?? l.ty;
+            }
+        }
+        return Ty::Unknown;
+    }
+
+    fn constraints(Vec<Constraint> list) {
+        for c in list {
+            self.name(c.name, self.names.in_scope(self.module, c.name.text, 1));
+            self.all_types(c.args);
+        }
+    }
+
+    fn contracts(Vec<Contract> list) {
+        for c in list {
+            self.expr(c.expr);
+        }
+    }
+
+    fn attribute(Attribute a) {
+        let own = self.names.in_scope(self.module, a.name.text, 2);
+        self.name(a.name, own);
+        if a.name.text == "derive" {
+            // The names have no places in the tree, so they are looked for behind it.
+            let at = a.name.end;
+            for x in a.args {
+                if let AttrValue::Name(n) = x.value {
+                    at = self.names.find_word(self.module, n, at, a.end);
+                    if at < 0 {
+                        return;
+                    }
+                    let s = self.names.in_scope(self.module, n, 2);
+                    self.note(
+                        at,
+                        at + n.len(),
+                        if s >= 0 {
+                            s
+                        } else {
+                            self.names.in_scope(self.module, n, 1)
+                        },
+                    );
+                    at += n.len();
+                }
+            }
+        }
+    }
+
+    /// The names of a `use`.
+    fn import(Path p, Option<Ident> rename) {
+        let n = p.segments.len();
+        let module = self.names.module_of(self.module, p, n);
+        let whole = module >= 0;
+        if !whole {
+            module = self.names.module_of(self.module, p, n - 1);
+        }
+        self.modules(p, if whole {
+            n
+        } else {
+            n - 1
+        });
+        if !whole && module >= 0 {
+            let leaf = p.leaf();
+            for what in 0..3 {
+                let at = self.names.in_module(module, leaf.text, what);
+                if at >= 0 {
+                    self.name(leaf, at);
+                    if let Option::Some(r) = rename {
+                        self.name(r, at);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The first `n` names of a path are modules.
+    fn modules(Path p, int n) {
+        for i in 0..n {
+            let m = self.names.module_of(self.module, p, i + 1);
+            if m >= 0 {
+                self.name(p.segments[i], self.names.files[m]);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ types
+
+    fn maybe_type(Option<Type> t) {
+        if let Option::Some(x) = t {
+            self.ty(x);
+        }
+    }
+
+    fn all_types(Vec<Type> list) {
+        for t in list {
+            self.ty(t);
+        }
+    }
+
+    fn ty(Type t) {
+        match t.kind {
+            TypeKind::Named(p, args) => {
+                self.type_path(p);
+                self.all_types(args);
+            },
+            TypeKind::Array(e, n) => {
+                self.ty(e);
+                self.maybe(n);
+            },
+            TypeKind::Tuple(ts) => self.all_types(ts),
+            TypeKind::Group(x) => self.ty(x),
+            TypeKind::Arrow(a, r) => {
+                self.ty(a);
+                self.ty(r);
+            },
+            TypeKind::Fn(ps, r) => {
+                for p in ps.params {
+                    self.maybe_type(p.ty);
+                }
+                self.ty(r);
+            },
+            TypeKind::ExternFn(ps, r) => {
+                for p in ps.params {
+                    self.maybe_type(p.ty);
+                }
+                self.maybe_type(r);
+            },
+            TypeKind::Forall(ps, x) => {
+                let depth = self.types.len();
+                self.type_params(ps);
+                self.ty(x);
+                while self.types.len() > depth {
+                    self.types.pop();
+                }
+            },
+            TypeKind::Readonly(x) => self.ty(x),
+            TypeKind::Error => {},
+        }
+    }
+
+    /// Notes what the type `p` names and gives its symbol, or -1.
+    fn type_path(Path p) -> int {
+        let n = p.segments.len();
+        let leaf = p.segments[n - 1];
+        if n == 1 {
+            self.notice(leaf.text);
+            let at = self.type_named(leaf.text);
+            self.name(leaf, at);
+            return at;
+        }
+        // `T::Item` of a type parameter, or the type of a module.
+        let m = self.names.module_of(self.module, p, n - 1);
+        if m >= 0 {
+            self.modules(p, n - 1);
+            let at = self.names.in_module(m, leaf.text, 1);
+            self.name(leaf, at);
+            return at;
+        }
+        if n == 2 {
+            self.name(p.segments[0], self.type_named(p.segments[0].text));
+        }
+        return -1;
+    }
+
+    fn type_named(string name) -> int {
+        let i = self.types.len() - 1;
+        while i >= 0 {
+            if self.types[i][0] == name {
+                return self.types[i][1];
+            }
+            i -= 1;
+        }
+        return self.names.in_scope(self.module, name, 1);
+    }
+
+    // ----------------------------------------------------------------- values
+
+    fn leave(int depth) {
+        while self.scope.len() > depth {
+            self.scope.pop();
+        }
+    }
+
+    fn type_of(int id) -> Ty {
+        let c = self.names.checked;
+        return c.seen.get(id) ?? nth(c.types, id).unwrap_or(Ty::Unknown);
+    }
+
+    /// A new local, whose node the checker has as `id`.
+    fn local(Ident n, int id, int from, int to, Ty ty) {
+        let l = nth(self.names.checked.local_of, id).unwrap_or(-1);
+        let known = if l >= 0 && l < self.locals.len() && self.locals[l].name == n.text {
+            self.locals[l].seen ?? self.locals[l].ty
+        } else {
+            ty
+        };
+        let at = self
+            .names
+            .fresh(Kind::Local, n.text, n.start, n.end, self.module, from, to, known);
+        self.out.push(new Use(n.start, n.end, at, true, -1));
+        self.scope.push((n.text, at));
+    }
+
+    fn value(string name) -> int {
+        let i = self.scope.len() - 1;
+        while i >= 0 {
+            if self.scope[i][0] == name {
+                return self.scope[i][1];
+            }
+            i -= 1;
+        }
+        return self.names.in_scope(self.module, name, 0);
+    }
+
+    fn maybe(Option<Expr> e) {
+        if let Option::Some(x) = e {
+            self.expr(x);
+        }
+    }
+
+    fn exprs(Vec<Expr> list) {
+        for e in list {
+            self.expr(e);
+        }
+    }
+
+    fn args(Vec<Arg> list, int owner) {
+        for a in list {
+            if let Option::Some(n) = a.name {
+                self.name(n, self.names.member_of(owner, n.text));
+            }
+            self.expr(a.value);
+        }
+    }
+
+    fn inits(Vec<FieldInit> list, int owner) {
+        for f in list {
+            self.name(f.name, self.names.member_of(owner, f.name.text));
+            self.expr(f.value);
+        }
+    }
+
+    /// The symbol of the function that node `id` calls or names, or -1.
+    fn called(int id) -> int {
+        return self.names.of_function(nth(self.names.checked.callee_of, id).unwrap_or(-1));
+    }
+
+    pub fn expr(Expr e) {
+        match e.kind {
+            ExprKind::Name(n) => self.plain(e, n),
+            ExprKind::Path(p) => {
+                self.path(p, e.id, self.called(e.id));
+            },
+            ExprKind::Unary(_, a) => self.expr(a),
+            ExprKind::Binary(_, a, b) => {
+                self.expr(a);
+                self.expr(b);
+            },
+            ExprKind::Assign(a, _, b) => {
+                self.expr(a);
+                self.expr(b);
+            },
+            ExprKind::Adjust(a) => self.expr(a.target),
+            ExprKind::Range(a, b, _) => {
+                self.expr(a);
+                self.expr(b);
+            },
+            ExprKind::Call(f, args) => self.call(e, f, args),
+            ExprKind::Index(a, i) => {
+                self.expr(a);
+                self.expr(i);
+            },
+            ExprKind::Field(a, n) => self.field(e, a, n),
+            ExprKind::OptionalField(a, n) => self.field(e, a, n),
+            ExprKind::Try(a) => self.expr(a),
+            ExprKind::Cast(a, t) => {
+                self.expr(a);
+                self.ty(t);
+            },
+            ExprKind::New(p, args) => {
+                let class = self.type_path(p);
+                if let Option::Some(a) = args {
+                    self.args(a, class);
+                }
+            },
+            ExprKind::Array(v) => self.exprs(v),
+            ExprKind::Tuple(v) => self.exprs(v),
+            ExprKind::Group(a) => self.expr(a),
+            ExprKind::Record(f) => self.inits(f, -1),
+            ExprKind::Construct(p, f) => self.inits(f, self.path(p, e.id, -1)),
+            ExprKind::Match(v, arms) => {
+                self.expr(v);
+                for a in arms {
+                    let depth = self.scope.len();
+                    self.pattern(a.pattern);
+                    self.maybe(a.guard);
+                    self.expr(a.body);
+                    self.leave(depth);
+                }
+            },
+            ExprKind::If(i) => {
+                let depth = self.scope.len();
+                self.condition(i.cond);
+                self.block(i.then);
+                self.leave(depth);
+                self.maybe(i.otherwise);
+            },
+            ExprKind::Block(b) => self.block(b),
+            ExprKind::Lambda(l) => self.lambda(e.id, l),
+            ExprKind::Raise(a) => self.expr(a),
+            ExprKind::Panic(a) => self.expr(a),
+            ExprKind::Yield(a) => self.expr(a),
+            ExprKind::YieldFrom(a) => self.expr(a),
+            ExprKind::Resume(a, w) => {
+                self.expr(a);
+                self.maybe(w);
+            },
+            ExprKind::MacroCall(n, args) => {
+                self.name(n, self.names.in_scope(self.module, n.text, 2));
+                self.args(args, -1);
+            },
+            ExprKind::Quote(_, parts) => {
+                for p in parts {
+                    match p {
+                        QuotePart::Splice(x) => self.expr(x),
+                        QuotePart::Repeat(x, _) => self.expr(x),
+                        default => {},
+                    }
+                }
+            },
+            ExprKind::Comptime(b) => self.block(b),
+            default => {},
+        }
+    }
+
+    /// A name alone.
+    fn plain(Expr e, string n) {
+        self.notice(n);
+        if n == "self" {
+            let at = self.itself.get(self.function) ??
+                     self
+                .names
+                .self_value(self.module, self.names.receiver(self.function), self.type_of(e.id));
+            self.itself.insert(self.function, at);
+            self.note(e.start, e.end, at);
+            return;
+        }
+        let at = self.value(n);
+        if at < 0 {
+            at = self.called(e.id);
+        }
+        if at < 0 {
+            at = self.case_at(e.id, n);
+        }
+        if at < 0 {
+            at = self.type_named(n);
+        }
+        self.note(e.start, e.end, at);
+    }
+
+    /// The case `name` of the enum that node `id` has for its type.
+    fn case_at(int id, string name) -> int {
+        if nth(self.names.checked.case_of, id).unwrap_or(-1) < 0 {
+            return -1;
+        }
+        return self.names.member_of(self.names.of_type(self.type_of(id)), name);
+    }
+
+    /// `a::b` as a value: a function or constant of a module, a case, or what an `impl`
+    /// or trait has. Gives the symbol of the last name.
+    fn path(Path p, int id, int function) -> int {
+        let n = p.segments.len();
+        let leaf = p.segments[n - 1];
+        if n == 1 {
+            let at = self.value(leaf.text);
+            if at < 0 {
+                at = self.case_at(id, leaf.text);
+            }
+            self.name(leaf, at);
+            return at;
+        }
+        let m = self.names.module_of(self.module, p, n - 1);
+        // A module and a type may have one name: the type comes first if it has the leaf.
+        let owner = -1;
+        if n == 2 {
+            owner = self.type_named(p.segments[0].text);
+        } else {
+            let above = self.names.module_of(self.module, p, n - 2);
+            if above >= 0 {
+                owner = self.names.in_module(above, p.segments[n - 2].text, 1);
+            }
+        }
+        if owner >= 0 {
+            let at = self.names.member_of(owner, leaf.text);
+            if at < 0 {
+                at = function;
+            }
+            if at < 0 {
+                at = self.names.method_of(owner, leaf.text);
+            }
+            if at >= 0 || m < 0 {
+                self.modules(p, n - 2);
+                self.name(p.segments[n - 2], owner);
+                self.name(leaf, at);
+                return at;
+            }
+        }
+        self.modules(p, n - 1);
+        let at = if m >= 0 {
+            self.names.in_module(m, leaf.text, 0)
+        } else {
+            -1
+        };
+        if at < 0 {
+            at = function;
+        }
+        self.name(leaf, at);
+        return at;
+    }
+
+    fn call(Expr e, Expr f, Vec<Arg> args) {
+        let at = self.called(e.id);
+        match f.kind {
+            ExprKind::Field(on, n) => {
+                self.expr(on);
+                if at >= 0 {
+                    let c = self.names.checked;
+                    let own = self
+                        .names
+                        .of_function(self.names.instance(c.callee_of[e.id], self.type_of(on.id)));
+                    self.name(
+                        n,
+                        if own >= 0 {
+                            own
+                        } else {
+                            at
+                        },
+                    );
+                } else {
+                    self.field_named(f, on, n);
+                }
+            },
+            ExprKind::Path(p) => {
+                let named = self.path(p, f.id, at);
+                if at < 0 {
+                    at = named;
+                }
+            },
+            ExprKind::Name(n) => {
+                let named = self.value(n);
+                if named < 0 {
+                    named = if at >= 0 {
+                        at
+                    } else {
+                        self.case_at(e.id, n)
+                    };
+                }
+                self.note(f.start, f.end, named);
+                if at < 0 {
+                    at = named;
+                }
+            },
+            default => self.expr(f),
+        }
+        self.args(args, at);
+    }
+
+    fn field(Expr e, Expr on, Ident n) {
+        self.expr(on);
+        self.field_named(e, on, n);
+    }
+
+    fn field_named(Expr e, Expr on, Ident n) {
+        let owner = self.names.of_type(self.type_of(on.id));
+        let at = self.names.member_of(owner, n.text);
+        if at < 0 && owner >= 0 {
+            at = self.names.method_of(owner, n.text);
+        }
+        self.name(n, at);
+    }
+
+    fn lambda(int id, Lambda l) {
+        for c in l.captures {
+            self.name(c.name, self.value(c.name.text));
+        }
+        let locals = self.locals;
+        if let Option::Some(inner) = self.names.checked.lambdas.get(id) {
+            self.locals = inner.locals;
+        }
+        let depth = self.scope.len();
+        self.param_list(l.params);
+        self.expr(l.body);
+        self.leave(depth);
+        self.locals = locals;
+    }
+
+    // --------------------------------------------------- statements, patterns
+
+    fn condition(Condition c) {
+        match c {
+            Condition::Test(e) => self.expr(e),
+            Condition::Let(p, e) => {
+                self.expr(e);
+                self.pattern(p);
+            },
+        }
+    }
+
+    fn block(Block b) {
+        let depth = self.scope.len();
+        let many = self.types.len();
+        for s in b.stmts {
+            self.stmt(s);
+        }
+        self.maybe(b.tail);
+        self.leave(depth);
+        while self.types.len() > many {
+            self.types.pop();
+        }
+    }
+
+    fn stmt(Stmt s) {
+        match s.kind {
+            StmtKind::Let(l) => {
+                self.maybe_type(l.ty);
+                self.maybe(l.init);
+                self.pattern(l.pattern);
+            },
+            StmtKind::Item(i) => self.item(i),
+            StmtKind::Return(v) => self.maybe(v),
+            StmtKind::For(f) => {
+                self.expr(f.iter);
+                let depth = self.scope.len();
+                self.pattern(f.pattern);
+                self.contracts(f.contracts);
+                self.block(f.body);
+                self.leave(depth);
+            },
+            StmtKind::While(w) => {
+                let depth = self.scope.len();
+                self.condition(w.cond);
+                self.contracts(w.contracts);
+                self.block(w.body);
+                self.leave(depth);
+            },
+            StmtKind::Defer(d) => {
+                for c in d.captures {
+                    self.name(c.name, self.value(c.name.text));
+                }
+                self.block(d.body);
+            },
+            StmtKind::Region(r) => self.block(r.body),
+            StmtKind::Block(b) => self.block(b),
+            StmtKind::Expr(e) => self.expr(e),
+            StmtKind::ComptimeIf(branches) => {
+                for b in branches {
+                    self.maybe(b.cond);
+                    self.block(b.body);
+                }
+            },
+            default => {},
+        }
+    }
+
+    fn pattern(Pattern p) {
+        match p.kind {
+            PatternKind::Bind(n) => {
+                self.notice(n);
+                let at = -1;
+                if nth(self.names.checked.case_of, p.id).unwrap_or(-1) >= 0 {
+                    at = self.case_at(p.id, n);
+                } else if self.names.checked.fixed_patterns.contains(p.id) {
+                    at = self.value(n);
+                }
+                if at >= 0 {
+                    self.note(p.start, p.end, at);
+                } else if self.seen_before(n) {
+                    // The next alternative of `a | b` binds the same.
+                    self.note(p.start, p.end, self.value(n));
+                } else {
+                    self.local(
+                        new Ident(p.start, p.end, n),
+                        p.id,
+                        p.start,
+                        p.end,
+                        self.type_of(p.id),
+                    );
+                }
+            },
+            PatternKind::Or(ps) => {
+                let depth = self.scope.len();
+                self.pattern(ps[0]);
+                let before = self.first;
+                self.first = (depth, self.scope.len());
+                for i in 1..ps.len() {
+                    self.pattern(ps[i]);
+                }
+                self.first = before;
+            },
+            PatternKind::Group(q) => self.pattern(q),
+            PatternKind::Case(path, payload) => {
+                let at = if path.segments.len() == 1 {
+                    let c = self.case_at(p.id, path.segments[0].text);
+                    self.name(path.segments[0], c);
+                    c
+                } else {
+                    self.path(path, p.id, -1)
+                };
+                match payload {
+                    CasePayload::Unit => {},
+                    CasePayload::Tuple(ps) => {
+                        for q in ps {
+                            self.pattern(q);
+                        }
+                    },
+                    CasePayload::Record(fs) => self.field_patterns(fs, at, p.id),
+                }
+            },
+            PatternKind::Tuple(ps) => {
+                for q in ps {
+                    self.pattern(q);
+                }
+            },
+            PatternKind::Record(fs) => self.field_patterns(fs, -1, p.id),
+            default => {},
+        }
+    }
+
+    /// Whether another alternative of the pattern bound `n`.
+    fn seen_before(string n) -> bool {
+        let (from, to) = self.first;
+        for i in from..to {
+            if self.scope[i][0] == n {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn field_patterns(Vec<FieldPattern> list, int owner, int id) {
+        let bound = self.names.checked.bound.get(id).unwrap_or(Vec::new());
+        for f in list {
+            if let Option::Some(p) = f.pattern {
+                self.name(f.name, self.names.member_of(owner, f.name.text));
+                self.pattern(p);
+            } else {
+                // `{ x }` binds `x`.
+                let ty = Ty::Unknown;
+                for l in bound {
+                    if l >= 0 && l < self.locals.len() && self.locals[l].name == f.name.text {
+                        ty = self.locals[l].seen ?? self.locals[l].ty;
+                    }
+                }
+                self.local(f.name, -1, f.name.start, f.name.end, ty);
+                self.out[self.out.len() - 1].field = self.names.member_of(owner, f.name.text);
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------- macros
+
+    /// The calls of macros, which are not in the tree any more.
+    pub fn macros() {
+        for p in self.names.modules[self.module].stage.parts {
+            if !p.by.starts_with("macro `") {
+                continue;
+            }
+            let end = p.from;
+            let text = self.names.modules[self.module].whole;
+            while end < p.to && text[end] as int != 33 {
+                end += 1;
+            }
+            let name = text.slice(p.from, end).unwrap_or("").trim();
+            self.note(p.from, p.from + name.len(), self.names.in_scope(self.module, name, 2));
+        }
+    }
+}

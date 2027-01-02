@@ -1,0 +1,326 @@
+// The documents that are open, the files they use, and what the compiler finds in them.
+use collections::map::HashMap;
+use compiler::compile::Examined;
+use compiler::compile::Inside;
+use compiler::compile::examine;
+use compiler::compile::look_inside;
+use compiler::effects::effects_of;
+use compiler::expand::no_macros;
+use compiler::load::Module;
+use compiler::target::Target;
+use server::builtins::library;
+use server::files::MOST_FILES;
+use server::files::absolute;
+use server::files::sources;
+use server::files::text_of;
+use server::names::Names;
+use server::names::names_of;
+use server::text::Source;
+use syntax::diagnostic::{Diagnostic, Severity};
+use task::{Scope, TaskError, scope};
+use text::{Joined, Searchable, Text};
+
+/// An open document.
+class Document {
+    pub uri: string,
+    pub path: string,
+    pub version: int,
+    pub source: Source,
+}
+
+/// The file of each module that a program names, by `a/b`.
+shared class Paths {
+    pub of: HashMap<string, string>,
+}
+
+/// What is wrong with a file.
+class Report {
+    pub path: string,
+    pub source: string,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// The program of one file, as the compiler has it.
+shared class Analysis {
+    pub entry: string,
+    /// The text of `entry`.
+    pub text: string,
+    pub names: Names,
+    pub examined: Examined,
+    /// The file of each module, "" for one of the compiler.
+    pub files: Vec<string>,
+    pub reports: Vec<Report>,
+    /// Whether some of the text cannot be read.
+    pub broken: bool,
+    /// Whether the bodies were looked into.
+    pub deep: bool,
+}
+
+impl Analysis {
+    /// The module that is in the file `path`, or -1.
+    pub fn module_in(string path) -> int {
+        for i in 0..self.files.len() {
+            if self.files[i] == path {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /// Looks into the bodies too, where nothing else is wrong.
+    pub fn deepen() {
+        self.deep = true;
+        for r in self.reports {
+            for d in r.diagnostics {
+                if let Severity::Error = d.severity {
+                    return;
+                }
+            }
+        }
+        let _ = guarded(fn () use (self) => self.inside());
+        self.report();
+    }
+
+    fn inside() -> bool {
+        if let Option::Some(c) = self.examined.checked {
+            let found = self.examined.found;
+            let whole = look_inside(c, self.examined.modules, found, []).is_some();
+            self.examined.found = found;
+            return whole;
+        }
+        return false;
+    }
+
+    pub fn report() {
+        let out: Vec<Report> = [];
+        let x = self.examined;
+        for i in 0..x.modules.modules.len() {
+            if self.files[i] != "" {
+                out.push(
+                    new Report(self.files[i], x.modules.modules[i].source, x.found[i].diagnostics),
+                );
+            }
+        }
+        self.reports = out;
+    }
+}
+
+/// A dependency as `--package` and `--dep` name it.
+class Package {
+    pub name: string,
+    pub root: string,
+    /// What the project has before the names of its modules.
+    pub prefixes: Vec<string>,
+}
+
+shared class Project {
+    /// The folder of the project, or "".
+    pub workspace: string,
+    pub roots: Vec<string>,
+    pub packages: Vec<Package>,
+    pub target: Target,
+    /// By path.
+    pub open: HashMap<string, Document>,
+    /// The reference of the compiler's own modules.
+    pub library: Vec<Module>,
+    /// By name, the programs that have all files with it, until a text changes.
+    pub wide: HashMap<string, Vec<Analysis>>,
+    /// The bodies of the program that was asked last what a function of it does, and the
+    /// file and text of that.
+    pub within: Option<Inside>,
+    pub within_entry: string,
+    pub within_text: string,
+}
+
+/// What `f` gives, or the message of the panic that ends it.
+fn guarded<T>(unit -> T f) -> Result<T, string> {
+    let r = scope(fn (Scope s) use (f) {
+        let t = s.spawn(f);
+        return t.join();
+    });
+    return match r {
+        Result::Ok(x) => match x {
+            Result::Ok(v) => Result::Ok(v),
+            Result::Err(e) => Result::Err(why(e)),
+        },
+        Result::Err(e) => Result::Err(why(e)),
+    };
+}
+
+fn why(TaskError e) -> string {
+    return match e {
+        TaskError::Panicked(m) => m,
+        default => "stopped",
+    };
+}
+
+fn project(string workspace, Vec<string> roots, Vec<Package> packages, Target target) -> Project {
+    return new Project(
+        workspace,
+        roots,
+        packages,
+        target,
+        HashMap::new(),
+        library(),
+        HashMap::new(),
+        Option::None,
+        "",
+        "",
+    );
+}
+
+impl Project {
+    /// What the function that `symbol` of `a` names does beside its result, or "".
+    pub fn effects(Analysis a, int symbol) -> string {
+        let at = a.names.function(symbol);
+        if at < 0 {
+            return "";
+        }
+        return guarded(fn () use (self, a, at) => self.does(a, at)).unwrap_or("");
+    }
+
+    fn does(Analysis a, int at) -> string {
+        let c = match a.examined.checked {
+            Option::Some(c) => c,
+            Option::None => {
+                return "";
+            },
+        };
+        for r in a.reports {
+            for d in r.diagnostics {
+                if let Severity::Error = d.severity {
+                    return "";
+                }
+            }
+        }
+        // They are large, so there is one.
+        if self.within.is_none() || self.within_text != a.text || self.within_entry != a.entry {
+            self.within = Option::None;
+            self.within = look_inside(c, a.examined.modules, a.examined.found, []);
+            self.within_text = a.text;
+            self.within_entry = a.entry;
+        }
+        return match self.within {
+            Option::Some(i) => effects_of(c, i.trees, i.made, i.natives, at) ?? "",
+            Option::None => "",
+        };
+    }
+
+    /// The text of a file as the editor has it.
+    pub fn text(string path) -> Option<string> {
+        return match self.open.get(path) {
+            Option::Some(d) => Option::Some(d.source.text),
+            Option::None => text_of(path),
+        };
+    }
+
+    /// The files that modules can be: those below the roots, and those that are only open.
+    pub fn files() -> Vec<string> {
+        let out: Vec<string> = [];
+        let seen: HashMap<string, bool> = HashMap::new();
+        for r in self.roots {
+            for path in sources(r, MOST_FILES) {
+                if !seen.contains(path) {
+                    seen.insert(path, true);
+                    out.push(path);
+                }
+            }
+        }
+        for d in self.open {
+            if !seen.contains(d.key) {
+                out.push(d.key);
+            }
+        }
+        return out;
+    }
+
+    /// The files that the module `a/b` may be, the likeliest first.
+    fn places(string module) -> Vec<string> {
+        let out: Vec<string> = [];
+        for p in self.packages {
+            for x in p.prefixes {
+                let before = x.replace_all("::", "/") + "/";
+                if module.starts_with(before) {
+                    out.push(
+                        p.root + "/" + module.slice(before.len(), module.len()).unwrap_or("") +
+                        ".coil",
+                    );
+                }
+            }
+        }
+        for r in self.roots {
+            out.push(r + "/" + module + ".coil");
+        }
+        for p in self.packages {
+            out.push(p.root + "/" + module + ".coil");
+        }
+        return out;
+    }
+
+    /// The file of the module `a/b`.
+    pub fn file(string module) -> Option<string> {
+        for path in self.places(module) {
+            if self.open.contains(path) || text_of(path).is_some() {
+                return Option::Some(path);
+            }
+        }
+        return Option::None;
+    }
+
+    /// Reads and checks `text` as the file `entry`, with all it uses.
+    pub fn analyse(string entry, string text) -> Result<Analysis, string> {
+        return guarded(fn () use (self, entry, text) => self.look(entry, text));
+    }
+
+    fn look(string entry, string text) -> Analysis {
+        let paths = new Paths(HashMap::new());
+        let find = fn (string module) use (self, paths) => self.found(module, paths);
+        let x = examine(text, find, no_macros(self.target), true);
+        let checked = match x.checked {
+            Option::Some(c) => c,
+            Option::None => panic "nothing was checked",
+        };
+        let files: Vec<string> = [entry];
+        let broken = false;
+        for i in 0..x.modules.modules.len() {
+            let m = x.modules.modules[i];
+            if i > 0 {
+                files
+                    .push(
+                        if m.native {
+                            ""
+                        } else {
+                            paths.of.get(m.path.replace_all("::", "/")).unwrap_or("")
+                        },
+                    );
+            }
+            for d in m.diagnostics {
+                if let Severity::Error = d.severity {
+                    broken = true;
+                }
+            }
+        }
+        let a = new Analysis(
+            entry,
+            text,
+            names_of(x.modules.modules, checked, self.library),
+            x,
+            files,
+            [],
+            broken,
+            false,
+        );
+        a.report();
+        return a;
+    }
+
+    fn found(string module, Paths paths) -> Option<string> {
+        for path in self.places(module) {
+            if let Option::Some(text) = self.text(path) {
+                paths.of.insert(module, path);
+                return Option::Some(text);
+            }
+        }
+        return Option::None;
+    }
+}

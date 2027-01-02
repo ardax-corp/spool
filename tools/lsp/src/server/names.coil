@@ -1,0 +1,853 @@
+// What each name of a program stands for: its declarations, and by module where they
+// are used. Names of values, types and modules are looked up as the language has them in
+// scope; methods, fields and cases are what the checker found.
+use collections::map::HashMap;
+use compiler::check::Checked;
+use compiler::load::Module;
+use compiler::stage::part_of;
+use compiler::types::Ty;
+use compiler::types::bare;
+use compiler::types::same_head;
+use server::text::{cut, is_word};
+use syntax::ast::BindingKind;
+use syntax::ast::Block;
+use syntax::ast::Function;
+use syntax::ast::Ident;
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::ast::ParamList;
+use syntax::ast::Path;
+use syntax::ast::Type;
+use syntax::ast::TypeKind;
+use syntax::ast::VariantPayload;
+use syntax::lexer::lex;
+use syntax::token::Tok;
+use text::{Joined, Searchable, Text, find_at};
+
+enum Kind {
+    Module,
+    Function,
+    Method,
+    Class,
+    Enum,
+    Case,
+    Field,
+    Trait,
+    Alias,
+    Const,
+    Static,
+    TypeParam,
+    Param,
+    Local,
+    SelfValue,
+    Macro,
+}
+
+/// Something with a name.
+class Symbol {
+    pub kind: Kind,
+    pub name: string,
+    pub module: int,
+    /// Where its name is, in the text with what macros wrote.
+    pub start: int,
+    pub end: int,
+    /// The whole declaration.
+    pub from: int,
+    pub to: int,
+    /// What is above its body, without attributes.
+    pub head: int,
+    pub body: int,
+    pub docs: Vec<string>,
+    /// What it is a part of, or -1: a class, enum, trait, case or function.
+    pub owner: int,
+    /// The name of the type it is a method of.
+    pub of: string,
+    /// What a method stands in: `impl Show for Cell<T>` or `trait Show`.
+    pub on: string,
+    /// Its fields, cases, functions or parameters.
+    pub members: Vec<int>,
+    /// Of a value, where the checker knows it.
+    pub ty: Ty,
+    /// Whether it is static, for a method.
+    pub is_static: bool,
+}
+
+/// `start..end` names `symbol`.
+class Use {
+    pub start: int,
+    pub end: int,
+    pub symbol: int,
+    /// Whether it is the declaration.
+    pub declares: bool,
+    /// The field that `{ x }` names where it binds `x`, or -1.
+    pub field: int,
+}
+
+/// The names at the top level of a module.
+class Top {
+    pub values: HashMap<string, int>,
+    pub types: HashMap<string, int>,
+    pub macros: HashMap<string, int>,
+}
+
+/// One object, which those who look into it share.
+shared class Names {
+    pub modules: Vec<Module>,
+    pub checked: Checked,
+    pub symbols: Vec<Symbol>,
+    pub tops: Vec<Top>,
+    /// The symbol of each module.
+    pub files: Vec<int>,
+    pub by_path: HashMap<string, int>,
+    /// The modules of the reference, which come behind those of the program.
+    pub books: HashMap<string, int>,
+    /// The methods of a type: `Type::name`.
+    pub methods: HashMap<string, Vec<int>>,
+    /// The function of the checker, and the symbol, whose name starts at a place:
+    /// `module:start`.
+    pub functions: HashMap<string, int>,
+    pub placed: HashMap<string, int>,
+    /// By module, what it uses, once asked for.
+    pub uses: HashMap<int, Vec<Use>>,
+    /// The name that stands where something is to be written, or "", and what was in scope
+    /// there.
+    pub wanted: string,
+    pub scope: Vec<int>,
+}
+
+fn key(int module, int start) -> string {
+    return module.show() + ":" + start.show();
+}
+
+/// `library` is the reference (`server::builtins`).
+fn names_of(Vec<Module> program_modules, Checked checked, Vec<Module> library) -> Names {
+    let modules: Vec<Module> = [];
+    for m in program_modules {
+        modules.push(m);
+    }
+    let program = modules.len();
+    for m in library {
+        modules.push(m);
+    }
+    let n = new Names(
+        modules,
+        checked,
+        [],
+        [],
+        [],
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        "",
+        [],
+    );
+    for f in 0..checked.functions.len() {
+        let s = checked.functions[f];
+        let k = key(s.module, s.decl.name.start);
+        if !n.functions.contains(k) {
+            n.functions.insert(k, f);
+        }
+    }
+    for m in 0..modules.len() {
+        n.tops.push(new Top(HashMap::new(), HashMap::new(), HashMap::new()));
+        let at = n.add(
+            Kind::Module,
+            last(modules[m].path),
+            m,
+            0,
+            0,
+            0,
+            modules[m].source.len(),
+            Vec::new(),
+            -1,
+        );
+        n.files.push(at);
+        if m < program {
+            n.by_path.insert(modules[m].path, m);
+        } else {
+            n.books.insert(modules[m].path, m);
+        }
+        n.items(modules[m].tree.items, m);
+    }
+    return n;
+}
+
+/// Item `i` of `list`, where it has one.
+fn nth<T>(Vec<T> list, int i) -> Option<T> {
+    return if i >= 0 && i < list.len() {
+        Option::Some(list[i])
+    } else {
+        Option::None
+    };
+}
+
+/// Where the macro `name` is named in its declaration `from..to`.
+fn place_of(string source, string name, int from, int to) -> int {
+    let text = cut(source, from, to);
+    let t = lex(text).tokens;
+    for i in 1..t.len() {
+        let before = t.kinds[i - 1];
+        if (before == Tok::Macro || before == Tok::Derive || before == Tok::Attr) &&
+           cut(text, t.start(i), t.end(i)) == name {
+            return from + t.start(i);
+        }
+    }
+    return from;
+}
+
+/// The name behind the last `::`.
+fn last(string path) -> string {
+    let parts = path.split("::");
+    return parts[parts.len() - 1];
+}
+
+/// What a type is called without what it is applied to.
+fn head(Type t) -> string {
+    return match t.kind {
+        TypeKind::Named(p, _) => p.leaf().text,
+        TypeKind::Group(x) => head(x),
+        TypeKind::Readonly(x) => head(x),
+        default => "",
+    };
+}
+
+impl Names {
+    pub fn add(
+        Kind kind,
+        string name,
+        int module,
+        int start,
+        int end,
+        int from,
+        int to,
+        Vec<string> docs,
+        int owner,
+    ) -> int {
+        let at = self.symbols.len();
+        self
+            .symbols
+            .push(
+                new Symbol(
+                    kind,
+                    name,
+                    module,
+                    start,
+                    end,
+                    from,
+                    to,
+                    from,
+                    to,
+                    docs,
+                    owner,
+                    "",
+                    "",
+                    [],
+                    Ty::Unknown,
+                    false,
+                ),
+            );
+        if end > start {
+            self.placed.insert(key(module, start), at);
+        }
+        if owner >= 0 {
+            self.symbols[owner].members.push(at);
+        }
+        return at;
+    }
+
+    fn named(
+        Kind kind,
+        Ident name,
+        int module,
+        int from,
+        int to,
+        Vec<string> docs,
+        int owner,
+    ) -> int {
+        return self.add(kind, name.text, module, name.start, name.end, from, to, docs, owner);
+    }
+
+    pub fn items(Vec<Item> items, int m) {
+        for x in items {
+            self.item(x, m);
+        }
+    }
+
+    /// Its head is behind the attributes, and ends where its body begins.
+    fn headed(int at, Item x, Option<Block> body) {
+        if x.attrs.len() > 0 {
+            self.symbols[at].head = x.attrs[x.attrs.len() - 1].end;
+        }
+        if let Option::Some(b) = body {
+            self.symbols[at].body = b.start;
+        }
+    }
+
+    /// Whether `f` is what the compiler made of a macro, which is added as the file has it.
+    fn of_macro(Item x, Function f, int m) -> bool {
+        let p = part_of(self.modules[m].stage.parts, f.name.start);
+        if p < 0 {
+            return false;
+        }
+        let part = self.modules[m].stage.parts[p];
+        for d in self.modules[m].macros {
+            if d.function == f.name.text {
+                let start = place_of(self.modules[m].source, d.name, part.from, part.to);
+                let at = self.add(
+                    Kind::Macro,
+                    d.name,
+                    m,
+                    start,
+                    start + d.name.len(),
+                    part.from,
+                    part.to,
+                    x.docs,
+                    -1,
+                );
+                self.headed(at, x, f.body);
+                self.params(f.params, m, at);
+                self.tops[m].macros.insert(d.name, at);
+                // The checker has its function where the name of that is.
+                self.placed.insert(key(m, f.name.start), at);
+                if let Option::Some(known) = self.functions.get(key(m, f.name.start)) {
+                    self.functions.insert(key(m, start), known);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn item(Item x, int m) {
+        match x.kind {
+            ItemKind::Function(f) => {
+                if self.of_macro(x, f, m) {
+                    return;
+                }
+                let at = self.named(Kind::Function, f.name, m, x.start, x.end, x.docs, -1);
+                self.headed(at, x, f.body);
+                self.params(f.params, m, at);
+                self.tops[m].values.insert(f.name.text, at);
+            },
+            ItemKind::Class(c) => {
+                let at = self.named(Kind::Class, c.name, m, x.start, x.end, x.docs, -1);
+                self.headed(at, x, Option::None);
+                for f in c.fields {
+                    self.named(Kind::Field, f.name, m, f.start, f.end, f.docs, at);
+                }
+                self.tops[m].types.insert(c.name.text, at);
+            },
+            ItemKind::Enum(e) => {
+                let at = self.named(Kind::Enum, e.name, m, x.start, x.end, x.docs, -1);
+                self.headed(at, x, Option::None);
+                for v in e.variants {
+                    let one = self.named(Kind::Case, v.name, m, v.start, v.end, v.docs, at);
+                    if let VariantPayload::Record(fields) = v.payload {
+                        for f in fields {
+                            self.named(
+                                Kind::Field,
+                                f.name,
+                                m,
+                                f.name.start,
+                                f.ty.end,
+                                Vec::new(),
+                                one,
+                            );
+                        }
+                    }
+                }
+                self.tops[m].types.insert(e.name.text, at);
+            },
+            ItemKind::Trait(t) => {
+                let at = self.named(Kind::Trait, t.name, m, x.start, x.end, x.docs, -1);
+                self.headed(at, x, Option::None);
+                for y in t.members {
+                    self.member(y, m, at, t.name.text, "trait " + t.name.text);
+                }
+                self.tops[m].types.insert(t.name.text, at);
+            },
+            ItemKind::Impl(i) => {
+                let of = head(i.target);
+                let start = match i.of {
+                    Option::Some(p) => p.start,
+                    Option::None => i.target.start,
+                };
+                // The target ends before the type parameters it names.
+                let whole = self.modules[m].whole;
+                let end = find_at(whole, "{", i.target.end);
+                let on = "impl " + cut(
+                    whole,
+                    start,
+                    if end < 0 {
+                        i.target.end
+                    } else {
+                        end
+                    },
+                )
+                    .trim();
+                for y in i.members {
+                    self.member(y, m, -1, of, on);
+                }
+            },
+            ItemKind::TypeAlias(a) => {
+                let at = self.named(Kind::Alias, a.name, m, x.start, x.end, x.docs, -1);
+                self.headed(at, x, Option::None);
+                self.tops[m].types.insert(a.name.text, at);
+            },
+            ItemKind::Binding(b) => {
+                let kind = match b.kind {
+                    BindingKind::Const => Kind::Const,
+                    default => Kind::Static,
+                };
+                let at = self.named(kind, b.name, m, x.start, x.end, x.docs, -1);
+                self.headed(at, x, Option::None);
+                self.tops[m].values.insert(b.name.text, at);
+            },
+            ItemKind::ExternBlock(e) => {
+                for f in e.functions {
+                    let at = self.named(Kind::Function, f.name, m, f.start, f.end, Vec::new(), -1);
+                    self.params(f.params, m, at);
+                    self.tops[m].values.insert(f.name.text, at);
+                }
+            },
+            ItemKind::ExternStruct(s) => {
+                let at = self.named(Kind::Class, s.name, m, x.start, x.end, x.docs, -1);
+                for f in s.fields {
+                    self.named(Kind::Field, f.name, m, f.name.start, f.ty.end, Vec::new(), at);
+                }
+                self.tops[m].types.insert(s.name.text, at);
+            },
+            ItemKind::Macro(d) => {
+                let at = self.named(Kind::Macro, d.name, m, x.start, x.end, x.docs, -1);
+                self.headed(at, x, Option::Some(d.body));
+                self.params(d.params, m, at);
+                self.tops[m].macros.insert(d.name.text, at);
+            },
+            ItemKind::ComptimeIf(branches) => {
+                for b in branches {
+                    self.items(b.body, m);
+                }
+            },
+            default => {},
+        }
+    }
+
+    /// A function or type in a trait or an `impl` for `of`.
+    fn member(Item x, int m, int owner, string of, string on) {
+        match x.kind {
+            ItemKind::Function(f) => {
+                let at = self.named(Kind::Method, f.name, m, x.start, x.end, x.docs, owner);
+                self.headed(at, x, f.body);
+                self.symbols[at].of = of;
+                self.symbols[at].on = on;
+                self.symbols[at].is_static = f.is_static;
+                let same = self.methods.get(of + "::" + f.name.text).unwrap_or(Vec::new());
+                same.push(at);
+                self.methods.insert(of + "::" + f.name.text, same);
+                self.params(f.params, m, at);
+            },
+            ItemKind::TypeAlias(a) => {
+                let at = self.named(Kind::Alias, a.name, m, x.start, x.end, x.docs, owner);
+                self.symbols[at].of = of;
+            },
+            default => {},
+        }
+    }
+
+    fn params(ParamList list, int m, int owner) {
+        for p in list.params {
+            if let Option::Some(name) = p.name {
+                self.named(Kind::Param, name, m, p.start, p.end, p.docs, owner);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- looking up
+
+    /// The symbol whose name starts at `start` in module `m`.
+    pub fn at_place(int m, int start) -> int {
+        return self.placed.get(key(m, start)).unwrap_or(-1);
+    }
+
+    /// The symbol of a function of the checker.
+    pub fn of_function(int f) -> int {
+        if f < 0 || f >= self.checked.functions.len() {
+            return -1;
+        }
+        let s = self.checked.functions[f];
+        return self.at_place(s.module, s.decl.name.start);
+    }
+
+    /// The function of the checker that a symbol is, or -1.
+    pub fn function(int symbol) -> int {
+        let s = self.symbols[symbol];
+        return self.functions.get(key(s.module, s.start)).unwrap_or(-1);
+    }
+
+    /// The declaration of a type: a class or an enum.
+    pub fn of_type(Ty t) -> int {
+        return match bare(t) {
+            Ty::Enum(_, name, _) => self.type_called(name),
+            Ty::Class(_, name, _) => self.type_called(name),
+            Ty::Handle(name) => self.type_called(name),
+            Ty::Int => self.type_called("int"),
+            Ty::Float => self.type_called("float"),
+            Ty::Bool => self.type_called("bool"),
+            Ty::Byte => self.type_called("byte"),
+            Ty::String => self.type_called("string"),
+            Ty::Option(_) => self.type_called("Option"),
+            Ty::Result(_, _) => self.type_called("Result"),
+            Ty::Vec(_) => self.type_called("Vec"),
+            Ty::Range(_) => self.type_called("Range"),
+            Ty::RangeInclusive(_) => self.type_called("RangeInclusive"),
+            default => -1,
+        };
+    }
+
+    /// `a::b::C`, or `C` of the program's file or of the compiler.
+    pub fn type_called(string name) -> int {
+        let leaf = last(name);
+        if leaf != name {
+            let path = cut(name, 0, name.len() - leaf.len() - 2);
+            return match self.by_path.get(path) {
+                Option::Some(m) => self.tops[m].types.get(leaf).unwrap_or(-1),
+                Option::None => -1,
+            };
+        }
+        let own = self.tops[0].types.get(name).unwrap_or(-1);
+        return if own >= 0 {
+            own
+        } else {
+            self.native_type(name)
+        };
+    }
+
+    fn native_type(string name) -> int {
+        for m in 0..self.modules.len() {
+            if self.modules[m].native {
+                if let Option::Some(at) = self.tops[m].types.get(name) {
+                    return at;
+                }
+            }
+        }
+        return -1;
+    }
+
+    /// What `name` is at the top level of module `m`, or what it brings in or passes on.
+    /// `what` is 0 for a value, 1 for a type and 2 for a macro.
+    pub fn in_module(int m, string name, int what) -> int {
+        return self.seen_from(m, name, what, false, 0);
+    }
+
+    fn seen_from(int m, string name, int what, bool public, int depth) -> int {
+        if m < 0 || depth > 8 {
+            return -1;
+        }
+        let own = self.own(m, name, what);
+        if own >= 0 {
+            return own;
+        }
+        for i in self.modules[m].imports {
+            if i.name == name && (i.public || !public) && i.module >= 0 {
+                let there = self.seen_from(i.module, i.item, what, true, depth + 1);
+                if there >= 0 {
+                    return there;
+                }
+            }
+        }
+        return -1;
+    }
+
+    fn own(int m, string name, int what) -> int {
+        let t = self.tops[m];
+        return (if what == 0 {
+            t.values.get(name)
+        } else if what == 1 {
+            t.types.get(name)
+        } else {
+            t.macros.get(name)
+        })
+            .unwrap_or(-1);
+    }
+
+    /// The same, then what every module has.
+    pub fn in_scope(int m, string name, int what) -> int {
+        let at = self.in_module(m, name, what);
+        if at >= 0 {
+            return at;
+        }
+        for i in 0..self.modules.len() {
+            let path = self.modules[i].path;
+            if self.modules[i].native &&
+               (path == "prelude" || path == "types" || path.starts_with("prelude::")) {
+                let there = self.own(i, name, what);
+                if there >= 0 {
+                    return there;
+                }
+            }
+        }
+        return -1;
+    }
+
+    /// The module that the first `n` names of `path` name in module `m`, or -1.
+    pub fn module_of(int m, Path path, int n) -> int {
+        let parts: Vec<string> = [];
+        for i in 0..n {
+            parts.push(path.segments[i].text);
+        }
+        if n == 1 {
+            for i in self.modules[m].imports {
+                if i.name == parts[0] {
+                    if let Option::Some(there) = self.by_path.get(i.path) {
+                        return there;
+                    }
+                }
+            }
+        }
+        let path = parts.join("::");
+        return self.by_path.get(path) ?? self.books.get(path).unwrap_or(-1);
+    }
+
+    /// The member `name` of a symbol, or -1.
+    pub fn member_of(int owner, string name) -> int {
+        if owner < 0 {
+            return -1;
+        }
+        for x in self.symbols[owner].members {
+            if self.symbols[x].name == name {
+                return x;
+            }
+        }
+        return -1;
+    }
+
+    /// The method `name` of the type or trait `owner`, or -1. One beside the type comes
+    /// first.
+    pub fn method_of(int owner, string name) -> int {
+        let of = self.symbols[owner];
+        let found = -1;
+        for s in self.methods.get(of.name + "::" + name).unwrap_or(Vec::new()) {
+            if self.symbols[s].module == of.module {
+                return s;
+            }
+            if found < 0 {
+                found = s;
+            }
+        }
+        return found;
+    }
+
+    /// What the reference has of a symbol of a module of the compiler, or itself.
+    pub fn documented(int symbol) -> int {
+        let s = self.symbols[symbol];
+        let path = self.modules[s.module].path;
+        if !self.modules[s.module].native || self.books.get(path).unwrap_or(-1) == s.module {
+            return symbol;
+        }
+        if s.of != "" {
+            for x in self.methods.get(s.of + "::" + s.name).unwrap_or(Vec::new()) {
+                if self.is_book(self.symbols[x].module) {
+                    return x;
+                }
+            }
+            return symbol;
+        }
+        if let Kind::Module = s.kind {
+            return match self.books.get(path) {
+                Option::Some(m) => self.files[m],
+                Option::None => symbol,
+            };
+        }
+        if s.owner >= 0 {
+            let at = self.member_of(self.documented(s.owner), s.name);
+            return if at >= 0 {
+                at
+            } else {
+                symbol
+            };
+        }
+        for what in 0..3 {
+            if self.own(s.module, s.name, what) == symbol {
+                if let Option::Some(m) = self.books.get(path) {
+                    let at = self.own(m, s.name, what);
+                    if at >= 0 {
+                        return at;
+                    }
+                }
+                let at = self.in_books(s.name, what);
+                if at >= 0 {
+                    return at;
+                }
+            }
+        }
+        return symbol;
+    }
+
+    /// Whether module `m` is of the reference.
+    pub fn is_book(int m) -> bool {
+        return self.books.get(self.modules[m].path).unwrap_or(-1) == m;
+    }
+
+    /// What every module has without an import, as the reference has it.
+    fn in_books(string name, int what) -> int {
+        for m in 0..self.modules.len() {
+            let path = self.modules[m].path;
+            if self.is_book(m) &&
+               (path == "types" || path == "prelude" || path.starts_with("prelude::")) {
+                let at = self.own(m, name, what);
+                if at >= 0 {
+                    return at;
+                }
+            }
+        }
+        return -1;
+    }
+
+    /// The function of the instance of a trait for `ty` that stands for its function
+    /// `f`, or `f`.
+    pub fn instance(int f, Ty ty) -> int {
+        for (own, of, _, _) in self.checked.members {
+            if of == f && same_head(bare(self.checked.functions[own].of), bare(ty)) {
+                return own;
+            }
+        }
+        return f;
+    }
+
+    /// A function of a trait with those of its instances, in one list whichever of them
+    /// `symbol` is. Any other symbol is alone.
+    pub fn family(int symbol) -> Vec<int> {
+        let f = self.function(symbol);
+        let root = f;
+        for (own, of, _, _) in self.checked.members {
+            if own == f && of >= 0 {
+                root = of;
+            }
+        }
+        let out: Vec<int> = [symbol];
+        if f < 0 {
+            return out;
+        }
+        if root != f {
+            out.push(self.of_function(root));
+        }
+        for (own, of, _, _) in self.checked.members {
+            if of == root && own != f {
+                let at = self.of_function(own);
+                if at >= 0 {
+                    out.push(at);
+                }
+            }
+        }
+        return out;
+    }
+
+    // -------------------------------------------------- what bodies declare
+
+    pub fn fresh(
+        Kind kind,
+        string name,
+        int start,
+        int end,
+        int module,
+        int from,
+        int to,
+        Ty ty,
+    ) -> int {
+        let at = self.symbols.len();
+        self
+            .symbols
+            .push(
+                new Symbol(
+                    kind,
+                    name,
+                    module,
+                    start,
+                    end,
+                    from,
+                    to,
+                    from,
+                    to,
+                    [],
+                    -1,
+                    "",
+                    "",
+                    [],
+                    ty,
+                    false,
+                ),
+            );
+        return at;
+    }
+
+    /// The `self` of a method of the type `of`, by symbol.
+    pub fn self_value(int module, int of, Ty ty) -> int {
+        let at = self.fresh(Kind::SelfValue, "self", 0, 0, module, 0, 0, ty);
+        self.symbols[at].owner = of;
+        return at;
+    }
+
+    /// The type that function `f` of the checker is a method of, or -1.
+    pub fn receiver(int f) -> int {
+        return match nth(self.checked.functions, f) {
+            Option::Some(s) => self.of_type(s.of),
+            Option::None => -1,
+        };
+    }
+
+    /// Where the word `name` is in `from..to` of module `m`, or -1.
+    pub fn find_word(int m, string name, int from, int to) -> int {
+        let text = self.modules[m].whole;
+        let at = from;
+        while at + name.len() <= to {
+            if cut(text, at, at + name.len()) == name &&
+               !is_word(text[at - 1] as int) &&
+               (at + name.len() == text.len() || !is_word(text[at + name.len()] as int)) {
+                return at;
+            }
+            at += 1;
+        }
+        return -1;
+    }
+
+    // ------------------------------------------------------------------ places
+
+    /// Where `start..end` of the text of module `m` is in its file: none for what a
+    /// macro wrote that stands there nowhere.
+    pub fn in_source(int m, int start, int end) -> Option<(int, int)> {
+        let parts = self.modules[m].stage.parts;
+        if parts.len() == 0 {
+            return if start <= self.modules[m].source.len() {
+                Option::Some((start, end))
+            } else {
+                Option::None
+            };
+        }
+        let a = start;
+        let b = end;
+        while true {
+            let p = part_of(parts, a);
+            if p < 0 {
+                return if b <= self.modules[m].source.len() {
+                    Option::Some((a, b))
+                } else {
+                    Option::None
+                };
+            }
+            let moved = false;
+            for c in parts[p].copies {
+                if !moved && a >= c.at && b <= c.end {
+                    a += c.from - c.at;
+                    b += c.from - c.at;
+                    moved = true;
+                }
+            }
+            if !moved {
+                return Option::None;
+            }
+        }
+    }
+}

@@ -1,0 +1,73 @@
+// Paths as `file://` URIs and back.
+use string::{from_bytes, to_bytes};
+use text::{Searchable, Text};
+
+const HEX: string = "0123456789ABCDEF";
+
+/// The path of a `file://` URI, none for another.
+fn path_of(string uri) -> Option<string> {
+    let rest = if uri.starts_with("file://") {
+        uri.slice(7, uri.len()).unwrap_or("")
+    } else if uri.starts_with("/") {
+        uri
+    } else {
+        return Option::None;
+    };
+    let path = decoded(rest);
+    // `/c:/a` is `c:/a`.
+    if path.len() > 2 && path[0] as int == 47 && path[2] as int == 58 {
+        path = path.slice(1, path.len()).unwrap_or(path);
+    }
+    return Option::Some(path);
+}
+
+fn decoded(string s) -> string {
+    let out: Vec<byte> = [];
+    let i = 0;
+    while i < s.len() {
+        if s[i] as int == 37 && i + 2 < s.len() {
+            let a = digit(s[i + 1] as int);
+            let b = digit(s[i + 2] as int);
+            if a >= 0 && b >= 0 {
+                out.push((a * 16 + b) as byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(s[i]);
+        i += 1;
+    }
+    return from_bytes(out).unwrap_or(s);
+}
+
+fn digit(int b) -> int {
+    return if b >= 48 && b <= 57 {
+        b - 48
+    } else if (b | 32) >= 97 && (b | 32) <= 102 {
+        (b | 32) - 87
+    } else {
+        -1
+    };
+}
+
+/// The URI of an absolute path.
+fn uri_of(string path) -> string {
+    let out: Vec<byte> = to_bytes("file://");
+    if !path.starts_with("/") {
+        out.push(47 as byte);
+    }
+    for i in 0..path.len() {
+        let b = path[i] as int;
+        let c = b | 32;
+        if c >= 97 && c <= 122 || b >= 45 && b <= 57 || b == 95 || b == 126 {
+            out.push(path[i]);
+        } else if b == 92 {
+            out.push(47 as byte);
+        } else {
+            out.push(37 as byte);
+            out.push(HEX[b / 16]);
+            out.push(HEX[b % 16]);
+        }
+    }
+    return from_bytes(out).unwrap_or("");
+}

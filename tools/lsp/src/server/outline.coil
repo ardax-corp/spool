@@ -1,0 +1,384 @@
+// What a text declares, and the nodes of its tree around a place.
+use formatter::layout::format_source;
+use server::diff::line_edits;
+use server::out::edit;
+use server::out::list;
+use server::out::location;
+use server::out::object;
+use server::out::quoted;
+use server::out::range;
+use server::text::Source;
+use server::text::Span;
+use server::text::cut;
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::ast::MacroKind;
+use syntax::parser::parse;
+use syntax::parser::parse_at;
+use syntax::walk::Node;
+use syntax::walk::children;
+use syntax::walk::place;
+use syntax::walk::roots;
+use text::{Joined, Searchable, Text};
+
+/// The numbers that the protocol has for kinds of symbols.
+const MODULE: int = 3;
+
+const METHOD: int = 6;
+
+const FIELD: int = 8;
+
+const ENUM: int = 10;
+
+const INTERFACE: int = 11;
+
+const FUNCTION: int = 12;
+
+const VARIABLE: int = 13;
+
+const CONSTANT: int = 14;
+
+const CASE: int = 22;
+
+const CLASS: int = 5;
+
+const TYPE: int = 26;
+
+/// A declaration and its parts.
+class Entry {
+    pub name: string,
+    pub kind: int,
+    pub start: int,
+    pub end: int,
+    /// Where its name is.
+    pub at: int,
+    pub to: int,
+    pub parts: Vec<Entry>,
+}
+
+/// The declarations of a text.
+fn outline(string text) -> Vec<Entry> {
+    return entries(parse(text).tree.items, false);
+}
+
+fn entries(Vec<Item> items, bool member) -> Vec<Entry> {
+    let out: Vec<Entry> = [];
+    for x in items {
+        match x.kind {
+            ItemKind::Function(f) => {
+                out.push(
+                    new Entry(
+                        f.name.text,
+                        if member {
+                            METHOD
+                        } else {
+                            FUNCTION
+                        },
+                        x.start,
+                        x.end,
+                        f.name.start,
+                        f.name.end,
+                        [],
+                    ),
+                );
+            },
+            ItemKind::Class(c) => {
+                let e = new Entry(c.name.text, CLASS, x.start, x.end, c.name.start, c.name.end, []);
+                for f in c.fields {
+                    e
+                        .parts
+                        .push(
+                            new Entry(
+                                f.name.text,
+                                FIELD,
+                                f.start,
+                                f.end,
+                                f.name.start,
+                                f.name.end,
+                                [],
+                            ),
+                        );
+                }
+                out.push(e);
+            },
+            ItemKind::Enum(c) => {
+                let e = new Entry(c.name.text, ENUM, x.start, x.end, c.name.start, c.name.end, []);
+                for f in c.variants {
+                    e
+                        .parts
+                        .push(
+                            new Entry(
+                                f.name.text,
+                                CASE,
+                                f.start,
+                                f.end,
+                                f.name.start,
+                                f.name.end,
+                                [],
+                            ),
+                        );
+                }
+                out.push(e);
+            },
+            ItemKind::Trait(t) => {
+                out.push(
+                    new Entry(
+                        t.name.text,
+                        INTERFACE,
+                        x.start,
+                        x.end,
+                        t.name.start,
+                        t.name.end,
+                        entries(t.members, true),
+                    ),
+                );
+            },
+            ItemKind::Impl(i) => {
+                let end = i.target.end;
+                let start = match i.of {
+                    Option::Some(p) => p.start,
+                    Option::None => i.target.start,
+                };
+                out.push(
+                    new Entry("impl", CLASS, x.start, x.end, start, end, entries(i.members, true)),
+                );
+            },
+            ItemKind::TypeAlias(a) => {
+                out.push(
+                    new Entry(a.name.text, TYPE, x.start, x.end, a.name.start, a.name.end, []),
+                );
+            },
+            ItemKind::Binding(b) => {
+                out.push(
+                    new Entry(b.name.text, VARIABLE, x.start, x.end, b.name.start, b.name.end, []),
+                );
+            },
+            ItemKind::ExternStruct(s) => {
+                out.push(
+                    new Entry(s.name.text, CLASS, x.start, x.end, s.name.start, s.name.end, []),
+                );
+            },
+            ItemKind::ExternBlock(b) => {
+                for f in b.functions {
+                    out.push(
+                        new Entry(
+                            f.name.text,
+                            FUNCTION,
+                            f.start,
+                            f.end,
+                            f.name.start,
+                            f.name.end,
+                            [],
+                        ),
+                    );
+                }
+            },
+            ItemKind::Macro(d) => {
+                let kind = match d.kind {
+                    MacroKind::Attribute => METHOD,
+                    default => FUNCTION,
+                };
+                out.push(
+                    new Entry(d.name.text, kind, x.start, x.end, d.name.start, d.name.end, []),
+                );
+            },
+            ItemKind::Use(u) => {
+                for n in u.names {
+                    let name = n.rename ?? n.path.leaf();
+                    out.push(
+                        new Entry(name.text, MODULE, x.start, x.end, name.start, name.end, []),
+                    );
+                }
+            },
+            ItemKind::Test(n, _) => {
+                out.push(new Entry("test", METHOD, x.start, x.end, n.start, n.end, []));
+            },
+            ItemKind::ComptimeIf(branches) => {
+                for b in branches {
+                    for e in entries(b.body, member) {
+                        out.push(e);
+                    }
+                }
+            },
+            default => {},
+        }
+    }
+    return out;
+}
+
+/// The name of an entry that has none of its own: what its text says.
+fn shown(Source s, Entry e) -> string {
+    return if e.name == "impl" {
+        "impl " + s.slice(e.at, e.to)
+    } else if e.name == "test" {
+        "test " + s.slice(e.at, e.to)
+    } else {
+        e.name
+    };
+}
+
+/// `textDocument/documentSymbol`
+fn document_symbols(Source s) -> string {
+    return list(nested(s, outline(s.text)));
+}
+
+fn nested(Source s, Vec<Entry> entries) -> Vec<string> {
+    let out: Vec<string> = [];
+    for e in entries {
+        out.push(
+            object(
+                [
+                    ("name", quoted(shown(s, e))),
+                    ("kind", e.kind.show()),
+                    ("range", range(s.range(e.start, e.end))),
+                    ("selectionRange", range(s.range(e.at, e.to))),
+                    (
+                        "children",
+                        if e.parts.len() == 0 {
+                            ""
+                        } else {
+                            list(nested(s, e.parts))
+                        },
+                    ),
+                ],
+            ),
+        );
+    }
+    return out;
+}
+
+/// The symbols of a file whose name has `query` in it, in any case, for
+/// `workspace/symbol`.
+fn found_in(string uri, string text, string query) -> Vec<string> {
+    let s = Source::of(text);
+    let out: Vec<string> = [];
+    for e in outline(text) {
+        add_found(s, uri, e, query, "", out);
+    }
+    return out;
+}
+
+fn add_found(Source s, string uri, Entry e, string query, string inside, Vec<string> out) {
+    if e.kind == MODULE || e.name == "test" {
+        return;
+    }
+    let name = shown(s, e);
+    if e.name != "impl" && (query == "" || name.to_lower().find(query).is_some()) {
+        out.push(
+            object(
+                [
+                    ("name", quoted(name)),
+                    ("kind", e.kind.show()),
+                    ("location", location(uri, s.range(e.at, e.to))),
+                    (
+                        "containerName",
+                        if inside == "" {
+                            ""
+                        } else {
+                            quoted(inside)
+                        },
+                    ),
+                ],
+            ),
+        );
+    }
+    for p in e.parts {
+        add_found(s, uri, p, query, name, out);
+    }
+}
+
+/// `textDocument/foldingRange`: what goes over lines, comments too.
+fn folds(Source s) -> string {
+    let out: Vec<string> = [];
+    for e in outline(s.text) {
+        add_fold(s, e, out);
+    }
+    return list(out);
+}
+
+fn add_fold(Source s, Entry e, Vec<string> out) {
+    let a = s.position(e.start);
+    let b = s.position(e.end);
+    if a.line < b.line {
+        out.push(
+            object(
+                [
+                    ("startLine", a.line.show()),
+                    ("startCharacter", a.character.show()),
+                    ("endLine", b.line.show()),
+                    ("endCharacter", b.character.show()),
+                ],
+            ),
+        );
+    }
+    for p in e.parts {
+        add_fold(s, p, out);
+    }
+}
+
+/// The nodes that byte `at` is in, the outermost first.
+fn around(Source s, int at) -> Vec<Span> {
+    let out: Vec<Span> = [new Span(0, s.text.len())];
+    let level = roots(parse(s.text).tree);
+    while level.len() > 0 {
+        let inner: Vec<Node> = [];
+        for n in level {
+            let (_, start, end) = place(n);
+            if at >= start && at <= end {
+                let last = out[out.len() - 1];
+                if start != last.start || end != last.end {
+                    out.push(new Span(start, end));
+                }
+                inner = children(n);
+                if at < end {
+                    break;
+                }
+            }
+        }
+        level = inner;
+    }
+    return out;
+}
+
+/// One entry of `textDocument/selectionRange`.
+fn selection(Source s, int at) -> string {
+    let out = "";
+    for r in around(s, at) {
+        out = object([("range", range(s.range(r.start, r.end))), ("parent", out)]);
+    }
+    return out;
+}
+
+/// `textDocument/formatting`
+fn format(Source s) -> string {
+    return match format_source(s.text) {
+        Result::Ok(text) => line_edits(s.text, text),
+        Result::Err(_) => "[]",
+    };
+}
+
+/// `textDocument/rangeFormatting`: lays out the declarations that `r` meets.
+fn format_range(Source s, Span r) -> string {
+    let text = match format_source(s.text) {
+        Result::Ok(text) => text,
+        Result::Err(_) => {
+            return "[]";
+        },
+    };
+    let old = parse(s.text).tree.items;
+    let laid = parse(text).tree.items;
+    if old.len() != laid.len() || r.start == 0 && r.end == s.text.len() {
+        return line_edits(s.text, text);
+    }
+    let out: Vec<string> = [];
+    for i in 0..old.len() {
+        let own = new Span(old[i].start, old[i].end);
+        if own.meets(r) || r.start >= own.start && r.start < own.end {
+            let now = cut(text, laid[i].start, laid[i].end);
+            if s.slice(own.start, own.end) != now {
+                out.push(edit(s.range(own.start, own.end), now));
+            }
+        }
+    }
+    return list(out);
+}

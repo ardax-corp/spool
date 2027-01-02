@@ -1,0 +1,121 @@
+// Paths and the files that modules are in.
+use env::cwd;
+use io::file::read_text;
+use io::fs::is_dir;
+use io::fs::is_file;
+use io::fs::list_dir;
+use text::{Joined, Searchable, Text};
+
+fn is_absolute(string path) -> bool {
+    return path.starts_with("/") || path.len() > 1 && path[1] as int == 58;
+}
+
+/// `path` from the root, seen from `base`, without `.` and `..`.
+fn absolute(string path, string base) -> string {
+    let whole = if is_absolute(path) {
+        path
+    } else {
+        base + "/" + path
+    };
+    let out: Vec<string> = [];
+    for part in whole.replace_all("\\", "/").split("/") {
+        if part == ".." {
+            if out.len() > 0 {
+                out.pop();
+            }
+        } else if part != "." && part != "" {
+            out.push(part);
+        }
+    }
+    let text = out.join("/");
+    return if whole.starts_with("/") {
+        "/" + text
+    } else {
+        text
+    };
+}
+
+fn here() -> string {
+    return cwd().unwrap_or("/");
+}
+
+/// Whether `path` is in the folder `dir`.
+fn is_in(string path, string dir) -> bool {
+    return dir != "" && (dir == "/" || path.starts_with(dir + "/"));
+}
+
+/// Where the modules of a project are: `src` and the folder itself, the packages in
+/// `.deps`, then `more`.
+fn roots_of(string workspace, Vec<string> more) -> Vec<string> {
+    let out: Vec<string> = [];
+    if workspace != "" {
+        out.push(absolute("src", workspace));
+        out.push(workspace);
+        let deps = absolute(".deps", workspace);
+        for name in list_dir(deps).unwrap_or(Vec::new()) {
+            let src = deps + "/" + name + "/src";
+            if is_dir(src).unwrap_or(false) {
+                out.push(src);
+            }
+        }
+    }
+    for m in more {
+        let known = false;
+        for r in out {
+            known = known || r == m;
+        }
+        if !known {
+            out.push(m);
+        }
+    }
+    return out;
+}
+
+/// `a/b.coil` in the innermost of `roots` as `a::b`, or "".
+fn module_path(string file, Vec<string> roots) -> string {
+    let best = "";
+    for r in roots {
+        if is_in(file, r) && r.len() > best.len() {
+            best = r;
+        }
+    }
+    if best == "" || !file.ends_with(".coil") {
+        return "";
+    }
+    return file.slice(best.len() + 1, file.len() - 5).unwrap_or("").replace_all("/", "::");
+}
+
+/// Not more files of a project are looked at.
+const MOST_FILES: int = 20000;
+
+/// The Coil files below `dir`, without those in folders that begin with `.` and in
+/// `target`. Not more than `most`.
+fn sources(string dir, int most) -> Vec<string> {
+    let out: Vec<string> = [];
+    let work: Vec<string> = [dir];
+    while work.len() > 0 && out.len() < most {
+        let d = work[work.len() - 1];
+        work.pop();
+        for name in list_dir(d).unwrap_or(Vec::new()) {
+            if name.starts_with(".") || name == "target" {
+                continue;
+            }
+            let path = d + "/" + name;
+            if name.ends_with(".coil") {
+                out.push(path);
+            } else if is_dir(path).unwrap_or(false) {
+                work.push(path);
+            }
+        }
+    }
+    return out;
+}
+
+/// The text of a file, none where there is no such file.
+fn text_of(string path) -> Option<string> {
+    return if is_file(path).unwrap_or(false) {
+        read_text(path).ok()
+    } else {
+        Option::None
+    };
+}
