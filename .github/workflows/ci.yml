@@ -147,7 +147,7 @@ jobs:
           ../../target/spool test
           ../../target/spool build
           ../fmt/target/coil-fmt --fix --check main.coil src tests
-          ../../scripts/smoke_lsp.sh target/coil-lsp
+          ../../scripts/ask_lsp.sh target/coil-lsp
 
       # coil-verify in Coil, with a real solver.
       - name: coil-verify in Coil

@@ -155,7 +155,7 @@ What it does otherwise than the Rust one:
   none to take. It never writes or connects: that is told as a note, which says to build the
   project.
 
-`scripts/smoke_lsp.sh target/coil-lsp` asks a built server over its pipes. The tests in
+`scripts/ask_lsp.sh target/coil-lsp` asks a built server over its pipes. The tests in
 `tools/lsp/tests` drive one in their own process.
 
 ## Editor configuration
