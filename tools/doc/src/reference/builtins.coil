@@ -1,0 +1,200 @@
+// The modules, types and keywords of the compiler, as the installed coil
+// describes them (`coil builtin-docs`): what a project compiles with is what
+// its documentation shows. Or read from a checkout of coil-lang.
+use env::{args, var};
+use files::{join_path, parent_of, read};
+use io::fs::is_file;
+use json::{Json, JsonValue};
+use process::Command;
+use string::format;
+use target::os;
+use text::{Text, find_at};
+use texts::{cut, lines_of, split_at_all, starts_at, tail};
+
+class Builtins {
+    pub modules: Vec<BuiltinModule>,
+    /// The primitive types.
+    pub types_file: string,
+    pub types: string,
+    /// Markdown, a `## word` section for each.
+    pub keywords: string,
+}
+
+class BuiltinModule {
+    pub path: string,
+    /// From the root of coil-lang.
+    pub file: string,
+    pub source: string,
+    /// Declarations without bodies, written for their docs.
+    pub stub: bool,
+}
+
+// ---- from coil ----
+fn of_coil() -> Result<Builtins, string> {
+    let coil = find_coil();
+    let command = Command::new(coil);
+    command.arg("builtin-docs");
+    let out = match command.output() {
+        Result::Ok(o) => o,
+        Result::Err(e) => raise format(
+            "the builtins' documentation comes from coil, and `%s` does not run: %v\nset COIL to a coil binary, or document a coil-lang checkout with --builtins=DIR",
+            coil,
+            e,
+        ),
+    };
+    if out.status != 0 {
+        raise format(
+            "`%s` is too old to describe its builtins (`coil builtin-docs`): update it with `spool self-update`, or document a coil-lang checkout with --builtins=DIR",
+            coil,
+        );
+    }
+    let root = match Json::strict().decode_str(out.stdout) {
+        Result::Ok(j) => j,
+        Result::Err(e) => raise format("`%s builtin-docs`: %v", coil, e),
+    };
+    let modules: Vec<BuiltinModule> = Vec::new();
+    for m in root.get("modules").unwrap_or(JsonValue::null()).items() {
+        modules
+            .push(
+                new BuiltinModule(
+                    text_in(m, "path"),
+                    text_in(m, "file"),
+                    text_in(m, "source"),
+                    match m.get("stub") {
+                        Option::Some(b) => b.as_bool() ?? false,
+                        Option::None => false,
+                    },
+                ),
+            );
+    }
+    let types = root.get("types").unwrap_or(JsonValue::null());
+    return new Builtins(
+        modules,
+        text_in(types, "file"),
+        text_in(types, "source"),
+        text_in(root, "keywords"),
+    );
+}
+
+fn text_in(JsonValue v, string name) -> string {
+    return match v.get(name) {
+        Option::Some(x) => x.as_str() ?? "",
+        Option::None => "",
+    };
+}
+
+/// The coil that started this, `$COIL`, the one beside this program, or the
+/// one on PATH.
+fn find_coil() -> string {
+    for name in ["COIL_PARENT_EXE", "COIL"] {
+        let path = var(name).unwrap_or("");
+        if path != "" {
+            return path;
+        }
+    }
+    let name = if os() == "windows" {
+        "coil.exe"
+    } else {
+        "coil"
+    };
+    let words = args().unwrap_or(Vec::new());
+    let beside = if words.len() > 0 {
+        join_path(parent_of(words[0]), name)
+    } else {
+        name
+    };
+    return if beside != name && is_file(beside).unwrap_or(false) {
+        beside
+    } else {
+        name
+    };
+}
+
+// ---- from a checkout ----
+fn of_checkout(string dir) -> Result<Builtins, string> {
+    let modules: Vec<BuiltinModule> = Vec::new();
+    for line in lines_of(read(join_path(dir, "compiler/src/builtin_docs.rs"))?) {
+        // ("a::b", include_str!("x.coil"))
+        let words = split_at_all(line.trim(), "\"");
+        if words.len() > 3 &&
+           words[0] == "(" &&
+           find_at(words[2], "include_str!(", 0) >= 0 &&
+           is_module(words[1]) {
+            let file = "compiler/src/" + words[3];
+            modules.push(new BuiltinModule(words[1], file, read(join_path(dir, file))?, true));
+        }
+    }
+    let lines = lines_of(read(join_path(dir, "compiler/src/macros/mod.rs"))?);
+    for line in lines {
+        // pub const X_SOURCE: &str = include_str!("../prelude/x.coil");
+        let key = constant(line, "_SOURCE: &str = include_str!(\"");
+        if key == "" {
+            continue;
+        }
+        for other in lines {
+            if constant(other, "_MODULE: &str = \"") == key {
+                let file = without_dots("compiler/src/macros/" + quoted_in(line));
+                modules
+                    .push(
+                        new BuiltinModule(
+                            quoted_in(other),
+                            file,
+                            read(join_path(dir, file))?,
+                            false,
+                        ),
+                    );
+            }
+        }
+    }
+    let types = "compiler/src/builtin_docs/types.coil";
+    return new Builtins(
+        modules,
+        types,
+        read(join_path(dir, types))?,
+        read(join_path(dir, "compiler/src/builtin_docs/keywords.md"))?,
+    );
+}
+
+fn is_module(string path) -> bool {
+    for i in 0..path.len() {
+        let c = path[i] as int;
+        if !((c >= 97 && c <= 122) || c == 58 || c == 95) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// `X` of `pub const X` and `rest`, or nothing.
+fn constant(string line, string rest) -> string {
+    let t = line.trim();
+    let at = find_at(t, rest, 0);
+    return if starts_at(t, 0, "pub const ") && at > 0 {
+        cut(t, 10, at)
+    } else {
+        ""
+    };
+}
+
+/// What stands between the first quotes of the line.
+fn quoted_in(string line) -> string {
+    let words = split_at_all(line, "\"");
+    return if words.len() > 1 {
+        words[1]
+    } else {
+        ""
+    };
+}
+
+/// `a/b/../c` as `a/c`.
+fn without_dots(string path) -> string {
+    let out = path;
+    while true {
+        let at = find_at(out, "/../", 0);
+        if at < 0 {
+            break;
+        }
+        out = join_path(parent_of(cut(out, 0, at)), tail(out, at + 4));
+    }
+    return out;
+}

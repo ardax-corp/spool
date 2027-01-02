@@ -1,0 +1,590 @@
+// A library as modules of documented items: which files make a module, which
+// declarations are API, and types with the methods of their `impl` blocks.
+use collections::vec::VecEq;
+use files::{files_under, join_path, path_from, read, stem_of};
+use io::fs::is_file;
+use reference::builtins::Builtins;
+use reference::builtins::of_checkout;
+use reference::builtins::of_coil;
+use reference::extract::Decl;
+use reference::extract::Export;
+use reference::extract::Instance;
+use reference::extract::extract;
+use reference::model::Origin;
+use template::value::Object;
+use text::{Joined, Searchable, Text, find_at};
+use texts::{cut, is_word, lines_of, split_at_all, starts_at, swap, tail};
+
+/// What to document.
+class Spec {
+    pub key: string,
+    pub name: string,
+    pub origin: Origin,
+    pub repo: Option<string>,
+    pub commit: Option<string>,
+    /// `root/a/b.coil` is module `a::b`.
+    pub root: Option<string>,
+    /// Single files: each a module of its name.
+    pub files: Vec<string>,
+    /// Files are named from here.
+    pub repo_dir: string,
+    /// `https://…/blob/{commit}/{path}#L{line}`.
+    pub source_url: Option<string>,
+    /// `a/b.md` in here is the intro of module `a::b`.
+    pub intros: Option<string>,
+    pub deps: Vec<string>,
+    pub prefixes: Vec<(string, string)>,
+    pub builtins: BuiltinsOf,
+    /// Every declaration, with docs or without.
+    pub all: bool,
+    /// The modules that need no `use`.
+    pub auto_modules: Vec<string>,
+    pub out: string,
+    pub base_url: string,
+    pub vars: Object,
+}
+
+/// Where the modules of the compiler come from.
+enum BuiltinsOf {
+    /// They are not part of the library.
+    Nothing,
+    Coil,
+    Checkout(string),
+}
+
+class Built {
+    pub spec: Spec,
+    pub modules: Vec<BuiltModule>,
+    /// The files that do not parse, each with what is wrong.
+    pub errors: Vec<(string, string)>,
+}
+
+shared class BuiltModule {
+    pub path: string,
+    pub origin: Origin,
+    pub auto: bool,
+    pub files: Vec<ModuleFile>,
+    pub items: Vec<Decl>,
+    pub exports: Vec<Export>,
+    pub docs: string,
+    pub title: Option<string>,
+    pub description: Option<string>,
+}
+
+/// The declarations of a module's files.
+shared class Found {
+    pub types: Vec<Decl>,
+    pub impls: Vec<Decl>,
+    pub others: Vec<Decl>,
+}
+
+impl Found {
+    pub fn add(Vec<Decl> list, Origin origin) {
+        for d in list {
+            if is_hidden(d, origin) {
+                continue;
+            }
+            d.members = shown(d.members, origin);
+            if d.kind == "impl" {
+                self.impls.push(d);
+            } else if !d.is_type() {
+                self.others.push(d);
+            } else if let Option::Some(same) = type_named(self.types, d.name) {
+                unite(same, d);
+            } else {
+                self.types.push(d);
+            }
+        }
+    }
+}
+
+class ModuleFile {
+    pub name: string,
+    pub source: string,
+    pub stub: bool,
+}
+
+/// What the `task`, `process` and `signal` modules are made of, and the
+/// derives: no program names them.
+const INTERNAL = " prelude::task prelude::process prelude::signal derive ";
+
+const KEYWORDS_FILE = "compiler/src/builtin_docs/keywords.md";
+
+class Builder {
+    spec: Spec,
+    pub modules: Vec<BuiltModule>,
+    pub errors: Vec<(string, string)>,
+}
+
+/// Read a library.
+fn build(Spec spec) -> Result<Built, string> {
+    let b = new Builder(spec, Vec::new(), Vec::new());
+    let builtins: Option<Builtins> = match spec.builtins {
+        BuiltinsOf::Nothing => Option::None,
+        BuiltinsOf::Coil => Option::Some(of_coil()?),
+        BuiltinsOf::Checkout(dir) => Option::Some(of_checkout(dir)?),
+    };
+    b.discover(builtins)?;
+    b.declarations();
+    b.derives();
+    b.overloads();
+    if let Option::Some(x) = builtins {
+        b.types(x)?;
+        b.keywords(x.keywords);
+    }
+    b.intros();
+    return new Built(spec, b.modules, b.errors);
+}
+
+impl Builder {
+    /// The module of that path, made if it is not there yet.
+    fn module(string path, Origin origin, bool auto) -> BuiltModule {
+        for m in self.modules {
+            if m.path == path {
+                return m;
+            }
+        }
+        let m = new BuiltModule(
+            path,
+            origin,
+            auto,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            "",
+            Option::None,
+            Option::None,
+        );
+        self.modules.push(m);
+        return m;
+    }
+
+    /// Find the modules and their files.
+    pub fn discover(Option<Builtins> builtins) -> Result<(), string> {
+        if let Option::Some(b) = builtins {
+            for m in b.modules {
+                if INTERNAL.contains(" " + m.path + " ") {
+                    continue;
+                }
+                // `core`, the methods of Option and Result, is in the prelude.
+                let path = if m.path == "core" {
+                    "prelude"
+                } else {
+                    m.path
+                };
+                let origin = if m.stub {
+                    Origin::Builtin
+                } else {
+                    Origin::Embedded
+                };
+                let auto = path == "prelude" || starts_at(path, 0, "prelude::");
+                self
+                    .module(path, origin, auto)
+                    .files
+                    .push(new ModuleFile(m.file, m.source, m.stub));
+            }
+        }
+        if let Option::Some(root) = self.spec.root {
+            for f in files_under(root) {
+                let name = without_extension(path_from(root, f));
+                if name == "" {
+                    continue;
+                }
+                let path = swap(name, "/", "::");
+                let auto = self.spec.auto_modules.contains(path);
+                self
+                    .module(path, self.spec.origin, auto)
+                    .files
+                    .push(new ModuleFile(path_from(self.spec.repo_dir, f), read(f)?, false));
+            }
+        }
+        for f in self.spec.files {
+            self
+                .module(stem_of(f), self.spec.origin, false)
+                .files
+                .push(new ModuleFile(path_from(self.spec.repo_dir, f), read(f)?, false));
+        }
+        // The modules above them that have no file, such as `io::net`.
+        for i in 0..self.modules.len() {
+            let m = self.modules[i];
+            let at = find_at(m.path, "::", 0);
+            while at >= 0 {
+                self.module(cut(m.path, 0, at), m.origin, false);
+                at = find_at(m.path, "::", at + 2);
+            }
+        }
+    }
+
+    /// Read the files and decide what is documented.
+    pub fn declarations() {
+        // The `impl` blocks whose type is in another module.
+        let rest: Vec<Decl> = Vec::new();
+        for m in self.modules {
+            let found = new Found(Vec::new(), Vec::new(), Vec::new());
+            for f in m.files {
+                match extract(f.source, f.name, f.stub) {
+                    Result::Ok(file) => {
+                        if m.docs == "" {
+                            m.docs = file.docs;
+                        }
+                        for e in file.exports {
+                            m.exports.push(e);
+                        }
+                        found.add(file.decls, m.origin);
+                    },
+                    Result::Err(why) => self.errors.push((f.name, why)),
+                }
+            }
+            for i in found.impls {
+                match type_named(found.types, i.name) {
+                    Option::Some(t) => attach(t, i),
+                    Option::None => rest.push(i),
+                }
+            }
+            for d in found.others {
+                // A constant may say what it is in a plain comment. A package
+                // documents with `///` alone.
+                if d.kind == "const" && d.docs == "" && !is_package(m.origin) {
+                    d.docs = d.comment;
+                }
+            }
+            m.items = self.documented(found.types, found.others);
+        }
+        for i in rest {
+            self.attach_anywhere(i);
+        }
+    }
+
+    /// The types and then the others that are API.
+    fn documented(Vec<Decl> types, Vec<Decl> others) -> Vec<Decl> {
+        let out: Vec<Decl> = Vec::new();
+        let left: Vec<Decl> = Vec::new();
+        for t in types {
+            if self.is_api(t) {
+                out.push(t);
+            } else if !is_private(t.name) {
+                left.push(t);
+            }
+        }
+        for d in others {
+            if self.is_api(d) {
+                out.push(d);
+            }
+        }
+        // A type without docs is API when a signature that is names it.
+        let seen = 0;
+        let text = "";
+        while left.len() > 0 {
+            while seen < out.len() {
+                text = text + signatures(out[seen]) + "\n";
+                seen += 1;
+            }
+            let next = 0;
+            while next < left.len() && !has_word(text, left[next].name) {
+                next += 1;
+            }
+            if next == left.len() {
+                break;
+            }
+            out.push(left[next]);
+            left.remove(next);
+        }
+        return out;
+    }
+
+    fn is_api(Decl d) -> bool {
+        if is_private(d.name) {
+            return false;
+        }
+        if self.spec.all || d.stub || d.docs != "" {
+            return true;
+        }
+        for m in d.members {
+            if m.public && m.docs != "" && !is_private(m.name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Give an `impl` to its type in the first module that has it.
+    fn attach_anywhere(Decl i) {
+        for m in self.modules {
+            if let Option::Some(t) = type_named(m.items, i.name) {
+                attach(t, i);
+                return;
+            }
+        }
+    }
+
+    /// A derive is an `impl` of the trait.
+    pub fn derives() {
+        for m in self.modules {
+            for d in m.items {
+                let target = if d.generics == "" {
+                    d.name
+                } else {
+                    d.name + "<" + d.generics + ">"
+                };
+                for name in d.derives {
+                    d.trait_impls.push(new Instance(name, target, true, "", 0));
+                }
+            }
+        }
+    }
+
+    /// Put the declarations of one name together, such as `assert!` with a
+    /// message and without.
+    pub fn overloads() {
+        for m in self.modules {
+            let out: Vec<Decl> = Vec::new();
+            for d in m.items {
+                let first: Option<Decl> = Option::None;
+                for o in out {
+                    if o.kind == d.kind && o.name == d.name {
+                        first = Option::Some(o);
+                        break;
+                    }
+                }
+                match first {
+                    Option::Some(o) => {
+                        if o.docs == "" {
+                            o.docs = d.docs;
+                        }
+                        o.overloads.push(d);
+                    },
+                    Option::None => out.push(d),
+                }
+            }
+            m.items = out;
+        }
+    }
+
+    /// The primitive types, as a module `types`.
+    pub fn types(Builtins b) -> Result<(), string> {
+        let file = match extract(b.types, b.types_file, true) {
+            Result::Ok(f) => f,
+            Result::Err(why) => raise b.types_file + ": " + why,
+        };
+        for d in file.decls {
+            d.kind = "primitive";
+        }
+        self.module("types", Origin::Builtin, true).items = file.decls;
+    }
+
+    /// The keywords, as a module `keywords`.
+    pub fn keywords(string source) {
+        let out: Vec<Decl> = Vec::new();
+        let lines = lines_of(source);
+        for n in 0..lines.len() {
+            if starts_at(lines[n], 0, "## ") {
+                let d = Decl::new("keyword", tail(lines[n], 3).trim(), KEYWORDS_FILE, true);
+                d.line = n + 1;
+                out.push(d);
+            } else if out.len() > 0 {
+                let d = out[out.len() - 1];
+                d.docs = d.docs + lines[n] + "\n";
+            }
+        }
+        for d in out {
+            d.docs = d.docs.trim();
+        }
+        self.module("keywords", Origin::Builtin, true).items = out;
+    }
+
+    /// Titles, descriptions and texts of the modules.
+    pub fn intros() {
+        for m in self.modules {
+            if let Option::Some(dir) = self.spec.intros {
+                let path = join_path(dir, swap(m.path, "::", "/") + ".md");
+                if is_file(path).unwrap_or(false) {
+                    let intro = Intro::of(read(path).unwrap_or(""));
+                    m.title = intro.field("title");
+                    m.description = intro.field("description");
+                    if intro.body.trim() != "" {
+                        m.docs = intro.body.trim();
+                    }
+                }
+            } else if m.docs != "" {
+                let first = swap(split_at_all(m.docs, "\n\n")[0], "\n", " ").trim();
+                m.description = if first == "" {
+                    Option::None
+                } else {
+                    Option::Some(first)
+                };
+            }
+        }
+    }
+}
+
+/// The path without `.coil` or `.hy`; nothing for another file.
+fn without_extension(string path) -> string {
+    return if path.ends_with(".coil") {
+        cut(path, 0, path.len() - 5)
+    } else if path.ends_with(".hy") {
+        cut(path, 0, path.len() - 3)
+    } else {
+        ""
+    };
+}
+
+fn is_package(Origin o) -> bool {
+    return match o {
+        Origin::Package => true,
+        default => false,
+    };
+}
+
+/// A name that starts with `__` is no API.
+fn is_private(string name) -> bool {
+    return starts_at(name, 0, "__");
+}
+
+/// `#[doc(hidden)]`, and in a package a comment `// Internal …` in place of
+/// docs.
+fn is_hidden(Decl d, Origin origin) -> bool {
+    return d.attrs.contains("doc") ||
+           (is_package(origin) && d.docs == "" && starts_at(d.comment.to_lower(), 0, "internal"));
+}
+
+fn shown(Vec<Decl> members, Origin origin) -> Vec<Decl> {
+    let out: Vec<Decl> = Vec::new();
+    for m in members {
+        if !is_hidden(m, origin) {
+            out.push(m);
+        }
+    }
+    return out;
+}
+
+fn type_named(Vec<Decl> list, string name) -> Option<Decl> {
+    for d in list {
+        if d.name == name && d.is_type() {
+            return Option::Some(d);
+        }
+    }
+    return Option::None;
+}
+
+fn has_member(Decl d, Decl m) -> bool {
+    for x in d.members {
+        if x.name == m.name && x.kind == m.kind {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Add a second declaration of a type, as Option has in a stub and in the
+/// prelude.
+fn unite(Decl d, Decl other) {
+    if d.docs == "" || (!d.stub && other.docs.len() > d.docs.len()) {
+        d.docs = other.docs;
+    }
+    for m in other.members {
+        if !has_member(d, m) {
+            d.members.push(m);
+        }
+    }
+}
+
+/// Give a type what an `impl` block says about it.
+fn attach(Decl d, Decl i) {
+    if let Option::Some(name) = i.trait_name {
+        d.trait_impls.push(new Instance(name, i.target, false, i.file, i.line));
+        return;
+    }
+    for m in i.members {
+        if !has_member(d, m) {
+            d.members.push(m);
+        }
+    }
+}
+
+/// The signatures an item shows: its own and those of its public members.
+fn signatures(Decl d) -> string {
+    let out = d.signature;
+    for m in d.members {
+        if m.public {
+            out = out + "\n" + m.signature;
+        }
+    }
+    return out;
+}
+
+fn has_word(string text, string word) -> bool {
+    let at = find_at(text, word, 0);
+    while at >= 0 {
+        let end = at + word.len();
+        if (at == 0 || !is_word(text[at - 1])) && (end == text.len() || !is_word(text[end])) {
+            return true;
+        }
+        at = find_at(text, word, end);
+    }
+    return false;
+}
+
+/// An intro file: `---`, `key: value` lines, `---`, and the text.
+class Intro {
+    pub fields: Vec<(string, string)>,
+    pub body: string,
+}
+
+impl Intro {
+    pub static fn of(string text) -> Intro {
+        let end = if starts_at(text, 0, "---\n") {
+            find_at(text, "\n---", 3)
+        } else {
+            -1
+        };
+        if end < 0 {
+            return new Intro(Vec::new(), text);
+        }
+        let fields: Vec<(string, string)> = Vec::new();
+        for line in lines_of(cut(text, 4, end)) {
+            let at = find_at(line, ":", 0);
+            if at > 0 {
+                let v = tail(line, at + 1).trim();
+                if v.len() > 1 && v[0] == 34 && v[v.len() - 1] == 34 {
+                    v = cut(v, 1, v.len() - 1);
+                }
+                fields.push((cut(line, 0, at).trim(), v));
+            }
+        }
+        return new Intro(fields, tail(text, end + 4));
+    }
+
+    pub fn field(string name) -> Option<string> {
+        for (key, v) in self.fields {
+            if key == name {
+                return Option::Some(v);
+            }
+        }
+        return Option::None;
+    }
+}
+
+/// Whether the page of a type shows the member: its public methods, all of a
+/// stub or trait, variants, types and public fields.
+fn is_visible(Decl d, Decl m) -> bool {
+    if is_private(m.name) {
+        return false;
+    }
+    return if m.kind == "variant" || m.kind == "associated type" {
+        true
+    } else if m.kind == "field" {
+        m.public
+    } else {
+        m.public || m.stub || d.kind == "trait"
+    };
+}
+
+/// Whether the module or one below it has items, and so a page.
+fn has_page(Vec<BuiltModule> modules, string path) -> bool {
+    for m in modules {
+        if m.items.len() > 0 && (m.path == path || starts_at(m.path, 0, path + "::")) {
+            return true;
+        }
+    }
+    return false;
+}

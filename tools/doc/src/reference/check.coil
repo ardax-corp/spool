@@ -1,0 +1,105 @@
+// What is wrong with docs: files that do not parse, and code such as `a::b`
+// that looks like the path of an item and names none.
+use reference::library::Built;
+use reference::model::DocSet;
+use reference::model::Docs;
+use reference::model::Entry;
+use string::format;
+use text::{Searchable, Text};
+use texts::{cut, is_word, lines_of, split_at_all, starts_at};
+
+/// A line for each problem.
+fn problems(Vec<Built> libraries, DocSet set) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    for l in libraries {
+        for (file, why) in l.errors {
+            out.push(format("%s: does not parse: %s", file, why));
+        }
+    }
+    for l in set.libraries {
+        for m in l.modules {
+            for code in broken(m.docs) {
+                out.push(format("%s (module docs): `%s` names nothing documented", m.path, code));
+            }
+            for it in m.items {
+                for line in of_entry(it) {
+                    out.push(line);
+                }
+                for x in it.members {
+                    for line in of_entry(x) {
+                        out.push(line);
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn of_entry(Entry it) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    for code in broken(it.docs) {
+        out.push(
+            format(
+                "%s:%i: `%s` in the docs of `%s` names nothing documented",
+                it.source.file,
+                it.source.line,
+                code,
+                it.name,
+            ),
+        );
+    }
+    return out;
+}
+
+/// The code outside examples that is a path and no link.
+fn broken(Docs d) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    let texts: Vec<string> = [d.summary_linked, d.body_linked];
+    for s in d.sections {
+        texts.push(s.linked);
+    }
+    for text in texts {
+        let fence = false;
+        for line in lines_of(text) {
+            if line.trim_start().starts_with("```") {
+                fence = !fence;
+            } else if !fence {
+                // The parts at odd places are code.
+                let parts = split_at_all(line, "`");
+                let i = 1;
+                while i + 1 < parts.len() {
+                    let linked = parts[i - 1].ends_with("[") && starts_at(parts[i + 1], 0, "](");
+                    if !linked && is_path(parts[i]) {
+                        out.push(parts[i]);
+                    }
+                    i += 2;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// `a::b`, `a::b()` or `a::b!`.
+fn is_path(string code) -> bool {
+    let end = code.len();
+    while end > 1 && code[end - 1] == 41 && code[end - 2] == 40 {
+        end -= 2;
+    }
+    while end > 0 && code[end - 1] == 33 {
+        end -= 1;
+    }
+    let parts = split_at_all(cut(code, 0, end), "::");
+    for p in parts {
+        if p == "" {
+            return false;
+        }
+        for i in 0..p.len() {
+            if !is_word(p[i]) {
+                return false;
+            }
+        }
+    }
+    return parts.len() > 1;
+}

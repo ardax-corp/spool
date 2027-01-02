@@ -1,0 +1,166 @@
+// Items by name (`coil doc show`) and by words (`coil doc search`).
+use collections::sort_by;
+use markdown::text::{first_sentence, plain};
+use reference::model::{DocSet, Entry};
+use text::{Searchable, Text};
+use texts::{cut, split_at_all, split_words, starts_at};
+
+/// Something with a page or a place on one.
+class Hit {
+    pub id: string,
+    pub label: string,
+    pub kind: string,
+    pub summary: string,
+    /// What it answers to, the full name first.
+    pub names: Vec<string>,
+}
+
+fn display(Entry it) -> string {
+    return if it.kind == "macro" {
+        it.name + "!"
+    } else {
+        it.name
+    };
+}
+
+fn summary_of(Entry it) -> string {
+    return plain(first_sentence(it.docs.summary));
+}
+
+fn all_of(DocSet set) -> Vec<Hit> {
+    let out: Vec<Hit> = Vec::new();
+    for l in set.libraries {
+        for m in l.modules {
+            let path = m.path;
+            if m.has_page {
+                let summary = m.description ?? plain(m.docs.summary);
+                out.push(
+                    new Hit(
+                        l.key + "/" + path,
+                        path,
+                        "module",
+                        summary,
+                        [path, l.key + "::" + path],
+                    ),
+                );
+            }
+            for it in m.items {
+                let name = display(it);
+                let label = if m.auto {
+                    name
+                } else {
+                    path + "::" + name
+                };
+                let full = path + "::" + it.name;
+                out.push(
+                    new Hit(
+                        it.id,
+                        label,
+                        it.kind,
+                        summary_of(it),
+                        [full, path + "::" + name, name, it.name],
+                    ),
+                );
+                for x in it.members {
+                    out.push(
+                        new Hit(
+                            x.id,
+                            label + "::" + x.name,
+                            x.kind,
+                            summary_of(x),
+                            [
+                                full + "::" + x.name,
+                                full + "." + x.name,
+                                it.name + "::" + x.name,
+                                it.name + "." + x.name,
+                                x.name,
+                            ],
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// What the name names: that of the full name, or else all it is a shorter
+/// name of.
+fn find(DocSet set, string name) -> Vec<Hit> {
+    let end = name.trim();
+    while end.ends_with("()") {
+        end = cut(end, 0, end.len() - 2);
+    }
+    let all = all_of(set);
+    for depth in 0..5 {
+        let out: Vec<Hit> = Vec::new();
+        for h in all {
+            // A type with a field and a method of one name has two of one id.
+            let again = out.len() > 0 && out[out.len() - 1].id == h.id;
+            if depth < h.names.len() && h.names[depth] == end && !again {
+                out.push(h);
+            }
+        }
+        if out.len() > 0 {
+            return out;
+        }
+    }
+    return Vec::new();
+}
+
+/// What goes first: the better score, the shorter label, the alphabet.
+#[derive(Eq, Ord)]
+class Rank {
+    pub score: int,
+    pub length: int,
+    pub label: string,
+}
+
+/// The items with every word in their name or summary, the best ones first.
+fn search(DocSet set, string query, int limit) -> Vec<Hit> {
+    let words = split_words(query.to_lower());
+    let found: Vec<Hit> = Vec::new();
+    if words.len() == 0 {
+        return Vec::new();
+    }
+    for h in all_of(set) {
+        if score_of(h, words) >= 0 {
+            found.push(h);
+        }
+    }
+    let out: Vec<Hit> = Vec::new();
+    for h in sort_by(
+        found,
+        fn (Hit h) use (words) => new Rank(score_of(h, words), h.label.len(), h.label),
+    ) {
+        if out.len() == limit {
+            break;
+        }
+        out.push(h);
+    }
+    return out;
+}
+
+/// Less is better; -1 if a word is missing.
+fn score_of(Hit h, Vec<string> words) -> int {
+    let label = h.label.to_lower();
+    let parts = split_at_all(label, "::");
+    let last = parts[parts.len() - 1];
+    let summary = h.summary.to_lower();
+    let score = 0;
+    for w in words {
+        if last == w {
+            continue;
+        }
+        score += if starts_at(last, 0, w) {
+            1
+        } else if label.contains(w) {
+            2
+        } else if summary.contains(w) {
+            4
+        } else {
+            return -1;
+        };
+    }
+    return score;
+}

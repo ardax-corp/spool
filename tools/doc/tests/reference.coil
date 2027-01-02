@@ -1,0 +1,466 @@
+// Declarations, libraries and links: what the model of a library holds.
+use collections::vec::VecEq;
+use files::{make_dir, write};
+use io::fs::remove_dir_all;
+use reference::assemble::assemble;
+use reference::check::problems;
+use reference::docs::examples;
+use reference::docs::link;
+use reference::docs::split;
+use reference::extract::Decl;
+use reference::extract::SourceFile;
+use reference::extract::extract;
+use reference::find::find;
+use reference::find::search;
+use reference::library::Built;
+use reference::library::BuiltinsOf;
+use reference::library::Spec;
+use reference::library::build;
+use reference::model::DocSet;
+use reference::model::Entry;
+use reference::model::Origin;
+use template::value::Object;
+use tests::assert;
+use text::{Joined, Searchable};
+
+const SAMPLE = "//! The sample module.
+//!
+//! More words.
+use io::{read};
+pub use a::b::{x};
+// Plain note.
+const MAX: int = 5;
+/// Doc const.
+const MIN = 1;
+/// A fn.
+#[inline]
+fn f<T: Show>(
+    /// the x
+    T x, int... rest) -> Option<T> where Into<T, int> uses {read} requires x > 0 ensures true { return None; }
+/// Cls
+#[derive(Show, Eq)]
+class P<T> invariant x >= 0 {
+    /// fx
+    pub x: int,
+    y: T,
+}
+impl P<T> {
+    /// m
+    pub static fn new() -> P<T> { return new P(0, 0); }
+    fn hidden() {}
+}
+impl Show for P<T> { fn show() -> string { return \"\"; } }
+/// A trait.
+trait Tr<T> {
+    type Elem;
+    /// req
+    fn a(T x) -> int;
+}
+enum E {
+    /// v
+    A,
+    B(int, string),
+    C { x: int },
+}
+type Alias<T> = Vec<T>;
+/// mac
+macro m(Expr a) -> Code { return quote expr { 1 }; }
+";
+
+fn sample() -> Result<SourceFile, string> {
+    return extract(SAMPLE, "sample.coil", false)?;
+}
+
+fn named(Vec<Decl> list, string name) -> Result<Decl, string> {
+    for d in list {
+        if d.name == name {
+            return d;
+        }
+    }
+    raise name + " is not there";
+}
+
+fn signatures(Vec<Decl> list) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    for d in list {
+        out.push(d.signature);
+    }
+    return out;
+}
+
+test("module docs and re-exports") {
+    let file = sample()?;
+    assert!(file.docs == "The sample module.\n\nMore words.", file.docs);
+    assert!(
+        file.exports.len() == 1 && file.exports[0].name == "x" && file.exports[0].path == "a::b::x",
+    );
+}
+
+test("constants keep their value and comment") {
+    let list = (sample()?).decls;
+    let max = named(list, "MAX")?;
+    assert!(max.kind == "const" && max.signature == "const MAX: int = 5;", max.signature);
+    assert!(max.comment == "Plain note." && max.ty == Option::Some("int"), max.comment);
+    assert!((named(list, "MIN")?).docs == "Doc const.");
+}
+
+test("functions: signature, parameters and clauses") {
+    let f = named((sample()?).decls, "f")?;
+    assert!(
+        f.signature ==
+        "fn f<T: Show>( T x, int... rest) -> Option<T> where Into<T, int> uses {read}",
+        f.signature,
+    );
+    assert!(
+        f.generics == "T: Show" && f.returns == Option::Some("Option<T>") && f.line == 12,
+        f.line.show(),
+    );
+    assert!(
+        f.params[0].doc == Option::Some("the x") && f.params[1].rest && f.params[1].ty == "int",
+    );
+    let kinds: Vec<string> = Vec::new();
+    for c in f.clauses {
+        kinds.push(c.kind);
+    }
+    assert!(kinds.join(" ") == "uses where requires ensures", kinds.join(" "));
+    assert!(f.clauses[2].text == "x > 0", f.clauses[2].text);
+}
+
+test("classes, traits and enums with their members") {
+    let list = (sample()?).decls;
+    let p = named(list, "P")?;
+    assert!(p.signature == "class P<T>" && p.invariants.join(";") == "x >= 0", p.signature);
+    assert!(p.derives.join(" ") == "Show Eq", p.derives.join(" "));
+    assert!(p.members[0].signature == "pub x: int" && p.members[0].public && !p.members[1].public);
+    let impls: Vec<Decl> = Vec::new();
+    for d in list {
+        if d.kind == "impl" {
+            impls.push(d);
+        }
+    }
+    let first = impls[0].members[0];
+    assert!(first.kind == "static method" && first.public, first.kind);
+    assert!(first.signature == "pub static fn new() -> P<T>", first.signature);
+    assert!(!impls[0].members[1].public);
+    assert!(
+        impls[1].trait_name == Option::Some("Show") && impls[1].target == "P<T>",
+        impls[1].target,
+    );
+    let t = named(list, "Tr")?;
+    assert!(t.members[0].kind == "associated type" && t.members[1].kind == "method");
+    assert!(
+        t.members[1].docs == "req" && t.members[1].signature == "fn a(T x) -> int",
+        t.members[1].signature,
+    );
+    let e = signatures((named(list, "E")?).members).join(" | ");
+    assert!(e == "A | B(int, string) | C { x: int }", e);
+    assert!((named(list, "Alias")?).value == Option::Some("Vec<T>"));
+    assert!((named(list, "m")?).kind == "macro");
+}
+
+test("a file that does not parse says why") {
+    let why = match extract("fn f() {}\nfn g( {\n", "x.coil", false) {
+        Result::Ok(_) => "it parses",
+        Result::Err(why) => why,
+    };
+    assert!(why == "expected a type, found `{`", why);
+}
+
+// ---- docs ----
+test("docs are split into summary, body and sections") {
+    let raw = "Adds two\nnumbers.\n\nMore text.\n\n```\nlet a = 1;\n\nlet b = 2;\n```\n\n# Panics\n\nNever.\n# Examples\n\n```coil\n# let z = 0;\nassert(add(1, 2) == 3);\n```";
+    let parts = split(raw);
+    assert!(parts.summary == "Adds two numbers.", parts.summary);
+    assert!(parts.body.starts_with("More text.") && parts.body.contains("let b = 2;"), parts.body);
+    let (title, text) = parts.sections[0];
+    assert!(parts.sections.len() == 2 && title == "Panics" && text == "Never.", text);
+    let found = examples(raw);
+    assert!(found.len() == 2 && found[1].code == "assert(add(1, 2) == 3);", found[1].code);
+    assert!(found[1].program.contains("let z = 0;"), found[1].program);
+}
+
+test("a heading in an example is code") {
+    let parts = split("Sum.\n\n```\n# not a heading\n```");
+    assert!(parts.sections.len() == 0 && parts.body.contains("# not a heading"), parts.body);
+}
+
+test("an example says how it is run") {
+    for mode in ["no_run", "should_panic", "compile_fail", "ignore"] {
+        let got = examples("```" + mode + "\nlet x: int = 1;\n```")[0].mode;
+        assert!(got == mode, got);
+    }
+}
+
+test("code that names an item becomes a link") {
+    let out = link(
+        "Use `Vec` or `Vec::push`, not `x`; [`Vec`](http://e) stays.\n```\n`Vec`\n```",
+        fn (string code) => if code == "Vec" || code == "Vec::push" {
+            Option::Some("lib/" + code)
+        } else {
+            Option::None
+        },
+    );
+    assert!(
+        out.text == "Use [`Vec`](item:lib/Vec) or [`Vec::push`](item:lib/Vec::push), not `x`; [`Vec`](http://e) stays.\n```\n`Vec`\n```",
+        out.text,
+    );
+    assert!(out.ids.join(" ") == "lib/Vec lib/Vec::push", out.ids.join(" "));
+}
+
+// ---- libraries ----
+/// A library of these files, which are named from its root.
+fn library(
+    string name,
+    Vec<(string, string)> files,
+    bool all,
+    Origin origin,
+) -> Result<Built, string> {
+    let dir = "target/tests/" + name;
+    let _ = remove_dir_all(dir);
+    make_dir(dir + "/src")?;
+    for (file, text) in files {
+        write(dir + "/src/" + file, text)?;
+    }
+    return build(
+        new Spec(
+            name,
+            name,
+            origin,
+            Option::None,
+            Option::None,
+            Option::Some(dir + "/src"),
+            Vec::new(),
+            dir,
+            Option::Some("https://e/{commit}/{path}#L{line}"),
+            Option::None,
+            Vec::new(),
+            Vec::new(),
+            BuiltinsOf::Nothing,
+            all,
+            Vec::new(),
+            "",
+            "",
+            Object::new(),
+        ),
+    )?;
+}
+
+fn set_of(string name, Vec<(string, string)> files) -> Result<DocSet, string> {
+    return assemble([library(name, files, false, Origin::Project)?]);
+}
+
+/// What the docs of an item link to.
+fn mentions(DocSet set, string id) -> Result<string, string> {
+    return (item(set, id)?).docs.mentions.join(" ");
+}
+
+/// The names of the items of every module, `module: A B`.
+fn outline(DocSet set) -> string {
+    let out: Vec<string> = Vec::new();
+    for l in set.libraries {
+        for m in l.modules {
+            let names: Vec<string> = [m.path + ":"];
+            for it in m.items {
+                names.push(it.name);
+            }
+            out.push(names.join(" "));
+        }
+    }
+    return out.join("; ");
+}
+
+fn item(DocSet set, string id) -> Result<Entry, string> {
+    for l in set.libraries {
+        for m in l.modules {
+            for it in m.items {
+                if it.id == id {
+                    return it;
+                }
+                for x in it.members {
+                    if x.id == id {
+                        return x;
+                    }
+                }
+            }
+        }
+    }
+    raise id + " is not there";
+}
+
+test("what is documented, and what its signatures name") {
+    let set = set_of(
+        "api",
+        [
+            (
+                "a/b.coil",
+                "/// Doc.\nfn f(Named n) {}\nclass Named { pub x: Deep }\nclass Deep {}\nclass Alone {}\nfn g() {}\n/// No.\nfn __h() {}\n/// Hidden.\n#[doc(hidden)]\nfn i() {}\n",
+            ),
+        ],
+    )?;
+    assert!(outline(set) == "a::b: f Named Deep; a:", outline(set));
+}
+
+test("everything with all") {
+    let files: Vec<(string, string)> = [
+        ("a.coil", "fn f() {}\nclass C {}\n#[doc(hidden)]\nfn g() {}\nfn __h() {}\n"),
+    ];
+    let set = assemble([library("all", files, true, Origin::Project)?]);
+    assert!(outline(set) == "a: C f", outline(set));
+}
+
+test("internal comments hide items of packages alone") {
+    let files: Vec<(string, string)> = [
+        ("a.coil", "// Internal: no.\nfn f() {}\n// Yes.\nfn g() {}\n"),
+    ];
+    let set = assemble([library("internal", files, true, Origin::Package)?]);
+    assert!(outline(set) == "a: g", outline(set));
+    set = assemble([library("internal2", files, true, Origin::Project)?]);
+    assert!(outline(set) == "a: f g", outline(set));
+}
+
+test("impl blocks join their types, also from another module") {
+    let set = set_of(
+        "impls",
+        [
+            (
+                "a.coil",
+                "/// Tr.\ntrait Tr {}\n/// T.\n#[derive(Eq)]\nclass T {}\nimpl T {\n    /// one\n    pub fn one() {}\n    fn two() {}\n}\n",
+            ),
+            ("b.coil", "impl T {\n    /// three\n    pub fn three() {}\n}\nimpl Tr for T {}\n"),
+        ],
+    )?;
+    let t = item(set, "impls/a::T")?;
+    let names: Vec<string> = Vec::new();
+    for m in t.members {
+        names.push(m.name);
+    }
+    assert!(names.join(" ") == "one three", names.join(" "));
+    assert!(t.trait_impls.len() == 2 && t.trait_impls[0].name == "Tr" && t.trait_impls[1].derived);
+    assert!(t.trait_impls[0].id == Option::Some("impls/a::Tr"));
+    assert!((item(set, "impls/a::Tr")?).implementors[0].id == Option::Some("impls/a::T"));
+}
+
+test("one name declared twice is one item") {
+    let set = set_of(
+        "overloads",
+        [
+            (
+                "a.coil",
+                "/// One.\nmacro m(Expr a) -> Code { return a; }\n/// Two.\nmacro m(Expr a, Expr b) -> Code { return a; }\n",
+            ),
+        ],
+    )?;
+    let m = item(set, "overloads/a::m")?;
+    assert!(m.overloads.len() == 1 && m.docs.raw == "One." && m.overloads[0].docs.raw == "Two.");
+}
+
+test("pages, anchors, imports and sources") {
+    let set = set_of(
+        "pages",
+        [
+            (
+                "io/fs.coil",
+                "/// F.\nclass File {\n    /// n\n    pub name: string,\n}\nimpl File {\n    /// r\n    pub fn read() {}\n}\n/// f\nfn file() {}\n",
+            ),
+        ],
+    )?;
+    let file = item(set, "pages/io::fs::File")?;
+    assert!(
+        file.page == "io/fs/File" && file.import_line == Option::Some("use io::fs::{File};"),
+        file.page,
+    );
+    assert!(
+        file.source.url == Option::Some("https://e/main/src/io/fs.coil#L2"),
+        file.source.url ?? "none",
+    );
+    // Where file names have no case, it would be the page of `File`.
+    assert!((item(set, "pages/io::fs::file")?).page == "io/fs/fn.file");
+    assert!((item(set, "pages/io::fs::File::read")?).page == "io/fs/File/read");
+    let field = item(set, "pages/io::fs::File::name")?;
+    assert!(field.page == "io/fs/File" && field.anchor == Option::Some("field-name"));
+}
+
+test("names in docs mean what they mean in the module") {
+    let set = set_of(
+        "names",
+        [
+            (
+                "a.coil",
+                "/// See `T::go`, `go`, `f`, `b::g`, `g`, `n` and `T`.\nfn f(int n) {}\n/// `go` and `f()` and `Self`.\nclass T {}\nimpl T {\n    /// `go`, `T`.\n    pub fn go() {}\n}\n/// n\nfn n() {}\n",
+            ),
+            ("b.coil", "/// `a::T.go`\nfn g() {}\n"),
+        ],
+    )?;
+    assert!(
+        mentions(set, "names/a::f")? == "names/a::T::go names/b::g names/a::T",
+        mentions(set, "names/a::f")?,
+    );
+    assert!(
+        mentions(set, "names/a::T")? == "names/a::T::go names/a::f",
+        mentions(set, "names/a::T")?,
+    );
+    assert!(mentions(set, "names/a::T::go")? == "names/a::T", mentions(set, "names/a::T::go")?);
+    assert!(mentions(set, "names/b::g")? == "names/a::T::go", mentions(set, "names/b::g")?);
+}
+
+test("check finds paths that name nothing and files that do not parse") {
+    let built = library(
+        "check",
+        [
+            (
+                "a.coil",
+                "/// `b::c`, `a::g`, `x`, `[`, `a::g()`.\n///\n/// ```\n/// `q::r`\n/// ```\nfn f() {}\n/// g\nfn g() {}\n",
+            ),
+            ("z.coil", "fn ("),
+        ],
+        false,
+        Origin::Project,
+    )?;
+    let found = problems([built], assemble([built]));
+    assert!(
+        found.len() == 2 && found[0].starts_with("src/z.coil: does not parse: "),
+        found.join("\n"),
+    );
+    assert!(
+        found[1] == "src/a.coil:6: `b::c` in the docs of `f` names nothing documented",
+        found[1],
+    );
+}
+
+fn ids(DocSet set, string name) -> string {
+    let out: Vec<string> = Vec::new();
+    for h in find(set, name) {
+        out.push(h.id);
+    }
+    return out.join(" ");
+}
+
+fn labels(DocSet set, string words) -> string {
+    let out: Vec<string> = Vec::new();
+    for h in search(set, words, 9) {
+        out.push(h.label);
+    }
+    return out.join(" ");
+}
+
+test("find and search") {
+    let set = set_of(
+        "find",
+        [
+            (
+                "a.coil",
+                "/// Splits a text.\nfn split() {}\n/// T.\nclass T {}\nimpl T {\n    /// Reads.\n    pub fn read() {}\n}\n",
+            ),
+            ("b.coil", "/// Reads all.\nfn read() {}\n/// Text with split parts.\nfn other() {}\n"),
+        ],
+    )?;
+    assert!(
+        ids(set, "a::split") == "find/a::split" && ids(set, "split()") == "find/a::split",
+        ids(set, "split()"),
+    );
+    assert!(ids(set, "T.read") == "find/a::T::read", ids(set, "T.read"));
+    assert!(ids(set, "read") == "find/b::read", ids(set, "read"));
+    assert!(ids(set, "nothing") == "", ids(set, "nothing"));
+    assert!(labels(set, "split") == "a::split b::other", labels(set, "split"));
+    assert!(labels(set, "TEXT parts") == "b::other", labels(set, "TEXT parts"));
+}
