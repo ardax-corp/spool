@@ -13,7 +13,7 @@ use conv::{parse_int};
 use task::{scope, Scope};
 use http::conn::{HttpConn, read_http_head, close_conn};
 use fetch::{Fetch, download_with, fetch_text_with};
-use sha256::{sha256_hex};
+use hash::{Sha256};
 use util::{path_exists};
 
 fn payload(int n) -> Vec<byte> {
@@ -150,7 +150,7 @@ fn tmp(string name) -> string {
 test("one stream, sha256 while it arrives") {
     let data = payload(5000);
     let dest = tmp("one");
-    let r = run(data, 1, 200, false, opts(4), dest, sha256_hex(data));
+    let r = run(data, 1, 200, false, opts(4), dest, Sha256::of(data).hex());
     assert!(r.is_ok(), format("%v", r));
     assert!(read_bytes(dest).unwrap_or(Vec::new()) == data, "content");
     assert!(path_exists(dest + ".part") == false, "no .part left");
@@ -163,7 +163,7 @@ test("parallel byte ranges join in order") {
     // The first GET, then one connection per range.
     let r = run(data, 5, 200, true, opts(4), dest, "");
     assert!(r.is_ok(), format("%v", r));
-    assert!(r.unwrap_or("") == sha256_hex(data), "sha of the joined file");
+    assert!(r.unwrap_or("") == Sha256::of(data).hex(), "sha of the joined file");
     assert!(read_bytes(dest).unwrap_or(Vec::new()) == data, "content");
     assert!(path_exists(dest + ".part.0") == false, "parts removed");
     let _ = remove_file(dest);
@@ -173,7 +173,7 @@ test("a dropped transfer is retried") {
     let data = payload(5000);
     let dest = tmp("retry_one");
     // The first connection is cut short; the second serves it whole.
-    let r = run_drop(data, 2, 200, false, 0, opts(1), dest, sha256_hex(data));
+    let r = run_drop(data, 2, 200, false, 0, opts(1), dest, Sha256::of(data).hex());
     assert!(r.is_ok(), format("%v", r));
     assert!(read_bytes(dest).unwrap_or(Vec::new()) == data, "content");
     let _ = remove_file(dest);
@@ -185,7 +185,7 @@ test("a dropped byte range is fetched again") {
     // The first GET, four ranges (one cut short), and that range again.
     let r = run_drop(data, 6, 200, true, 2, opts(4), dest, "");
     assert!(r.is_ok(), format("%v", r));
-    assert!(r.unwrap_or("") == sha256_hex(data), "sha of the joined file");
+    assert!(r.unwrap_or("") == Sha256::of(data).hex(), "sha of the joined file");
     assert!(read_bytes(dest).unwrap_or(Vec::new()) == data, "content");
     let _ = remove_file(dest);
 }
@@ -193,7 +193,7 @@ test("a dropped byte range is fetched again") {
 test("checksum mismatch leaves nothing behind") {
     let data = payload(300);
     let dest = tmp("mismatch");
-    let r = run(data, 1, 200, false, opts(1), dest, sha256_hex(to_bytes("other")));
+    let r = run(data, 1, 200, false, opts(1), dest, Sha256::of(to_bytes("other")).hex());
     assert!(r.is_err(), "must fail");
     assert!(path_exists(dest) == false, "no file");
     assert!(path_exists(dest + ".part") == false, "no .part");
