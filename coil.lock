@@ -24,16 +24,16 @@ content_hash = '21b255ad5e1e2e3885de8ff4adbee36a7666f0c5'
 name = 'gzip'
 git = 'https://github.com/ardax-corp/coil-gzip.git'
 tag = ''
-ref = '98d8961df5f54775f4b3a48bda594d9cf5616b60'
-rev = '98d8961df5f54775f4b3a48bda594d9cf5616b60'
+ref = '55998e7411b53fdac61d6b9f316fb3cdb6cafc04'
+rev = '55998e7411b53fdac61d6b9f316fb3cdb6cafc04'
 content_hash = '3d8711bbe7bea6e4d608fabd8d95b33315327279'
 
 [[package]]
 name = 'http'
 git = 'https://github.com/ardax-corp/coil-http.git'
 tag = ''
-ref = '3585ee42d302003e97f1b8a2ccd6d946ac4b6ec0'
-rev = '3585ee42d302003e97f1b8a2ccd6d946ac4b6ec0'
+ref = '2dbb84c2dfe010fe2fa88042353e2fdae135254a'
+rev = '2dbb84c2dfe010fe2fa88042353e2fdae135254a'
 content_hash = '7de8d7365ef673ed110870b92cb25110bdc537c5'
 
 [[package]]
@@ -48,8 +48,8 @@ content_hash = 'fdda2438c4468b42bd4668357581e441295b9d8a'
 name = 'stdlib'
 git = 'https://github.com/ardax-corp/coil-stdlib.git'
 tag = ''
-ref = '1f162f6160a5a65a4ea7b8de97ea32c4d7bb9ab9'
-rev = '1f162f6160a5a65a4ea7b8de97ea32c4d7bb9ab9'
+ref = '579b776f5235e8fbca1209112ec25abc2758083b'
+rev = '579b776f5235e8fbca1209112ec25abc2758083b'
 content_hash = '6bb3f66a7c70b87cdfb34b3b74c41ff97c309f37'
 
 [[package]]

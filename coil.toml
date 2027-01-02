@@ -23,7 +23,7 @@ exec = true
 
 [dependencies]
 # There is no global stdlib: spool builds against this pin (bootstrap.sh too).
-stdlib = { git = "https://github.com/ardax-corp/coil-stdlib.git", rev = "1f162f6160a5a65a4ea7b8de97ea32c4d7bb9ab9" }
+stdlib = { git = "https://github.com/ardax-corp/coil-stdlib.git", rev = "579b776f5235e8fbca1209112ec25abc2758083b" }
 # coil-toml has no release tags yet; pin a commit that builds without prelude::math floats (coil-toml#13).
 toml = { git = "https://github.com/ardax-corp/coil-toml.git", rev = "ab540479e25b092e5b90ae66a174946e6c7836c4" }
 # Read API (get/at/as_*) for coil test/mutate --json events: ardax-corp/coil-json#10.
@@ -33,11 +33,11 @@ cli = { git = "https://github.com/ardax-corp/coil-cli.git", rev = "b1f3e28841c06
 # Panels for `spool doctor` (render_inline: ardax-corp/coil-tui#21).
 tui = { git = "https://github.com/ardax-corp/coil-tui.git", rev = "f56a1ab057717d0abac9c125e296911dc2ac61f2" }
 # Downloads without curl: proxies, redirects, streamed bodies (coil-http#53).
-http = { git = "https://github.com/ardax-corp/coil-http.git", rev = "3585ee42d302003e97f1b8a2ccd6d946ac4b6ec0" }
+http = { git = "https://github.com/ardax-corp/coil-http.git", rev = "2dbb84c2dfe010fe2fa88042353e2fdae135254a" }
 # https for coil-http; libtls.a is linked into spool (coil-tls#33, #34).
 tls = { git = "https://github.com/ardax-corp/coil-tls.git", rev = "ed7b96c76730b504c04588e77ab0d32670345359", trusted = true }
 # Unpacking coil and spool release archives without tar (coil-deflate#9, coil-gzip#10).
-gzip = { git = "https://github.com/ardax-corp/coil-gzip.git", rev = "98d8961df5f54775f4b3a48bda594d9cf5616b60" }
+gzip = { git = "https://github.com/ardax-corp/coil-gzip.git", rev = "55998e7411b53fdac61d6b9f316fb3cdb6cafc04" }
 deflate = { git = "https://github.com/ardax-corp/coil-deflate.git", rev = "af98427aa6044ce39666ced7f53d627838b6772b" }
 
 [ffi]
