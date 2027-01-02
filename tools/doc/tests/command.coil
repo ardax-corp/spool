@@ -1,0 +1,400 @@
+// What `coil-doc` does with its arguments, configuration files and themes.
+use collections::vec::VecEq;
+use command::{is_output, key_of, read_dep, run};
+use config::Config;
+use files::{join_path, make_dir, name_of, parent_of, path_from, read, stem_of, write};
+use io::fs::exists;
+use io::fs::remove_dir_all;
+use io::capture_begin;
+use io::capture_end;
+use pages::relative;
+use reference::model::SCHEMA;
+use tests::assert;
+use text::{Joined, Searchable};
+use texts::split_words;
+
+const SHAPES = "//! Shapes and their areas.
+
+/// A point. See `area` and `Shape::Circle`.
+class Point {
+    /// Across.
+    pub x: float,
+}
+
+impl Point {
+    /// The origin.
+    pub static fn origin() -> Point {
+        return new Point(0.0);
+    }
+}
+
+/// A shape.
+enum Shape {
+    /// Round.
+    Circle(float),
+}
+
+/// The area of `s`.
+///
+/// # Examples
+///
+/// ```
+/// # use geo::shapes::{area, Shape};
+/// let a = area(Shape::Circle(1.0));
+/// ```
+fn area(Shape s) -> float {
+    return 0.0;
+}
+
+fn helper() {}
+";
+
+/// What one run of the command did.
+class Done {
+    pub code: int,
+    pub out: string,
+    pub err: string,
+}
+
+fn coil_doc(Vec<string> words) -> Done {
+    capture_begin();
+    let code = run(words);
+    let (out, err) = capture_end();
+    return new Done(code, out, err);
+}
+
+/// An empty directory of its own for a case.
+fn scratch(string name) -> Result<string, string> {
+    let dir = "target/tests/" + name;
+    let _ = remove_dir_all(dir);
+    make_dir(dir)?;
+    return dir;
+}
+
+/// One with `src/geo/shapes.coil`.
+fn project(string name) -> Result<string, string> {
+    let dir = scratch(name)?;
+    write(dir + "/src/geo/shapes.coil", SHAPES)?;
+    return dir;
+}
+
+/// Writes the docs of `dir/src` to `dir/out`, which has to work.
+fn write_docs(string dir, Vec<string> more) -> Result<unit, string> {
+    let words: Vec<string> = [dir + "/src", "-o", dir + "/out", "--name", "Geo"];
+    for w in more {
+        words.push(w);
+    }
+    let done = coil_doc(words);
+    assert!(done.code == 0, done.err);
+}
+
+/// The file at `path` has each of the texts.
+fn holds(string path, Vec<string> texts) -> Result<unit, string> {
+    let all = read(path)?;
+    for t in texts {
+        assert!(all.contains(t), "`" + t + "` is not in " + path + ":\n" + all);
+    }
+}
+
+// ---- pages ----
+test("markdown pages with links between them") {
+    let dir = project("markdown")?;
+    write_docs(
+        dir,
+        ["-f", "markdown", "--source-url", "https://e/{commit}/{path}#L{line}", "--commit", "abc"],
+    )?;
+    holds(
+        dir + "/out/geo/shapes/Point.md",
+        [
+            "[`area`](area.md)",
+            "[`Shape::Circle`](Shape.md#variant-circle)",
+            "| [`origin`](Point/origin.md) | The origin. |",
+            "[Source](https://e/abc/src/geo/shapes.coil#L4)",
+        ],
+    )?;
+    holds(dir + "/out/geo/shapes/index.md", ["Shapes and their areas."])?;
+    assert!(!(read(dir + "/out/geo/shapes/index.md")?).contains("helper"));
+    // The hidden lines of an example are shown, so it runs as it stands.
+    holds(dir + "/out/geo/shapes/area.md", ["use geo::shapes::{area, Shape};"])?;
+    holds(dir + "/out/geo/index.md", ["[`geo::shapes`](shapes/index.md)"])?;
+}
+
+test("html pages with search, styles and own templates") {
+    let dir = project("html")?;
+    write(dir + "/templates/index.j2", "custom {{ title }} {{ vars.accent }}")?;
+    write(dir + "/more.css", "p {}")?;
+    write_docs(
+        dir,
+        [
+            "--templates",
+            dir + "/templates",
+            "--var",
+            "accent=red",
+            "--title",
+            "<T>",
+            "--css",
+            dir + "/more.css",
+        ],
+    )?;
+    let index = read(dir + "/out/index.html")?;
+    assert!(index == "custom &lt;T&gt; red", index);
+    holds(
+        dir + "/out/geo/shapes/Point.html",
+        [
+            "<a href=\"area.html\"><code>area</code></a>",
+            "--accent: red;",
+            "href=\"..&#x2f;..&#x2f;static&#x2f;extra&#x2f;more.css\"",
+        ],
+    )?;
+    holds(dir + "/out/static/search-index.js", ["window.COIL_DOC_INDEX = [", "geo::shapes::Point"])?;
+    holds(dir + "/out/static/extra/more.css", ["p {}"])?;
+    assert!(exists(dir + "/out/static/coil-doc.css").unwrap_or(false));
+}
+
+test("man pages") {
+    let dir = project("man")?;
+    write_docs(dir, ["--format=man", "-q"])?;
+    holds(dir + "/out/man3/geo::shapes::area.3coil", [".TH", ".EX", "The area of"])?;
+}
+
+test("a theme that extends another, with links from a base") {
+    let dir = project("absolute")?;
+    write(
+        dir + "/theme/theme.toml",
+        "extends = \"markdown\"\nlinks = \"absolute\"\n\n[[extra]]\ntemplate = \"all.j2\"\noutput = \"all.txt\"\n",
+    )?;
+    write(dir + "/theme/all.j2", "{% for l in docset.libraries %}{{ l.name }}{% endfor %}")?;
+    write(
+        dir + "/coil-doc.toml",
+        "[output]\ndir = \"out\"\ntheme = \"theme\"\n\n[[library]]\nkey = \"geo\"\nname = \"Geo\"\nroot = \"src\"\nbase_url = \"/api\"\n",
+    )?;
+    let done = coil_doc(["--config", dir + "/coil-doc.toml"]);
+    assert!(
+        done.code == 0 && done.out == "wrote 7 page(s) to " + dir + "/out\n",
+        done.out + done.err,
+    );
+    holds(
+        dir + "/out/geo/shapes/Point.md",
+        ["[`area`](/api/geo/shapes/area)", "In [`geo::shapes`](/api/geo/shapes)."],
+    )?;
+    holds(dir + "/out/all.txt", ["Geo"])?;
+}
+
+test("the model as JSON") {
+    let dir = project("json")?;
+    let done = coil_doc([dir + "/src", "--format", "json", "-o", "-", "--name", "Geo"]);
+    assert!(
+        done.out.starts_with("{\n  \"schema_version\": " + SCHEMA.show() + ",\n"),
+        done.out + done.err,
+    );
+    assert!(done.out.contains("\"id\": \"geo/geo::shapes::area\""), done.out);
+}
+
+test("a mistake in a template names the page, the file and the line") {
+    let dir = project("mistake")?;
+    write(dir + "/templates/module.j2", "\n{{ nope() }}")?;
+    let done = coil_doc([dir + "/src", "-o", dir + "/out", "--templates", dir + "/templates"]);
+    assert!(done.code == 1 && done.err.contains("geo/shapes/index.html: "), done.err);
+    assert!(done.err.contains("nope is unknown (in module.j2:2)"), done.err);
+}
+
+test("relative links") {
+    for (from, to, want) in [
+        ("a/b/c.md", "a/d.md", "../d.md"),
+        ("index.md", "a/b.md", "a/b.md"),
+        ("a/b.md", "a/b/c.md", "b/c.md"),
+        ("a/x/y.md", "b/z.md", "../../b/z.md"),
+    ] {
+        assert!(relative(from, to) == want, relative(from, to));
+    }
+}
+
+// ---- libraries ----
+test("a dependency under a prefix is linked through the prefix alone") {
+    let dir = scratch("prefix")?;
+    write(dir + "/shapes/point.coil", "/// The area.\nfn area() -> int {\n    return 4;\n}\n")?;
+    write(
+        dir + "/app/main.coil",
+        "/// Prefixed `sh::point::area`.\nfn a() {}\n\n/// Plain `point::area`.\nfn b() {}\n",
+    )?;
+    let words: Vec<string> = ["--name", "app", "-f", "json", "-o", "-", dir + "/app"];
+    words.push("--root");
+    words.push("shapes=" + dir + "/shapes");
+    let plain = coil_doc(words);
+    assert!(
+        plain.out.contains("Plain [`point::area`](item:shapes/point::area)"),
+        plain.out + plain.err,
+    );
+    assert!(plain.out.contains("Prefixed `sh::point::area`"), plain.out);
+    words.push("--dep");
+    words.push("shapes:sh");
+    let done = coil_doc(words);
+    assert!(
+        done.out.contains("Prefixed [`sh::point::area`](item:shapes/point::area)"),
+        done.out + done.err,
+    );
+    assert!(done.out.contains("Plain `point::area`"), done.out);
+}
+
+test("what --dep may say") {
+    let d = read_dep("stdlib:std")?;
+    assert!(d.from == "" && d.name == "stdlib" && d.prefix == "std", d.name);
+    d = read_dep("json/stdlib:s")?;
+    assert!(d.from == "json" && d.name == "stdlib" && d.prefix == "s", d.from);
+    for bad in ["stdlib", "stdlib:a::b", ":a", "stdlib:", "stdlib:1a"] {
+        assert!(read_dep(bad).is_err(), bad);
+    }
+}
+
+test("the key of a name") {
+    assert!(key_of("Coil JSON") == "coil-json", key_of("Coil JSON"));
+    assert!(key_of("--") == "lib", key_of("--"));
+    assert!(key_of("ä b") == "b", key_of("ä b"));
+}
+
+// ---- the command line ----
+test("check fails when something is wrong") {
+    let dir = project("checked")?;
+    let good = coil_doc(["--check", dir + "/src"]);
+    assert!(good.code == 0 && good.err == "coil doc: 0 problem(s)\n", good.err);
+    write(dir + "/src/bad.coil", "/// `a::b`\nfn f() {}\n")?;
+    let done = coil_doc(["--check", "-q", dir + "/src"]);
+    assert!(
+        done.code == 1 &&
+        done.err == "src/bad.coil:2: `a::b` in the docs of `f` names nothing documented\n",
+        done.err,
+    );
+}
+
+test("a file that does not parse is left out") {
+    let dir = project("unparsed")?;
+    write(dir + "/src/bad.coil", "fn (")?;
+    let done = coil_doc([dir + "/src", "-o", dir + "/out"]);
+    assert!(
+        done.code == 0 && done.err.starts_with("warning: src/bad.coil does not parse, skipped: "),
+        done.err,
+    );
+}
+
+test("clean empties the output") {
+    let dir = project("clean")?;
+    write(dir + "/out/old.html", "")?;
+    write_docs(dir, ["--clean"])?;
+    assert!(!exists(dir + "/out/old.html").unwrap_or(true));
+    assert!(exists(dir + "/out/index.html").unwrap_or(false));
+}
+
+test("what is no output directory") {
+    let here = "/home/me/project";
+    assert!(is_output("/home/me/project/target/doc", here, "/home/me"));
+    assert!(is_output("/tmp/doc", here, "/home/me"));
+    assert!(is_output("/home/me/project2", here, "/home/me"));
+    for bad in ["/", "", "/home/me/project", "/home/me", "/home", "doc"] {
+        assert!(!is_output(bad, here, "/home/me"), bad);
+    }
+    assert!(!is_output("C:\\", "D:\\p", "C:\\Users\\me"));
+    assert!(!is_output("C:\\Users", "D:\\p", "C:\\Users\\me"));
+    assert!(is_output("D:\\p\\out", "D:\\p", "C:\\Users\\me"));
+}
+
+test("show and search") {
+    let root = "--root=" + project("show")? + "/src";
+    let done = coil_doc(["show", "Point::origin", root, "--no-builtins"]);
+    assert!(done.code == 0 && done.out.contains("The origin."), done.out + done.err);
+    let colours = coil_doc(["show", "area", root, "--no-builtins", "--color", "always"]);
+    assert!(colours.out.contains("\x1b["), colours.out);
+    let md = coil_doc(["show", "area", root, "--no-builtins", "--markdown"]);
+    assert!(md.out.contains("```coil\nuse geo::shapes::{area, Shape};"), md.out);
+    let near = coil_doc(["show", "are", root, "--no-builtins"]);
+    assert!(near.code == 1, near.out);
+    assert!(near.err.contains("nothing named `are`; did you mean:\n  geo::shapes::area"), near.err);
+    let hits = coil_doc(["search", "point", root, "--no-builtins", "--limit", "1"]);
+    assert!(hits.out == "geo::shapes::Point  class          A point.\n", hits.out);
+    assert!(coil_doc(["search", "zzz", root, "--no-builtins"]).code == 1);
+}
+
+test("themes are listed and copied") {
+    let dir = scratch("themes")?;
+    let list = coil_doc(["theme"]);
+    assert!(list.out.contains("default    ") && list.out.contains("man        "), list.out);
+    let done = coil_doc(["theme", "default", dir + "/mine"]);
+    assert!(done.code == 0 && exists(dir + "/mine/static/coil-doc.css").unwrap_or(false), done.err);
+    let again = coil_doc(["theme", "default", dir + "/mine"]);
+    assert!(again.code == 1 && again.err.contains("exists; not overwriting"), again.err);
+}
+
+test("help, version and completions") {
+    let help = coil_doc(["--help"]);
+    assert!(help.code == 0 && help.out.contains("  -o, --out <DIR>"), help.out);
+    assert!(coil_doc(["show", "-h"]).out.contains("Usage: coil-doc show [OPTIONS] <NAME>"));
+    assert!(coil_doc(["-V"]).out.starts_with("coil-doc "));
+    let spec = coil_doc(["--completion-spec"]).out;
+    assert!(spec.contains("\nflag\t\tformat\tf\tFORMAT\tvalues:html,markdown,man,json\t"), spec);
+    assert!(spec.contains("\narg\tshow\tNAME\t\t0\t"), spec);
+}
+
+test("arguments that are wrong") {
+    for (words, want) in [
+        ("--nope", "unexpected argument `--nope`"),
+        ("--out", "`--out <DIR>` needs a value"),
+        ("--out --clean", "`--out <DIR>` needs a value"),
+        ("-o a -o b", "`--out <DIR>` is given more than once"),
+        ("-f text", "`text` is no value of `--format <FORMAT>`"),
+        ("--quiet=1", "`--quiet` takes no value"),
+        ("show", "`<NAME>` is missing"),
+        ("show a b", "unexpected argument `b`"),
+    ] {
+        let done = coil_doc(split_words(words));
+        assert!(done.code == 2 && done.err.starts_with("coil doc: " + want), done.err);
+    }
+}
+
+// ---- configuration ----
+test("a configuration file") {
+    let dir = scratch("config")?;
+    write(
+        dir + "/c.toml",
+        "[output]\ndir = \"/abs\"\ntheme = \"man\"\ncss = [\"a.css\"]\n" +
+        "[theme.vars]\nz = 1\na = [true, 2.5]\n" +
+        "[[library]]\nkey = \"k\"\norigin = \"package\"\nroot = \"src\"\n" +
+        "prefixes = { b = \"x\", a = \"y\" }\nbuiltins = true\n",
+    )?;
+    let c = Config::load(dir + "/c.toml")?;
+    assert!(c.dir == Option::Some("/abs") && c.theme == Option::Some("man"), c.theme ?? "none");
+    assert!(c.css[0] == dir + "/a.css", c.css[0]);
+    assert!(c.vars.name_at(0) == "a", c.vars.name_at(0));
+    assert!(c.vars.value_at(0).debug() == "[True, 2.5]", c.vars.value_at(0).debug());
+    let l = c.libraries[0];
+    assert!(l.name == "k" && l.root == Option::Some(dir + "/src"), l.name);
+    let (prefix, key) = l.prefixes[0];
+    assert!(prefix == "a" && key == "y" && l.prefixes.len() == 2, prefix);
+}
+
+test("a configuration with a mistake") {
+    let path = scratch("config_mistakes")? + "/c.toml";
+    for (text, want) in [
+        ("[output]\nnope = 1\n", ": [output]: unknown key `nope` (known: "),
+        ("[output]\nclean = \"yes\"\n", ": [output]: `clean` is not true or false"),
+        ("[[library]]\nname = \"x\"\n", ": [library] needs a `key`"),
+        ("[[library]]\nkey = \"x\"\norigin = \"y\"\n", "library `x`: unknown origin `y`"),
+        ("x = \n", "c.toml: "),
+    ] {
+        write(path, text)?;
+        let why = match Config::load(path) {
+            Result::Ok(_) => "nothing",
+            Result::Err(e) => e,
+        };
+        assert!(why.contains(want), text + " gives " + why);
+    }
+}
+
+// ---- files ----
+test("parts of paths") {
+    assert!(name_of("a/b.c") == "b.c" && name_of("a\\b") == "b" && stem_of("x/a.b.coil") == "a.b");
+    assert!(parent_of("a/b") == "a" && parent_of("/a") == "/" && parent_of("a") == "");
+    assert!(
+        join_path("a/", "b") == "a/b" && join_path("", "b") == "b" && join_path("a", "b") == "a/b",
+    );
+    assert!(join_path("a", "/b") == "/b" && join_path("a", "C:/b") == "C:/b");
+    assert!(path_from("a/b", "a/b/c\\d") == "c/d" && path_from("a/b", "a/bc") == "a/bc");
+}
