@@ -1,0 +1,190 @@
+// What `coil-fmt` does with its arguments and with files.
+use formatter::command::{format_stdin, read_options, run};
+use io::file::read_text;
+use io::file::write_text;
+use io::fs::create_dir_all;
+use io::fs::exists;
+use io::fs::remove_dir_all;
+use io::capture_begin;
+use io::capture_end;
+use string::format;
+use tests::assert;
+use text::Searchable;
+
+const MESSY: string = "fn  main ( ) { return  ; }\n";
+
+const CLEAN: string = "fn main() {\n    return;\n}\n";
+
+const BROKEN: string = "pub const X = 1;\n\nfn main() {}\n";
+
+/// What one run of the command did.
+class Done {
+    pub code: int,
+    pub out: string,
+    pub err: string,
+}
+
+fn coil_fmt(Vec<string> args) -> Done {
+    capture_begin();
+    let code = run(args).unwrap_or(-1);
+    let (out, err) = capture_end();
+    return new Done(code, out, err);
+}
+
+/// An empty directory of its own for a case.
+fn scratch(string name) -> Result<string, string> {
+    let dir = "target/tests/" + name;
+    let _ = remove_dir_all(dir);
+    if create_dir_all(dir).is_err() {
+        raise "cannot make " + dir;
+    }
+    return dir;
+}
+
+test("a file is formatted in place") {
+    let path = scratch("in_place")? + "/a.coil";
+    write_text(path, MESSY)?;
+    let done = coil_fmt([path]);
+    assert!(done.code == 0 && done.err == "formatted " + path + "\n", done.err);
+    assert!(read_text(path)? == CLEAN);
+    let again = coil_fmt([path]);
+    assert!(again.code == 0 && again.err == "", again.err);
+}
+
+test("check names what would change and writes nothing") {
+    let path = scratch("check")? + "/a.coil";
+    write_text(path, MESSY)?;
+    let done = coil_fmt(["--check", path]);
+    assert!(done.code == 1 && done.err.contains("would reformat " + path), done.err);
+    assert!(done.err.contains("1 file(s) would be reformatted"), done.err);
+    assert!(read_text(path)? == MESSY);
+    write_text(path, CLEAN)?;
+    assert!(coil_fmt(["--check", path]).code == 0);
+}
+
+test("a directory is walked, except for compile_fail") {
+    let dir = scratch("walk")?;
+    create_dir_all(dir + "/deep/er")?;
+    create_dir_all(dir + "/compile_fail")?;
+    write_text(dir + "/a.coil", MESSY)?;
+    write_text(dir + "/deep/er/b.coil", MESSY)?;
+    write_text(dir + "/deep/c.txt", MESSY)?;
+    write_text(dir + "/compile_fail/d.coil", MESSY)?;
+    create_dir_all(dir + "/.cache")?;
+    write_text(dir + "/.cache/e.coil", MESSY)?;
+    // Named twice, formatted once.
+    let done = coil_fmt([dir, dir + "/a.coil"]);
+    assert!(done.code == 0, done.err);
+    assert!(read_text(dir + "/a.coil")? == CLEAN);
+    assert!(read_text(dir + "/deep/er/b.coil")? == CLEAN);
+    assert!(read_text(dir + "/deep/c.txt")? == MESSY);
+    assert!(read_text(dir + "/compile_fail/d.coil")? == MESSY);
+    assert!(read_text(dir + "/.cache/e.coil")? == MESSY);
+    let named = coil_fmt(["--check", dir + "/compile_fail/d.coil"]);
+    assert!(named.code == 1, "a path that names one is not passed over");
+}
+
+test("a file that does not parse is left alone") {
+    let dir = scratch("broken")?;
+    let path = dir + "/a.coil";
+    write_text(path, BROKEN)?;
+    let done = coil_fmt([path]);
+    assert!(done.code == 1 && done.err.contains("`pub`"), done.err);
+    assert!(done.err.contains("coil-fmt: " + path + ": parse error"), done.err);
+    assert!(read_text(path)? == BROKEN);
+
+    assert!(coil_fmt(["--check", dir]).code == 1);
+    let skipped = coil_fmt(["--check", "--skip-unparsed", dir]);
+    assert!(skipped.code == 0 && skipped.err.contains("not checked: " + path), skipped.err);
+    write_text(dir + "/b.coil", MESSY)?;
+    let checked = coil_fmt(["--check", "--skip-unparsed", dir]);
+    assert!(checked.code == 1, "those that parse are still checked");
+}
+
+test("a legacy file moves to its new name") {
+    let dir = scratch("legacy")?;
+    write_text(dir + "/a.hy", MESSY)?;
+    write_text(dir + "/b.hy", CLEAN)?;
+    let listed = coil_fmt(["--check", dir]);
+    assert!(listed.code == 1 && listed.err.contains("would rename " + dir + "/b.hy"), listed.err);
+    assert!(coil_fmt([dir]).code == 0);
+    assert!(read_text(dir + "/a.coil")? == CLEAN && read_text(dir + "/b.coil")? == CLEAN);
+    assert!(!exists(dir + "/a.hy")? && !exists(dir + "/b.hy")?);
+
+    // Never onto another file.
+    write_text(dir + "/a.hy", MESSY)?;
+    let clash = coil_fmt([dir + "/a.hy"]);
+    assert!(clash.code == 1 && clash.err.contains("already exists"), clash.err);
+    assert!(read_text(dir + "/a.hy")? == MESSY);
+}
+
+test("fix rewrites, and lists what it would rewrite") {
+    let path = scratch("fix")? + "/a.coil";
+    let longhand = "fn sum(Vec<int> xs) -> int {
+    let n = 0;
+    let é = 1;
+    while é < 3 {
+        n = n + é;
+        #[allow(rewrites)]
+        {
+            n = n + 1;
+        }
+        é = é + 1;
+    }
+    return n;
+}
+";
+    write_text(path, longhand)?;
+    assert!(coil_fmt(["--check", path]).code == 0, "the layout is fine");
+    let listed = coil_fmt(["--fix", "--check", path]);
+    assert!(listed.code == 1 && read_text(path)? == longhand, listed.err);
+    assert!(
+        listed.err.contains(path + ":5:9: use a compound assignment (compound_assign)\n"),
+        listed.err,
+    );
+    assert!(!listed.err.contains(":8:"), "an allowed block is left alone: " + listed.err);
+    assert!(coil_fmt(["--fix", path]).code == 0);
+    let fixed = read_text(path)?;
+    assert!(fixed.contains("for é in 1..3 {"), fixed);
+    assert!(coil_fmt(["--fix", "--check", path]).code == 0, "nothing is left to rewrite");
+}
+
+test("stdin goes to stdout") {
+    for (words, source, code, out) in [
+        ("-", MESSY, 0, CLEAN),
+        ("--check -", MESSY, 1, ""),
+        ("--check -", CLEAN, 0, ""),
+        ("-", BROKEN, 1, ""),
+    ] {
+        capture_begin();
+        let got = format_stdin(source, read_options(words.split(" "))?)?;
+        let (printed, err) = capture_end();
+        assert!(got == code && printed == out, printed + err);
+        assert!((source == BROKEN) == err.contains("<stdin>"), err);
+    }
+}
+
+test("arguments that make no sense") {
+    for (words, why) in [
+        ("", "path not found"),
+        ("--nope a.coil", "unexpected argument `--nope`"),
+        ("--skip-unparsed a.coil", "needs `--check`"),
+        ("--check", "no files or directories"),
+        ("- a.coil", "stands alone"),
+        ("coil.toml", "is not a `.coil` file"),
+        ("-- --check", "path not found: --check"),
+    ] {
+        let done = coil_fmt(words.split(" "));
+        assert!(done.code == 1 && done.err.contains(why), done.err);
+    }
+    let empty = scratch("empty")?;
+    assert!(coil_fmt([empty]).err.contains("no `.coil` files found"));
+}
+
+test("help and the version of the package") {
+    assert!(coil_fmt(["--help"]).out.contains("Usage: coil-fmt"));
+    let version = coil_fmt(["--version"]).out;
+    let number = version.split(" ")[1].split("\n")[0];
+    let package = read_text("coil.toml")?;
+    assert!(package.contains(format("version = \"%s\"", number)), version);
+}

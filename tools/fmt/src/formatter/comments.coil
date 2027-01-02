@@ -1,0 +1,320 @@
+// The comments of a source and the space between its tokens, by position.
+use formatter::tree::slice;
+use syntax::ast::ExprKind;
+use syntax::ast::File;
+use syntax::ast::TypeParam;
+use syntax::parser::Parsed;
+use syntax::token::Comment;
+use syntax::token::Tok;
+use syntax::token::is_word;
+use syntax::walk::Node;
+use syntax::walk::children;
+use syntax::walk::roots;
+
+/// The comments that are not printed yet, and questions about the text
+/// between tokens.
+class Trivia {
+    source: string,
+    /// In the order of the source.
+    comments: Vec<Comment>,
+    /// The first one not printed.
+    next: int,
+}
+
+impl Trivia {
+    /// Whether a comment that starts before `pos` is not printed yet.
+    pub fn pending_before(int pos) -> bool {
+        return self.next < self.comments.len() && self.comments[self.next].start < pos;
+    }
+
+    /// Whether one that starts in `start..end` is not printed yet.
+    pub fn pending_in(int start, int end) -> bool {
+        let i = self.next;
+        while i < self.comments.len() && self.comments[i].start < end {
+            if self.comments[i].start >= start {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    /// The next comment, which the caller prints.
+    pub fn take() -> Comment {
+        let c = self.comments[self.next];
+        self.next += 1;
+        return c;
+    }
+
+    pub fn text(Comment c) -> string {
+        let end = c.end;
+        while !c.block && end > c.start && is_space(self.source[end - 1] as int) {
+            end -= 1;
+        }
+        return slice(self.source, c.start, end);
+    }
+
+    /// Whether there is a blank line in `start..end`.
+    pub fn blank_between(int start, int end) -> bool {
+        let lines = 0;
+        for i in start..end {
+            if self.source[i] as int == 10 {
+                lines += 1;
+                if lines == 2 {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Whether the next comment belongs to what ends at `end`: on the same
+    /// line, behind nothing but a separator, with nothing behind it. In
+    /// `a, /* x */ b` it belongs to `b`.
+    pub fn trails(int end) -> bool {
+        if self.next >= self.comments.len() {
+            return false;
+        }
+        let c = self.comments[self.next];
+        if c.start < end {
+            return false;
+        }
+        let i = end;
+        while i < c.start {
+            let b = self.source[i] as int;
+            if b != 32 && b != 9 && b != 44 && b != 59 {
+                return false;
+            }
+            i += 1;
+        }
+        i = c.end;
+        while i < self.source.len() && self.source[i] as int != 10 {
+            if !is_space(self.source[i] as int) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    /// Whether nothing stands before the comment on its line.
+    pub fn own_line(Comment c) -> bool {
+        let i = c.start - 1;
+        while i >= 0 && self.source[i] as int != 10 {
+            if !is_space(self.source[i] as int) {
+                return false;
+            }
+            i -= 1;
+        }
+        return true;
+    }
+
+    /// Where `bracket` stands at or after `at`, behind space, comments and
+    /// commas.
+    pub fn bracket_after(int at, string bracket) -> int {
+        let i = at;
+        while i < self.source.len() {
+            let b = self.source[i];
+            if b == bracket[0] {
+                return i;
+            }
+            if is_space(b as int) || b as int == 44 {
+                i += 1;
+                continue;
+            }
+            // Those in templates are not in the list.
+            let c = self.comment_at(i);
+            if c < 0 {
+                return i;
+            }
+            i = self.comments[c].end;
+        }
+        return i;
+    }
+
+    /// Where `bracket` stands before `at`, in front of space and comments.
+    pub fn bracket_before(int at, string bracket) -> int {
+        let i = at;
+        // The last comment that starts before `i`.
+        let c = self.comment_from(at) - 1;
+        while i > 0 {
+            if c >= 0 && self.comments[c].end == i {
+                i = self.comments[c].start;
+                c -= 1;
+                continue;
+            }
+            i -= 1;
+            if self.source[i] == bracket[0] || !is_space(self.source[i] as int) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    /// The end of the word that follows `at`.
+    pub fn word_after(int at) -> int {
+        let i = at;
+        while i < self.source.len() {
+            let c = self.comment_at(i);
+            if c >= 0 {
+                i = self.comments[c].end;
+            } else if is_space(self.source[i] as int) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        while i < self.source.len() && is_letter(self.source[i] as int) {
+            i += 1;
+        }
+        return i;
+    }
+
+    /// The end of `T: Num + Eq` or `F: * -> *`.
+    pub fn type_param_end(TypeParam p) -> int {
+        if p.bounds.len() > 0 {
+            return p.bounds[p.bounds.len() - 1].end;
+        }
+        let end = p.name.end;
+        if p.kind.is_none() {
+            return end;
+        }
+        // A kind is made of `*`, `->`, brackets and `Constraint`.
+        let i = end;
+        while i < self.source.len() {
+            let b = self.source[i] as int;
+            if b == 44 || b == 46 || (b == 62 && self.source[i - 1] as int != 45) {
+                break;
+            }
+            i += 1;
+            if !is_space(b) {
+                end = i;
+            }
+        }
+        return end;
+    }
+
+    /// Whether a record may start in `start..end`: a `{` first, or a `{}`.
+    pub fn has_record(int start, int end) -> bool {
+        let first = self.bracket_after(start, "{");
+        if self.source[first] as int == 123 {
+            return true;
+        }
+        for i in start..end {
+            if self.source[i] as int == 123 {
+                let close = self.bracket_after(i + 1, "}");
+                if self.source[close] as int == 125 {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Where the first `{` after `at` is.
+    pub fn brace_after(int at) -> int {
+        let i = at;
+        while self.source[i] as int != 123 {
+            i += 1;
+        }
+        return i;
+    }
+
+    /// Whether `//` or `/*` stands in `start..end`.
+    pub fn may_comment(int start, int end) -> bool {
+        let i = start;
+        while i + 1 < end {
+            let b = self.source[i + 1] as int;
+            if self.source[i] as int == 47 && (b == 47 || b == 42) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    /// The index of the first comment that starts at or after `pos`.
+    fn comment_from(int pos) -> int {
+        let lo = 0;
+        let hi = self.comments.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.comments[mid].start < pos {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    /// The index of the comment that starts at `pos`, or -1.
+    fn comment_at(int pos) -> int {
+        if self.source[pos] as int != 47 {
+            return -1;
+        }
+        let i = self.comment_from(pos);
+        return if i < self.comments.len() && self.comments[i].start == pos {
+            i
+        } else {
+            -1
+        };
+    }
+}
+
+fn is_space(int b) -> bool {
+    return b == 32 || (b >= 9 && b <= 13);
+}
+
+fn is_letter(int b) -> bool {
+    return b >= 97 && b <= 122;
+}
+
+/// The comments of a file without those in the text of `quote` templates,
+/// which is printed as it is.
+fn without_templates(Parsed<File> parsed) -> Vec<Comment> {
+    let all = parsed.comments;
+    if all.len() == 0 || !has_template(parsed.tokens.kinds) {
+        return all;
+    }
+    let kept: Vec<Comment> = Vec::new();
+    let templates: Vec<(int, int)> = Vec::new();
+    let sink = mut templates;
+    for root in roots(parsed.tree) {
+        find_templates(root, sink);
+    }
+    for c in all {
+        let inside = false;
+        for (start, end) in templates {
+            inside = inside || (c.start >= start && c.start < end);
+        }
+        if !inside {
+            kept.push(c);
+        }
+    }
+    return kept;
+}
+
+fn has_template(Vec<Tok> kinds) -> bool {
+    let i = 0;
+    while i + 2 < kinds.len() {
+        if kinds[i] == Tok::Quote && is_word(kinds[i + 1]) && kinds[i + 2] == Tok::LBrace {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Adds the places of the templates under `n` to `found`.
+fn find_templates(Node n, Vec<(int, int)> found) {
+    if let Node::Expr(e) = n {
+        if let ExprKind::Quote(_, _) = e.kind {
+            found.push((e.start, e.end));
+            return;
+        }
+    }
+    for x in children(n) {
+        find_templates(x, found);
+    }
+}

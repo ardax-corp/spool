@@ -1,0 +1,2138 @@
+// The printer: a syntax tree back to source text in one layout.
+//
+// Comments are not in the tree. They are put back by position: one on a line
+// of its own stands before the next element of a list or block, one behind
+// code on the same line stays behind it. One blank line between elements is
+// kept. `///` lines belong to their declarations.
+//
+// What may take one line or several is first printed flat into a buffer
+// (`measuring`) and broken when that does not fit. Once something is printed
+// flat, so is all inside it, and nothing in it is measured again.
+use formatter::comments::Trivia;
+use formatter::comments::without_templates;
+use formatter::tree::Link;
+use formatter::tree::Operand;
+use formatter::tree::constructs;
+use formatter::tree::empty_tuple;
+use formatter::tree::ends_in_block;
+use formatter::tree::first_byte;
+use formatter::tree::has_newline;
+use formatter::tree::infix;
+use formatter::tree::is_atom;
+use formatter::tree::is_block_lambda;
+use formatter::tree::is_group;
+use formatter::tree::is_match;
+use formatter::tree::is_record;
+use formatter::tree::is_short;
+use formatter::tree::is_short_literal;
+use formatter::tree::operands;
+use formatter::tree::slice;
+use formatter::tree::strip;
+use formatter::tree::tightness;
+use formatter::words::attribute_text;
+use formatter::words::contract_word;
+use formatter::words::imports;
+use formatter::words::names;
+use formatter::words::pattern_text;
+use formatter::words::quote_word;
+use formatter::words::renamed_field;
+use formatter::words::takes_arrow;
+use formatter::words::type_param_text;
+use string::format;
+use syntax::ast::Adjust;
+use syntax::ast::Arg;
+use syntax::ast::Attribute;
+use syntax::ast::BinaryOp;
+use syntax::ast::Binding;
+use syntax::ast::BindingKind;
+use syntax::ast::Block;
+use syntax::ast::Capture;
+use syntax::ast::CasePayload;
+use syntax::ast::Class;
+use syntax::ast::ClassField;
+use syntax::ast::ClassKind;
+use syntax::ast::ComptimeBranch;
+use syntax::ast::Condition;
+use syntax::ast::Constraint;
+use syntax::ast::Contract;
+use syntax::ast::Enum;
+use syntax::ast::Expr;
+use syntax::ast::ExprKind;
+use syntax::ast::ExternFunction;
+use syntax::ast::ExternStruct;
+use syntax::ast::FieldInit;
+use syntax::ast::FieldModifier;
+use syntax::ast::FieldPattern;
+use syntax::ast::File;
+use syntax::ast::Function;
+use syntax::ast::Ident;
+use syntax::ast::IfExpr;
+use syntax::ast::Impl;
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::ast::Lambda;
+use syntax::ast::MacroDecl;
+use syntax::ast::MacroKind;
+use syntax::ast::Param;
+use syntax::ast::Pattern;
+use syntax::ast::PatternKind;
+use syntax::ast::QuoteKind;
+use syntax::ast::QuotePart;
+use syntax::ast::RecordField;
+use syntax::ast::Stmt;
+use syntax::ast::StmtKind;
+use syntax::ast::Type;
+use syntax::ast::TypeAlias;
+use syntax::ast::TypeKind;
+use syntax::ast::TypeParam;
+use syntax::ast::UnaryOp;
+use syntax::ast::Use;
+use syntax::ast::Variant;
+use syntax::ast::VariantPayload;
+use syntax::diagnostic::Diagnostic;
+use syntax::diagnostic::render;
+use syntax::parser::Parsed;
+use syntax::parser::parse;
+
+/// Columns a line may have.
+const MAX_WIDTH: int = 100;
+
+const INDENT: string = "    ";
+
+/// The longest name after which a call stays on the line.
+const SHORT_NAME: int = 4;
+
+/// Why a file was left as it is.
+enum Failure {
+    /// It does not parse.
+    Syntax(Vec<Diagnostic>),
+    /// The formatter would have damaged it.
+    Bug(string),
+}
+
+/// `source` in the layout of `coil fmt`.
+fn format_source(string source) -> Result<string, Failure> {
+    return format_parsed(source, parse(source));
+}
+
+/// The same for a source that is parsed already.
+fn format_parsed(string source, Parsed<File> parsed) -> Result<string, Failure> {
+    if parsed.diagnostics.len() > 0 {
+        raise Failure::Syntax(parsed.diagnostics);
+    }
+    let printer = Printer::new(source, parsed);
+    printer.file(parsed.tree);
+    let out = printer.out;
+    // Code that lost a comment or no longer parses is never handed back.
+    let again = parse(out);
+    if again.diagnostics.len() > 0 {
+        raise Failure::Bug(render(again.diagnostics, out, "the output", 0));
+    }
+    if again.comments.len() != parsed.comments.len() {
+        raise Failure::Bug(
+            format("%i comments became %i", parsed.comments.len(), again.comments.len()),
+        );
+    }
+    return out;
+}
+
+/// An element of a list between brackets.
+enum Elem {
+    Value(Expr),
+    Argument(Arg),
+    Type(Type),
+    Param(Param),
+    Init(FieldInit),
+    Field(RecordField),
+    TypeParam(TypeParam),
+    Capture(Capture),
+    Pattern(Pattern),
+    FieldPattern(FieldPattern),
+    /// The `...` of a C function, and where it is.
+    Dots(int),
+}
+
+/// What `Printer.measure` puts aside.
+class Measured {
+    pub out: string,
+    pub flat: bool,
+    pub measuring: bool,
+}
+
+class Printer {
+    source: string,
+    pub out: string,
+    indent: int,
+    /// Never break a line by width.
+    flat: bool,
+    /// Printing into a buffer to see how wide it gets: comments and blank
+    /// lines stay out.
+    measuring: bool,
+    /// Columns that the line still gets after what is printed now: the `;`.
+    trailing: int,
+    trivia: Trivia,
+    /// Where the last element printed ends in the source.
+    last_end: int,
+    /// Length of `out` just after the line that opens a list or block.
+    opened: int,
+}
+
+impl Printer {
+    pub static fn new(string source, Parsed<File> parsed) -> Printer {
+        let trivia = new Trivia(source, without_templates(parsed), 0);
+        return new Printer(source, "", 0, false, false, 0, trivia, 0, 0);
+    }
+
+    // ---------------------------------------------------------------- output
+
+    fn put(string s) {
+        self.out += s;
+    }
+
+    fn newline() {
+        self.out += "\n";
+    }
+
+    fn write_indent() {
+        let i = 0;
+        while i < self.indent {
+            self.out += INDENT;
+            i += 1;
+        }
+    }
+
+    /// A new line at the current indent.
+    fn next_line() {
+        self.newline();
+        self.write_indent();
+    }
+
+    /// A new line that starts at column `col`.
+    fn next_line_at(int col) {
+        self.newline();
+        for i in 0..col {
+            self.out += " ";
+        }
+    }
+
+    /// Opens a list or block: the next element starts a line, and the blank
+    /// lines before it go.
+    fn open() {
+        self.newline();
+        self.indent += 1;
+        self.opened = self.out.len();
+    }
+
+    fn close(string bracket) {
+        self.indent -= 1;
+        self.write_indent();
+        self.put(bracket);
+    }
+
+    /// The column of the next character.
+    fn column() -> int {
+        let n = self.out.len();
+        let i = n;
+        while i > 0 && self.out[i - 1] as int != 10 {
+            i -= 1;
+        }
+        return n - i;
+    }
+
+    /// Starts printing into an empty buffer; `measured` takes its text.
+    fn measure() -> Measured {
+        let saved = new Measured(self.out, self.flat, self.measuring);
+        self.out = "";
+        self.flat = true;
+        self.measuring = true;
+        return saved;
+    }
+
+    fn measured(Measured saved) -> string {
+        let text = self.out;
+        self.out = saved.out;
+        self.flat = saved.flat;
+        self.measuring = saved.measuring;
+        return text;
+    }
+
+    /// Whether `text` fits on the line. One that holds a block ends on a line
+    /// of its own, so what follows it does not count.
+    fn fits(string text, int more) -> bool {
+        let trailing = if has_newline(text) {
+            0
+        } else {
+            self.trailing
+        };
+        return self.flat || self.column() + text.len() + more + trailing <= MAX_WIDTH;
+    }
+
+    // -------------------------------------------------------------- comments
+
+    fn comment_in(int start, int end) -> bool {
+        return !self.measuring && self.trivia.pending_in(start, end);
+    }
+
+    /// A blank line where the source has one or more since the last element.
+    fn blank_line(int start) {
+        let n = self.out.len();
+        if n == self.opened || n == 0 || (n > 1 && self.out[n - 2] as int == 10) {
+            return;
+        }
+        if self.trivia.blank_between(self.last_end, start) {
+            self.newline();
+        }
+    }
+
+    /// The comments before `pos`, each on its own line.
+    fn leading_comments(int pos) {
+        if self.measuring {
+            return;
+        }
+        while self.trivia.pending_before(pos) {
+            let c = self.trivia.take();
+            let n = self.out.len();
+            if n > 0 && self.out[n - 1] as int != 10 {
+                self.newline();
+            }
+            self.blank_line(c.start);
+            self.write_indent();
+            self.put(self.trivia.text(c));
+            self.newline();
+            self.last_end = c.end;
+        }
+    }
+
+    /// The comment behind what ends at `end`, if it is the last on its line.
+    fn trailing_comment(int end) {
+        if self.measuring || !self.trivia.trails(end) {
+            return;
+        }
+        let c = self.trivia.take();
+        self.put(" ");
+        self.put(self.trivia.text(c));
+        self.last_end = c.end;
+    }
+
+    /// Comments between a declaration's `///` lines, attributes and words.
+    fn comments_in_head(int pos) {
+        if self.measuring {
+            return;
+        }
+        while self.trivia.pending_before(pos) {
+            self.put(self.trivia.text(self.trivia.take()));
+            self.next_line();
+        }
+    }
+
+    /// A line break inside a chain of operators, before the operand at
+    /// `start`, with the comments there.
+    fn break_chain(int start, int col) {
+        if !self.measuring {
+            let first = true;
+            while self.trivia.pending_before(start) {
+                let c = self.trivia.take();
+                if first && !self.trivia.own_line(c) {
+                    self.put(" ");
+                } else {
+                    self.next_line_at(col);
+                }
+                first = false;
+                self.put(self.trivia.text(c));
+            }
+        }
+        self.next_line_at(col);
+    }
+
+    /// Starts an element that has a line of its own: what stands before it
+    /// and the indent. Returns what `finish` needs.
+    fn begin(int start) -> int {
+        let trailing = self.trailing;
+        self.trailing = 0;
+        if !self.measuring {
+            self.leading_comments(start);
+            self.blank_line(start);
+        }
+        self.write_indent();
+        return trailing;
+    }
+
+    fn finish(int end, int trailing) {
+        self.trailing = trailing;
+        if !self.measuring {
+            if end > self.last_end {
+                self.last_end = end;
+            }
+            self.trailing_comment(end);
+        }
+        self.newline();
+    }
+
+    // ----------------------------------------------------------------- lists
+
+    fn range(Elem e) -> (int, int) {
+        return match e {
+            Elem::Value(x) => (x.start, x.end),
+            Elem::Argument(x) => (x.start, x.end),
+            Elem::Type(x) => (x.start, x.end),
+            Elem::Param(x) => (x.start, x.end),
+            Elem::Init(x) => (x.name.start, x.value.end),
+            Elem::Field(x) => (x.name.start, x.ty.end),
+            Elem::TypeParam(x) => (x.name.start, self.trivia.type_param_end(x)),
+            Elem::Capture(x) => (x.name.start, x.name.end),
+            Elem::Pattern(x) => (x.start, x.end),
+            Elem::FieldPattern(x) => (
+                x.name.start,
+                match x.pattern {
+                    Option::Some(p) => p.end,
+                    Option::None => x.name.end,
+                },
+            ),
+            Elem::Dots(at) => (at, at + 3),
+        };
+    }
+
+    fn elem(Elem e) {
+        match e {
+            Elem::Value(x) => self.value(x),
+            Elem::Argument(x) => self.argument(x),
+            Elem::Type(x) => self.ty(x),
+            Elem::Param(x) => self.param(x),
+            Elem::Init(x) => {
+                self.put(x.name.text + ": ");
+                self.expr(x.value);
+            },
+            Elem::Field(x) => {
+                self.put(x.name.text + ": ");
+                self.ty(x.ty);
+            },
+            Elem::TypeParam(x) => self.put(type_param_text(x)),
+            Elem::Capture(x) => self.capture(x),
+            Elem::Pattern(x) => self.pattern(x),
+            Elem::FieldPattern(x) => self.field_pattern(x),
+            Elem::Dots(_) => self.put("..."),
+        }
+    }
+
+    /// `elems` between `open` and `close`. `at` is a place before the opening
+    /// bracket with nothing but space and comments up to it.
+    fn list(string open, string close, Vec<Elem> elems, int at) {
+        self.list_before(open, close, elems, at, "", false);
+    }
+
+    /// A list that `rest` follows on the same line: on one line when both fit,
+    /// else each element on its own with a `,` after it. `lone_comma`: a
+    /// single element has a `,` on one line too.
+    fn list_before(
+        string open,
+        string close,
+        Vec<Elem> elems,
+        int at,
+        string rest,
+        bool lone_comma,
+    ) {
+        let n = elems.len();
+        let from = 0;
+        let to = 0;
+        let broken = false;
+        if !self.measuring {
+            from = self.trivia.bracket_after(at, open) + 1;
+            let last = from;
+            if n > 0 {
+                let (_, end) = self.range(elems[n - 1]);
+                last = end;
+            }
+            to = self.trivia.bracket_after(last, close);
+            broken = self.comment_in(from, to);
+        }
+        let commented = broken;
+        for e in elems {
+            if let Elem::Param(p) = e {
+                broken = broken || p.docs.len() > 0;
+            }
+        }
+        if n == 0 && !broken {
+            self.put(open + close);
+            return;
+        }
+        if !broken {
+            if self.flat {
+                self.flat_list(open, close, elems, lone_comma);
+                return;
+            }
+            let saved = self.measure();
+            self.flat_list(open, close, elems, lone_comma);
+            let text = self.measured(saved);
+            if self.fits(text, rest.len()) {
+                if has_newline(text) {
+                    self.flat = true;
+                    self.flat_list(open, close, elems, lone_comma);
+                    self.flat = false;
+                } else {
+                    self.put(text);
+                }
+                return;
+            }
+        }
+        self.put(open);
+        if commented {
+            self.trailing_comment(from);
+        }
+        self.open();
+        if !broken && all_short(elems) {
+            self.filled(elems);
+        } else {
+            for e in elems {
+                let (start, end) = self.range(e);
+                let saved = self.begin(start);
+                self.elem(e);
+                self.put(",");
+                self.finish(end, saved);
+            }
+        }
+        self.leading_comments(to);
+        self.close(close);
+    }
+
+    fn flat_list(string open, string close, Vec<Elem> elems, bool lone_comma) {
+        let padded = open == "{";
+        self.put(open);
+        if padded {
+            self.put(" ");
+        }
+        let first = true;
+        for e in elems {
+            if !first {
+                self.put(", ");
+            }
+            first = false;
+            self.elem(e);
+        }
+        if lone_comma && elems.len() == 1 {
+            self.put(",");
+        }
+        if padded {
+            self.put(" ");
+        }
+        self.put(close);
+    }
+
+    /// Short literals, as many on each line as fit.
+    fn filled(Vec<Elem> elems) {
+        self.write_indent();
+        let first = true;
+        for e in elems {
+            let saved = self.measure();
+            self.elem(e);
+            let text = self.measured(saved);
+            if !first {
+                if self.column() + text.len() + 2 > MAX_WIDTH {
+                    self.next_line();
+                } else {
+                    self.put(" ");
+                }
+            }
+            first = false;
+            self.put(text + ",");
+        }
+        self.newline();
+    }
+
+    fn arguments(Vec<Arg> args, int at) {
+        let elems: Vec<Elem> = Vec::new();
+        for a in args {
+            elems.push(Elem::Argument(a));
+        }
+        self.list("(", ")", elems, at);
+    }
+
+    fn type_params(Vec<TypeParam> params, int at) {
+        if params.len() > 0 {
+            let elems: Vec<Elem> = Vec::new();
+            for p in params {
+                elems.push(Elem::TypeParam(p));
+            }
+            self.list("<", ">", elems, at);
+        }
+    }
+
+    fn values(string open, string close, Vec<Expr> list, int at, bool lone_comma) {
+        let elems: Vec<Elem> = Vec::new();
+        for e in list {
+            elems.push(Elem::Value(e));
+        }
+        self.list_before(open, close, elems, at, "", lone_comma);
+    }
+
+    fn types(string open, string close, Vec<Type> list, int at, bool lone_comma) {
+        let elems: Vec<Elem> = Vec::new();
+        for t in list {
+            elems.push(Elem::Type(t));
+        }
+        self.list_before(open, close, elems, at, "", lone_comma);
+    }
+
+    fn params(Vec<Param> list, int at, string rest) {
+        let elems: Vec<Elem> = Vec::new();
+        for p in list {
+            elems.push(Elem::Param(p));
+        }
+        self.list_before("(", ")", elems, at, rest, false);
+    }
+
+    fn captures(Vec<Capture> list, int at) {
+        if list.len() > 0 {
+            let elems: Vec<Elem> = Vec::new();
+            for c in list {
+                elems.push(Elem::Capture(c));
+            }
+            self.put(" use ");
+            self.list("(", ")", elems, self.trivia.word_after(at));
+        }
+    }
+
+    fn capture(Capture c) {
+        if c.borrow {
+            self.put("mut ");
+        }
+        self.put(c.name.text);
+    }
+
+    fn record(Vec<FieldInit> fields, int at) {
+        let elems: Vec<Elem> = Vec::new();
+        for f in fields {
+            elems.push(Elem::Init(f));
+        }
+        self.list("{", "}", elems, at);
+    }
+
+    fn argument(Arg a) {
+        if let Option::Some(name) = a.name {
+            self.put(name.text + ": ");
+            self.expr(a.value);
+        } else if a.spread {
+            self.put("...");
+            self.expr(a.value);
+        } else {
+            self.value(a.value);
+        }
+    }
+
+    // ----------------------------------------------------------- expressions
+
+    /// An expression where parentheses around it say nothing: an initializer,
+    /// an argument, an element.
+    fn value(Expr e) {
+        self.expr(strip(e));
+    }
+
+    /// What an `if`, `while` or `match` tests. A record there would read as
+    /// the body, so it keeps its parentheses.
+    fn head(Expr e) {
+        if is_group(e) && self.trivia.has_record(e.start + 1, e.end - 1) {
+            self.expr(e);
+        } else {
+            self.value(e);
+        }
+    }
+
+    fn expr(Expr e) {
+        match e.kind {
+            ExprKind::Name(name) => self.put(name),
+            ExprKind::Path(path) => self.put(path.text()),
+            ExprKind::Unary(op, a) => self.unary(op, a),
+            ExprKind::Binary(op, _, _) => self.binary(e, op),
+            ExprKind::Assign(target, op, value) => {
+                self.expr(target);
+                if let Option::Some(o) = op {
+                    self.put(" " + infix(o) + "= ");
+                    self.expr(value);
+                } else {
+                    self.put(" = ");
+                    self.value(value);
+                }
+            },
+            ExprKind::Adjust(a) => self.adjust(a),
+            ExprKind::Range(a, b, inclusive) => {
+                self.expr(a);
+                self.put(
+                    if inclusive {
+                        "..="
+                    } else {
+                        ".."
+                    },
+                );
+                self.expr(b);
+            },
+            ExprKind::Call(callee, args) => {
+                let (root, links) = self.links(e);
+                if links.len() > 0 {
+                    self.chain(e, root, links);
+                } else {
+                    self.call(callee, args);
+                }
+            },
+            ExprKind::Field(_, _) => {
+                let (root, links) = self.links(e);
+                self.chain(e, root, links);
+            },
+            ExprKind::OptionalField(_, _) => {
+                let (root, links) = self.links(e);
+                self.chain(e, root, links);
+            },
+            ExprKind::Index(a, i) => {
+                self.expr(a);
+                self.put("[");
+                self.expr(i);
+                self.put("]");
+            },
+            ExprKind::Try(a) => {
+                self.expr(a);
+                self.put("?");
+            },
+            ExprKind::Cast(a, ty) => {
+                self.expr(a);
+                self.put(" as ");
+                self.ty(ty);
+            },
+            ExprKind::New(path, args) => {
+                self.put("new " + path.text());
+                match args {
+                    Option::Some(a) => self.arguments(a, path.end),
+                    Option::None => self.put("()"),
+                }
+            },
+            ExprKind::Array(list) => self.values("[", "]", list, e.start, false),
+            ExprKind::Tuple(list) => self.values("(", ")", list, e.start, true),
+            ExprKind::Group(a) => self.group(a),
+            ExprKind::Record(fields) => self.record(fields, e.start),
+            ExprKind::Construct(path, fields) => {
+                self.put(path.text() + " ");
+                self.record(fields, path.end);
+            },
+            ExprKind::Match(value, arms) => {
+                self.put("match ");
+                self.head(value);
+                self.put(" {");
+                self.open();
+                for arm in arms {
+                    let saved = self.begin(arm.pattern.start);
+                    self.pattern(arm.pattern);
+                    if let Option::Some(guard) = arm.guard {
+                        self.put(" if ");
+                        self.expr(guard);
+                    }
+                    self.put(" => ");
+                    self.expr(arm.body);
+                    self.put(",");
+                    self.finish(arm.body.end, saved);
+                }
+                self.leading_comments(e.end - 1);
+                self.close("}");
+            },
+            ExprKind::If(i) => self.if_expr(i),
+            ExprKind::Block(b) => self.block(b, true),
+            ExprKind::Lambda(l) => self.lambda(l),
+            ExprKind::Raise(a) => self.word("raise ", a),
+            ExprKind::Panic(a) => self.word("panic ", a),
+            ExprKind::Yield(a) => self.word("yield ", a),
+            ExprKind::YieldFrom(a) => self.word("yield from ", a),
+            ExprKind::Resume(a, sent) => {
+                self.word("resume ", a);
+                if let Option::Some(v) = sent {
+                    self.word(" with ", v);
+                }
+            },
+            ExprKind::MacroCall(name, args) => {
+                self.put(name.text + "!");
+                self.arguments(args, name.end + 1);
+            },
+            ExprKind::Quote(kind, parts) => self.quote(e, kind, parts),
+            ExprKind::Comptime(b) => {
+                self.put("comptime ");
+                self.block(b, true);
+            },
+            // A number, a string, a byte or a bool, as it is written.
+            default => self.put(slice(self.source, e.start, e.end)),
+        }
+    }
+
+    fn word(string word, Expr e) {
+        self.put(word);
+        self.expr(e);
+    }
+
+    /// `(e)`, or `e` if the parentheses never change what it means.
+    fn group(Expr e) {
+        let inner = strip(e);
+        if is_atom(inner) {
+            self.expr(inner);
+        } else {
+            self.put("(");
+            self.expr(e);
+            self.put(")");
+        }
+    }
+
+    fn unary(UnaryOp op, Expr a) {
+        match op {
+            UnaryOp::Neg => self.signed("-", a),
+            UnaryOp::Plus => self.signed("+", a),
+            UnaryOp::BitNot => self.word("~", a),
+            UnaryOp::Not => self.word("!", a),
+            UnaryOp::Readonly => self.word("readonly ", a),
+            UnaryOp::Mut => self.word("mut ", a),
+            UnaryOp::Comptime => self.word("comptime ", a),
+            UnaryOp::TypeOf => self.word("typeof ", a),
+        }
+    }
+
+    /// A prefix made of signs. Two of them need a space: `--a` lowers `a`,
+    /// `- -a` does not.
+    fn signed(string sign, Expr a) {
+        self.put(sign);
+        if first_byte(self.source, a) == sign[0] as int {
+            self.put(" ");
+        }
+        self.expr(a);
+    }
+
+    fn adjust(Adjust a) {
+        let sign = if a.increment {
+            "++"
+        } else {
+            "--"
+        };
+        if a.prefix {
+            self.signed(sign, a.target);
+        } else {
+            self.expr(a.target);
+            self.put(sign);
+        }
+    }
+
+    fn binary(Expr e, BinaryOp op) {
+        match op {
+            BinaryOp::And => self.logic(e, op),
+            BinaryOp::Or => self.logic(e, op),
+            BinaryOp::Coalesce => self.logic(e, op),
+            default => self.arithmetic(e, op),
+        }
+    }
+
+    /// Operands of `&&`, `||` or `??`: on one line, or each on its own below
+    /// the first.
+    fn logic(Expr e, BinaryOp op) {
+        let list = operands(e, op);
+        let commented = self.comment_between(list);
+        if !commented {
+            if self.flat {
+                self.joined(list);
+                return;
+            }
+            let text = self.joined_text(list);
+            if self.fits(text, 0) {
+                self.place(text, e, list);
+                return;
+            }
+        }
+        let col = self.column();
+        let first = true;
+        for x in list {
+            if !first {
+                self.put(" " + x.op);
+                self.break_chain(x.value.start, col);
+            }
+            first = false;
+            self.expr(x.value);
+        }
+    }
+
+    /// Operators of one precedence. A chain too long for the line fills it,
+    /// breaks after an operator and goes on below its first operand.
+    fn arithmetic(Expr e, BinaryOp op) {
+        let list = operands(e, op);
+        let commented = self.comment_between(list);
+        let col = self.column();
+        if !commented {
+            if self.flat {
+                self.joined(list);
+                return;
+            }
+            let text = self.joined_text(list);
+            if self.fits(text, 0) {
+                self.place(text, e, list);
+                return;
+            }
+            if has_newline(text) || tightness(op) == 13 {
+                // It holds a block, whose lines are measured on their own.
+                if let ExprKind::Binary(_, a, b) = e.kind {
+                    self.expr(a);
+                    self.put(" " + infix(op) + " ");
+                    self.expr(b);
+                }
+                return;
+            }
+        }
+        let i = 0;
+        for x in list {
+            if i > 0 {
+                self.put(" " + x.op);
+                let saved = self.measure();
+                self.expr(x.value);
+                let text = self.measured(saved);
+                let width = text.len();
+                if i + 1 == list.len() && !has_newline(text) {
+                    width += self.trailing;
+                }
+                // Breaking helps only when the operand fits below; one too long for
+                // any line stays and breaks inside its own brackets.
+                if self.comment_in(list[i - 1].value.end, x.value.start) ||
+                   (self.column() + 1 + width > MAX_WIDTH && col + width <= MAX_WIDTH) {
+                    self.break_chain(x.value.start, col);
+                } else {
+                    self.put(" ");
+                }
+            }
+            self.expr(x.value);
+            i += 1;
+        }
+    }
+
+    fn joined(Vec<Operand> list) {
+        let first = true;
+        for x in list {
+            if !first {
+                self.put(" " + x.op + " ");
+            }
+            first = false;
+            self.expr(x.value);
+        }
+    }
+
+    fn joined_text(Vec<Operand> list) -> string {
+        let saved = self.measure();
+        self.joined(list);
+        return self.measured(saved);
+    }
+
+    /// Prints what was measured as `text`, which fits. Text with blocks or
+    /// comments in it is printed again, since measuring leaves those out.
+    fn place(string text, Expr e, Vec<Operand> list) {
+        if has_newline(text) || self.comment_in(e.start, e.end) {
+            self.flat = true;
+            self.joined(list);
+            self.flat = false;
+        } else {
+            self.put(text);
+        }
+    }
+
+    /// Whether there are comments between operands.
+    fn comment_between(Vec<Operand> list) -> bool {
+        if self.measuring {
+            return false;
+        }
+        for i in 1..list.len() {
+            if self.comment_in(list[i - 1].value.end, list[i].value.start) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ----------------------------------------------------------------- calls
+
+    fn call(Expr callee, Vec<Arg> args) {
+        let inner = strip(callee);
+        let field = match inner.kind {
+            ExprKind::Field(_, _) => true,
+            ExprKind::OptionalField(_, _) => true,
+            default => false,
+        };
+        // `(o.f)(x)` calls the function in the field `f`, `o.f(x)` the method.
+        if field && is_group(callee) {
+            self.put("(");
+            self.expr(inner);
+            self.put(")");
+        } else {
+            self.expr(callee);
+        }
+        if constructs(callee) {
+            self.arguments(args, callee.end);
+        } else {
+            self.hugging_arguments(args, callee.end);
+        }
+    }
+
+    /// Arguments of which a lambda with a block, if it is the only one, opens
+    /// on the call's line: `scope(fn (Scope s) {`.
+    fn hugging_arguments(Vec<Arg> args, int at) {
+        if args.len() == 1 && is_block_lambda(args[0]) {
+            let a = args[0];
+            let open = a.start;
+            let close = a.end;
+            if !self.measuring {
+                open = self.trivia.bracket_after(at, "(");
+                close = self.trivia.bracket_after(a.end, ")");
+            }
+            if !self.comment_in(open, a.start) && !self.comment_in(a.end, close) {
+                self.put("(");
+                self.value(a.value);
+                self.put(")");
+                return;
+            }
+        }
+        self.arguments(args, at);
+    }
+
+    /// `e` as the value that a chain of `.name` and `.name(args)` starts
+    /// from, and the parts of the chain.
+    fn links(Expr e) -> (Expr, Vec<Link>) {
+        let found: Vec<Link> = Vec::new();
+        let root = e;
+        let args: Option<Vec<Arg>> = Option::None;
+        // The call that `args` is from.
+        let call = e;
+        let going = true;
+        while going {
+            match root.kind {
+                ExprKind::Field(target, name) => {
+                    found.push(new Link(false, name, args));
+                    args = Option::None;
+                    root = target;
+                },
+                ExprKind::OptionalField(target, name) => {
+                    found.push(new Link(true, name, args));
+                    args = Option::None;
+                    root = target;
+                },
+                ExprKind::Call(callee, list) => {
+                    if args.is_some() {
+                        // `f(x)(y)`: no part of a chain.
+                        root = call;
+                        args = Option::None;
+                        going = false;
+                    } else {
+                        call = root;
+                        args = Option::Some(list);
+                        root = callee;
+                    }
+                },
+                default => {
+                    if args.is_some() {
+                        root = call;
+                    }
+                    going = false;
+                },
+            }
+        }
+        let links: Vec<Link> = Vec::new();
+        let i = found.len() - 1;
+        while i >= 0 {
+            links.push(found[i]);
+            i -= 1;
+        }
+        return (root, links);
+    }
+
+    fn chain(Expr e, Expr root, Vec<Link> links) {
+        let commented = false;
+        if !self.measuring {
+            let end = root.end;
+            for l in links {
+                commented = commented || self.comment_in(end, l.name.start);
+                end = self.link_end(l);
+            }
+        }
+        if !commented {
+            if self.flat {
+                self.flat_chain(root, links);
+                return;
+            }
+            let saved = self.measure();
+            self.flat_chain(root, links);
+            let text = self.measured(saved);
+            if self.fits(text, 0) {
+                if has_newline(text) || self.comment_in(e.start, e.end) {
+                    self.flat = true;
+                    self.flat_chain(root, links);
+                    self.flat = false;
+                } else {
+                    self.put(text);
+                }
+                return;
+            }
+            // `s.spawn(…)`: a line break after so short a name gains nothing, so
+            // the arguments break instead.
+            if let ExprKind::Name(name) = root.kind {
+                if links.len() == 1 && name.len() <= SHORT_NAME {
+                    self.put(name);
+                    self.link(links[0], true);
+                    return;
+                }
+            }
+        }
+        self.receiver(root);
+        self.indent += 1;
+        let end = root.end;
+        for l in links {
+            if self.comment_in(end, l.name.start) {
+                self.last_end = end;
+                self.trailing_comment(end);
+                self.leading_comments(l.name.start);
+            }
+            let n = self.out.len();
+            if self.out[n - 1] as int != 10 {
+                self.newline();
+            }
+            self.write_indent();
+            self.link(l, false);
+            end = self.link_end(l);
+        }
+        self.indent -= 1;
+    }
+
+    fn flat_chain(Expr root, Vec<Link> links) {
+        self.receiver(root);
+        for l in links {
+            self.link(l, false);
+        }
+    }
+
+    fn link(Link l, bool hugs) {
+        self.put(if l.optional {
+            "?."
+        } else {
+            "."
+        });
+        self.put(l.name.text);
+        if let Option::Some(args) = l.args {
+            if hugs {
+                self.hugging_arguments(args, l.name.end);
+            } else {
+                self.arguments(args, l.name.end);
+            }
+        }
+    }
+
+    fn link_end(Link l) -> int {
+        if let Option::Some(args) = l.args {
+            let last = if args.len() > 0 {
+                args[args.len() - 1].end
+            } else {
+                self.trivia.bracket_after(l.name.end, "(") + 1
+            };
+            return self.trivia.bracket_after(last, ")") + 1;
+        }
+        return l.name.end;
+    }
+
+    /// What stands before a `.`. After a `?` it would read as `?.`.
+    fn receiver(Expr e) {
+        if let ExprKind::Try(_) = e.kind {
+            self.put("(");
+            self.expr(e);
+            self.put(")");
+        } else {
+            self.expr(e);
+        }
+    }
+
+    // --------------------------------------------------- blocks and branches
+
+    fn lambda(Lambda l) {
+        self.put("fn ");
+        self.params(l.params.params, l.params.start, "");
+        self.captures(l.captures, l.params.end);
+        if let ExprKind::Block(b) = l.body.kind {
+            self.put(" ");
+            self.block(b, true);
+        } else {
+            self.word(" => ", l.body);
+        }
+    }
+
+    /// The condition and the space after it.
+    fn condition(Condition c) {
+        match c {
+            Condition::Test(e) => self.head(e),
+            Condition::Let(p, e) => {
+                self.put("let ");
+                self.pattern(p);
+                self.put(" = ");
+                self.head(e);
+            },
+        }
+    }
+
+    fn if_expr(IfExpr i) {
+        self.put("if ");
+        self.condition(i.cond);
+        self.put(" ");
+        self.block(i.then, true);
+        if let Option::Some(other) = i.otherwise {
+            if let ExprKind::Block(b) = other.kind {
+                // An `if let` with nothing to do otherwise needs no `else`.
+                let empty = b.stmts.len() == 0 &&
+                            b.tail.is_none() &&
+                            !self.comment_in(b.start, b.end);
+                if let Condition::Let(_, _) = i.cond {
+                    if empty {
+                        return;
+                    }
+                }
+            }
+            self.word(" else ", other);
+        }
+    }
+
+    fn comptime_if<T>(Vec<ComptimeBranch<T>> branches, int i) {
+        self.put(
+            if i == 0 {
+                "comptime "
+            } else {
+                " else "
+            },
+        );
+        if let Option::Some(c) = branches[i].cond {
+            self.put("if ");
+            self.head(c);
+            self.put(" ");
+        }
+    }
+
+    /// `{ … }`. `valued`: an expression at its end with no `;` is its value.
+    fn block(Block b, bool valued) {
+        let n = b.stmts.len();
+        if n == 0 && b.tail.is_none() && !self.comment_in(b.start, b.end) {
+            self.put("{}");
+            return;
+        }
+        self.put("{");
+        self.trailing_comment(b.start + 1);
+        self.open();
+        let i = 0;
+        for s in b.stmts {
+            i += 1;
+            let saved = self.begin(s.start);
+            self.stmt(s, valued && i == n && b.tail.is_none());
+            self.finish(s.end, saved);
+        }
+        if let Option::Some(e) = b.tail {
+            let saved = self.begin(e.start);
+            self.expr(e);
+            // A width counts a `;` after every line of a block.
+            if self.measuring && !ends_in_block(e) {
+                self.put(";");
+            }
+            self.finish(e.end, saved);
+        }
+        self.leading_comments(b.end - 1);
+        self.close("}");
+    }
+
+    /// A statement. `last`: nothing follows it in a block that may have a
+    /// value.
+    fn stmt(Stmt s, bool last) {
+        match s.kind {
+            StmtKind::Let(l) => {
+                self.trailing = 1;
+                self.put("let " + pattern_text(self.source, l.pattern));
+                if let Option::Some(ty) = l.ty {
+                    self.put(": ");
+                    self.ty(ty);
+                }
+                if let Option::Some(init) = l.init {
+                    self.put(" = ");
+                    self.value(init);
+                }
+                self.put(";");
+            },
+            StmtKind::Item(i) => self.item(i),
+            StmtKind::Return(value) => {
+                self.trailing = 1;
+                self.put("return");
+                if let Option::Some(e) = value {
+                    if !empty_tuple(e) {
+                        self.put(" ");
+                        self.value(e);
+                    }
+                }
+                self.put(";");
+            },
+            StmtKind::Break => self.put("break;"),
+            StmtKind::Continue => self.put("continue;"),
+            StmtKind::For(f) => {
+                self.put(
+                    if f.borrow {
+                        "for mut "
+                    } else {
+                        "for "
+                    },
+                );
+                self.put(pattern_text(self.source, f.pattern) + " in ");
+                self.head(f.iter);
+                self.contracts(f.contracts);
+                self.block(f.body, false);
+            },
+            StmtKind::While(w) => {
+                self.put("while ");
+                self.condition(w.cond);
+                self.contracts(w.contracts);
+                self.block(w.body, false);
+            },
+            StmtKind::Defer(d) => {
+                self.put("defer");
+                self.captures(d.captures, s.start + 5);
+                self.put(" ");
+                self.block(d.body, false);
+            },
+            StmtKind::Region(r) => {
+                let end = if r.bare {
+                    r.body.start
+                } else {
+                    r.body.start - 1
+                };
+                self.attributes(r.attrs, end);
+                if !r.bare {
+                    self.put("region ");
+                }
+                self.block(r.body, false);
+            },
+            StmtKind::Block(b) => self.block(b, false),
+            StmtKind::Expr(e) => {
+                let inner = strip(e);
+                // A `match` ends at its `}`. The `;` after one that would else be
+                // the value of its block stays.
+                let semi = self.source[s.end - 1] as int == 59 && (last || !is_match(inner));
+                if semi {
+                    self.trailing = 1;
+                }
+                // `({});` is no block.
+                if is_record(inner) {
+                    self.expr(e);
+                } else {
+                    self.expr(inner);
+                }
+                if semi {
+                    self.put(";");
+                }
+            },
+            StmtKind::ComptimeIf(branches) => {
+                let i = 0;
+                while i < branches.len() {
+                    self.comptime_if(branches, i);
+                    self.block(branches[i].body, false);
+                    i += 1;
+                }
+            },
+            StmtKind::Error => self.put(slice(self.source, s.start, s.end)),
+        }
+    }
+
+    /// Clauses, each on a line further in, with the `{` after them on a line
+    /// of its own. With none, the space before the `{`.
+    fn contracts(Vec<Contract> list) {
+        if list.len() == 0 {
+            self.put(" ");
+            return;
+        }
+        self.clauses(list);
+        self.next_line();
+    }
+
+    fn clauses(Vec<Contract> list) {
+        self.indent += 1;
+        for c in list {
+            self.next_line();
+            self.word(contract_word(c.kind) + " ", c.expr);
+            if let Option::Some(message) = c.message {
+                self.put(", \"" + message + "\"");
+            }
+        }
+        self.indent -= 1;
+    }
+
+    /// The text of a template stays as it is; only what is spliced in gets a
+    /// layout, unless it has comments.
+    fn quote(Expr e, QuoteKind kind, Vec<QuotePart> parts) {
+        self.put("quote " + quote_word(kind) + " {");
+        let at = self.trivia.brace_after(e.start) + 1;
+        for p in parts {
+            match p {
+                QuotePart::Text(text) => {
+                    self.put(text);
+                    at += text.len();
+                },
+                QuotePart::Splice(x) => {
+                    let end = self.trivia.bracket_after(x.end, "}") + 1;
+                    if self.trivia.may_comment(at, end) {
+                        self.put(slice(self.source, at, end));
+                    } else {
+                        self.word("${", x);
+                        self.put("}");
+                    }
+                    at = end;
+                },
+                QuotePart::Repeat(x, sep) => {
+                    let end = self.trivia.bracket_after(x.end, ")") + sep.len() + 2;
+                    if self.trivia.may_comment(at, end) {
+                        self.put(slice(self.source, at, end));
+                    } else {
+                        self.word("$(", x);
+                        self.put(")" + sep + "*");
+                    }
+                    at = end;
+                },
+            }
+        }
+        self.put("}");
+    }
+
+    // -------------------------------------------------------------- patterns
+
+    /// A pattern of a `match` arm or an `if let`. A case stays on one line
+    /// while it fits and is short (`is_short`), else each part has its own.
+    fn pattern(Pattern p) {
+        let text = pattern_text(self.source, p);
+        if self.measuring || (is_short(p) && self.fits(text, 0) && !self.comment_in(p.start, p.end)) {
+            self.put(text);
+            return;
+        }
+        match p.kind {
+            PatternKind::Case(path, CasePayload::Tuple(parts)) => {
+                self.put(path.text());
+                self.broken_pattern("(", ")", pattern_elems(parts), path.end);
+            },
+            PatternKind::Case(path, CasePayload::Record(fields)) => {
+                self.put(path.text() + " ");
+                self.broken_pattern("{", "}", field_elems(fields), path.end);
+            },
+            PatternKind::Tuple(parts) => {
+                self.broken_pattern("(", ")", pattern_elems(parts), p.start);
+            },
+            PatternKind::Group(inner) => {
+                self.put("(");
+                self.pattern(inner);
+                self.put(")");
+            },
+            PatternKind::Or(any) => {
+                let col = self.column();
+                let first = true;
+                for x in any {
+                    if !first {
+                        self.put(" |");
+                        self.break_chain(x.start, col);
+                    }
+                    first = false;
+                    self.pattern(x);
+                }
+            },
+            default => self.put(text),
+        }
+    }
+
+    fn broken_pattern(string open, string close, Vec<Elem> elems, int at) {
+        self.put(open);
+        if elems.len() == 0 {
+            self.put(close);
+            return;
+        }
+        let from = self.trivia.bracket_after(at, open) + 1;
+        self.trailing_comment(from);
+        self.open();
+        let last = from;
+        for e in elems {
+            let (start, end) = self.range(e);
+            let saved = self.begin(start);
+            self.elem(e);
+            self.put(",");
+            self.finish(end, saved);
+            last = end;
+        }
+        self.leading_comments(self.trivia.bracket_after(last, close));
+        self.close(close);
+    }
+
+    fn field_pattern(FieldPattern f) {
+        self.put(f.name.text);
+        if let Option::Some(p) = renamed_field(f) {
+            self.put(": ");
+            self.pattern(p);
+        }
+    }
+
+    // ----------------------------------------------------------------- types
+
+    fn ty(Type t) {
+        match t.kind {
+            TypeKind::Named(path, args) => {
+                self.put(path.text());
+                if args.len() > 0 {
+                    self.types("<", ">", args, path.end, false);
+                }
+            },
+            TypeKind::Array(elem, len) => {
+                self.put("[");
+                self.ty(elem);
+                if let Option::Some(n) = len {
+                    self.word("; ", n);
+                }
+                self.put("]");
+            },
+            TypeKind::Tuple(list) => self.types("(", ")", list, t.start, true),
+            TypeKind::Group(inner) => self.ty(inner),
+            // `->` groups from the right, and every function type takes the arrows
+            // after it.
+            TypeKind::Arrow(from, to) => {
+                self.ty_operand(from);
+                self.put(" -> ");
+                self.ty(to);
+            },
+            TypeKind::Fn(params, ret) => {
+                self.put("fn");
+                self.params(params.params, params.start, "");
+                self.put(" -> ");
+                self.ty(ret);
+            },
+            TypeKind::ExternFn(params, ret) => {
+                self.put("extern fn");
+                self.params(params.params, params.start, "");
+                if let Option::Some(r) = ret {
+                    self.put(" -> ");
+                    self.ty(r);
+                }
+            },
+            TypeKind::Forall(params, inner) => {
+                let text = "";
+                for p in params {
+                    if text != "" {
+                        text += ", ";
+                    }
+                    text += type_param_text(p);
+                }
+                self.put("forall " + text + ". ");
+                self.ty(inner);
+            },
+            TypeKind::Readonly(inner) => {
+                self.put("readonly ");
+                self.ty_operand(inner);
+            },
+            TypeKind::Error => self.put(slice(self.source, t.start, t.end)),
+        }
+    }
+
+    /// A type where one that holds an `->` has parentheses.
+    fn ty_operand(Type t) {
+        if let TypeKind::Group(inner) = t.kind {
+            if takes_arrow(inner) {
+                self.put("(");
+                self.ty(inner);
+                self.put(")");
+                return;
+            }
+        }
+        self.ty(t);
+    }
+
+    fn param(Param p) {
+        for line in p.docs {
+            self.doc(line);
+        }
+        if p.borrow {
+            self.put("mut ");
+        }
+        if let Option::Some(ty) = p.ty {
+            self.ty(ty);
+        }
+        if p.rest {
+            self.put("...");
+        }
+        if let Option::Some(name) = p.name {
+            self.put(" " + name.text);
+        }
+    }
+
+    // ---------------------------------------------------------- declarations
+
+    fn doc(string line) {
+        self.put("///");
+        if line != "" {
+            self.put(" " + line);
+        }
+        self.next_line();
+    }
+
+    /// `///` lines and attributes, each on its own line. `end` is where the
+    /// declaration's own words start, or a little behind that.
+    fn declared(Vec<string> docs, Vec<Attribute> attrs, int end) {
+        for line in docs {
+            self.doc(line);
+        }
+        self.attributes(attrs, end);
+        if docs.len() > 0 {
+            self.comments_in_head(end);
+        }
+    }
+
+    fn attributes(Vec<Attribute> attrs, int end) {
+        for a in attrs {
+            self.comments_in_head(a.start);
+            self.put(attribute_text(self.source, a));
+            self.next_line();
+        }
+        if attrs.len() > 0 {
+            self.comments_in_head(end);
+        }
+    }
+
+    fn item(Item i) {
+        match i.kind {
+            ItemKind::Function(f) => {
+                self.declared(i.docs, i.attrs, f.name.start);
+                self.public(i.public);
+                self.function(f);
+            },
+            ItemKind::Class(c) => {
+                self.declared(i.docs, i.attrs, c.name.start);
+                self.class_decl(c, i.end);
+            },
+            ItemKind::Enum(e) => {
+                self.declared(i.docs, i.attrs, e.name.start);
+                self.enum_decl(e, i.end);
+            },
+            ItemKind::Trait(t) => {
+                self.declared(i.docs, i.attrs, t.name.start);
+                self.put("trait " + t.name.text);
+                self.type_params(t.type_params, t.name.end);
+                self.members(t.members, i.end);
+            },
+            ItemKind::Impl(x) => {
+                let end = match x.of {
+                    Option::Some(path) => path.start,
+                    Option::None => x.target.start,
+                };
+                self.declared(i.docs, i.attrs, end);
+                self.impl_decl(x, i.end);
+            },
+            ItemKind::TypeAlias(a) => {
+                self.declared(i.docs, i.attrs, a.name.start);
+                self.type_alias(a);
+            },
+            ItemKind::Binding(b) => {
+                self.declared(i.docs, i.attrs, b.name.start);
+                self.binding(b);
+            },
+            ItemKind::Use(_) => self.uses([i], 0, 1),
+            ItemKind::Mod(name) => self.put("mod " + name.text + ";"),
+            ItemKind::ExternBlock(x) => {
+                self.put("extern \"" + x.library + "\" {");
+                self.open();
+                for f in x.functions {
+                    let saved = self.begin(f.start);
+                    self.extern_function(f);
+                    self.finish(f.end, saved);
+                }
+                self.leading_comments(i.end - 1);
+                self.close("}");
+            },
+            ItemKind::ExternStruct(x) => self.extern_struct(x, i.end),
+            ItemKind::Macro(m) => {
+                self.declared(i.docs, i.attrs, m.name.start);
+                self.macro_decl(m);
+            },
+            ItemKind::Test(name, body) => {
+                self.word("test(", name);
+                self.put(") ");
+                self.block(body, false);
+            },
+            ItemKind::Comptime(b) => {
+                self.put("comptime ");
+                self.block(b, false);
+            },
+            ItemKind::ComptimeIf(branches) => self.comptime_items(branches, i.end),
+            ItemKind::Stmt(s) => self.stmt(s, false),
+            ItemKind::Error => self.put(slice(self.source, i.start, i.end)),
+        }
+    }
+
+    fn public(bool is) {
+        if is {
+            self.put("pub ");
+        }
+    }
+
+    fn function(Function f) {
+        if f.exported {
+            self.put("extern ");
+        }
+        if f.is_gen {
+            self.put("gen ");
+        }
+        if f.is_static {
+            self.put("static ");
+        }
+        if let Option::Some(e) = f.effects {
+            if e.is_pure {
+                self.put("pure ");
+            }
+        }
+        self.put("fn " + f.name.text);
+        self.type_params(f.type_params, f.name.end);
+        // The parameters break when what follows them on the line does not fit,
+        // so that the result type stays whole.
+        let saved = self.measure();
+        self.signature_end(f);
+        if let Option::Some(b) = f.body {
+            if f.contracts.len() == 0 {
+                self.put(
+                    if b.stmts.len() == 0 {
+                        " {}"
+                    } else {
+                        " {"
+                    },
+                );
+            }
+        } else if f.contracts.len() == 0 {
+            self.put(";");
+        }
+        let rest = self.measured(saved);
+        self.params(f.params.params, f.params.start, rest);
+        self.signature_end(f);
+        if let Option::Some(b) = f.body {
+            self.contracts(f.contracts);
+            self.block(b, false);
+        } else {
+            self.clauses(f.contracts);
+            self.put(";");
+        }
+    }
+
+    /// ` -> Ret where … uses {…}`
+    fn signature_end(Function f) {
+        self.returns(f.returns);
+        self.constraints(f.constraints);
+        if let Option::Some(e) = f.effects {
+            if !e.is_pure {
+                self.put(" uses {" + names(e.uses) + "}");
+            }
+        }
+    }
+
+    fn returns(Option<Type> ty) {
+        if let Option::Some(t) = ty {
+            self.put(" -> ");
+            self.ty(t);
+        }
+    }
+
+    /// ` where A<T>, B<U>`
+    fn constraints(Vec<Constraint> list) {
+        let flat = self.flat;
+        self.flat = true;
+        let word = " where ";
+        for c in list {
+            self.put(word + c.name.text);
+            self.types("<", ">", c.args, c.name.end, false);
+            word = ", ";
+        }
+        self.flat = flat;
+    }
+
+    fn class_decl(Class c, int end) {
+        self.put(
+            match c.kind {
+                ClassKind::Plain => "",
+                ClassKind::View => "view ",
+                ClassKind::Shared => "shared ",
+            },
+        );
+        if c.is_readonly {
+            self.put("readonly ");
+        }
+        self.put("class " + c.name.text);
+        self.type_params(c.type_params, c.name.end);
+        self.contracts(c.invariants);
+        let open = if c.fields.len() > 0 {
+            c.fields[0].start
+        } else {
+            end - 1
+        };
+        if !self.body_open(c.fields.len(), open, end) {
+            return;
+        }
+        for f in c.fields {
+            let saved = self.begin(f.start);
+            self.class_field(f);
+            self.put(",");
+            self.finish(f.end, saved);
+        }
+        self.body_close(end);
+    }
+
+    /// The `{` of a declaration that ends at `end` and has `n` elements, the
+    /// first at `first`. Without elements and comments it is `{}`, and false
+    /// is returned.
+    fn body_open(int n, int first, int end) -> bool {
+        let open = if self.measuring {
+            first
+        } else {
+            self.trivia.bracket_before(first, "{")
+        };
+        if n == 0 && !self.comment_in(open, end) {
+            self.put("{}");
+            return false;
+        }
+        self.put("{");
+        self.trailing_comment(open + 1);
+        self.open();
+        return true;
+    }
+
+    fn body_close(int end) {
+        self.leading_comments(end - 1);
+        self.close("}");
+    }
+
+    fn class_field(ClassField f) {
+        self.declared(f.docs, f.attrs, f.name.start);
+        self.public(f.public);
+        if f.borrow {
+            self.put("mut ");
+        }
+        self.put(
+            match f.modifier {
+                FieldModifier::Instance => "",
+                FieldModifier::Static => "static ",
+                FieldModifier::Const => "const ",
+            },
+        );
+        self.put(f.name.text + ": ");
+        self.ty(f.ty);
+        if let Option::Some(init) = f.init {
+            self.put(" = ");
+            self.value(init);
+        }
+    }
+
+    fn enum_decl(Enum e, int end) {
+        self.put("enum " + e.name.text);
+        self.type_params(e.type_params, e.name.end);
+        self.put(" ");
+        let first = if e.variants.len() > 0 {
+            e.variants[0].start
+        } else {
+            end - 1
+        };
+        if !self.body_open(e.variants.len(), first, end) {
+            return;
+        }
+        for v in e.variants {
+            let saved = self.begin(v.start);
+            self.variant(v);
+            self.put(",");
+            self.finish(v.end, saved);
+        }
+        self.body_close(end);
+    }
+
+    fn variant(Variant v) {
+        self.declared(v.docs, v.attrs, v.name.start);
+        self.put(v.name.text);
+        match v.payload {
+            VariantPayload::Unit => {},
+            VariantPayload::Tuple(list) => {
+                if list.len() > 0 {
+                    self.types("(", ")", list, v.name.end, false);
+                }
+            },
+            VariantPayload::Record(fields) => {
+                self.put(" ");
+                self.list("{", "}", record_elems(fields), v.name.end);
+            },
+        }
+        if let Option::Some(value) = v.value {
+            self.word(" = ", value);
+        }
+    }
+
+    /// The members of a `trait` or `impl`.
+    fn members(Vec<Item> list, int end) {
+        self.put(" {");
+        if list.len() > 0 && !self.measuring {
+            self.trailing_comment(self.trivia.bracket_before(list[0].start, "{") + 1);
+        }
+        self.open();
+        for i in list {
+            let saved = self.begin(i.start);
+            self.item(i);
+            self.finish(i.end, saved);
+        }
+        self.body_close(end);
+    }
+
+    fn impl_decl(Impl x, int end) {
+        self.put("impl ");
+        if let Option::Some(path) = x.of {
+            self.put(path.text());
+            if x.of_args.len() > 0 {
+                self.types("<", ">", x.of_args, path.end, false);
+            }
+            self.put(" for ");
+        }
+        self.ty(x.target);
+        self.type_params(x.type_params, x.target.end);
+        self.members(x.members, end);
+    }
+
+    fn type_alias(TypeAlias a) {
+        self.put("type " + a.name.text);
+        self.type_params(a.type_params, a.name.end);
+        if let Option::Some(ty) = a.ty {
+            self.put(" = ");
+            self.trailing = 1;
+            self.ty(ty);
+        }
+        self.put(";");
+    }
+
+    fn binding(Binding b) {
+        self.put(
+            match b.kind {
+                BindingKind::StaticLet => "static let ",
+                // A `static const` is a `const`.
+                default => "const ",
+            },
+        );
+        self.put(b.name.text);
+        self.trailing = 1;
+        if let Option::Some(ty) = b.ty {
+            self.put(": ");
+            self.ty(ty);
+        }
+        self.put(" = ");
+        self.value(b.init);
+        self.put(";");
+    }
+
+    fn extern_function(ExternFunction f) {
+        self.attributes(f.attrs, f.name.start);
+        self.put("fn " + f.name.text);
+        let elems: Vec<Elem> = Vec::new();
+        let last = f.params.start + 1;
+        for p in f.params.params {
+            elems.push(Elem::Param(p));
+            last = p.end;
+        }
+        if f.variadic {
+            elems
+                .push(
+                    Elem::Dots(
+                        if self.measuring {
+                            last
+                        } else {
+                            self.trivia.bracket_after(last, ".")
+                        },
+                    ),
+                );
+        }
+        self.list("(", ")", elems, f.params.start);
+        self.returns(f.returns);
+        self.put(";");
+    }
+
+    fn extern_struct(ExternStruct x, int end) {
+        self.put("extern struct " + x.name.text + " ");
+        let first = if x.fields.len() > 0 {
+            x.fields[0].name.start
+        } else {
+            end - 1
+        };
+        if self.body_open(x.fields.len(), first, end) {
+            for f in x.fields {
+                let saved = self.begin(f.name.start);
+                self.elem(Elem::Field(f));
+                self.put(",");
+                self.finish(f.ty.end, saved);
+            }
+            self.body_close(end - 1);
+        }
+        self.put(";");
+    }
+
+    fn macro_decl(MacroDecl m) {
+        self.put(
+            match m.kind {
+                MacroKind::Attribute => "attr ",
+                MacroKind::Derive => "derive ",
+                MacroKind::Function => "macro ",
+            },
+        );
+        self.put(m.name.text);
+        self.type_params(m.type_params, m.name.end);
+        self.params(m.params.params, m.params.start, "");
+        self.returns(m.returns);
+        self.constraints(m.constraints);
+        if m.helpers.len() > 0 {
+            self.put(" attrs(" + names(m.helpers) + ")");
+        }
+        self.put(" ");
+        self.block(m.body, false);
+    }
+
+    fn comptime_items(Vec<ComptimeBranch<Vec<Item>>> branches, int end) {
+        let i = 0;
+        while i < branches.len() {
+            self.comptime_if(branches, i);
+            let items = branches[i].body;
+            self.put("{");
+            self.trailing_comment(
+                self
+                    .trivia
+                    .bracket_before(
+                        if items.len() > 0 {
+                            items[0].start
+                        } else {
+                            end - 1
+                        },
+                        "{",
+                    ) + 1,
+            );
+            self.open();
+            let last = end;
+            for x in items {
+                let saved = self.begin(x.start);
+                self.item(x);
+                self.finish(x.end, saved);
+                last = x.end;
+            }
+            self.leading_comments(
+                if i + 1 == branches.len() {
+                    end - 1
+                } else {
+                    self.trivia.bracket_after(last, "}")
+                },
+            );
+            self.close("}");
+            i += 1;
+        }
+    }
+
+    // ------------------------------------------------------------- top level
+
+    /// Declarations with one blank line between them. `use`s that follow each
+    /// other are one element, and a comment keeps the blank lines around it
+    /// that it has, except that one always follows a declaration.
+    pub fn file(File f) {
+        let items = f.items;
+        let i = 0;
+        // What was printed last: nothing, a declaration or a comment.
+        let declared = false;
+        while i < items.len() {
+            let start = items[i].start;
+            declared = self.top_comments(start, declared);
+            self.separate(start, declared);
+            self.trailing = 0;
+            let from = i;
+            i += 1;
+            if is_use(items[from]) {
+                while i < items.len() && self.joins(items[i - 1], items[i]) {
+                    i += 1;
+                }
+                self.uses(items, from, i);
+            } else {
+                self.item(items[from]);
+            }
+            let end = items[i - 1].end;
+            self.last_end = end;
+            self.trailing_comment(end);
+            self.newline();
+            declared = true;
+        }
+        self.top_comments(self.source.len(), declared);
+    }
+
+    /// Whether the `use` `b` stands right below the `use` `a`.
+    fn joins(Item a, Item b) -> bool {
+        return is_use(b) &&
+               !self.trivia.pending_before(b.start) &&
+               !self.trivia.blank_between(a.end, b.start);
+    }
+
+    fn top_comments(int before, bool declared) -> bool {
+        let after = declared;
+        while self.trivia.pending_before(before) {
+            let c = self.trivia.take();
+            self.separate(c.start, after);
+            self.put(self.trivia.text(c));
+            self.newline();
+            self.last_end = c.end;
+            after = false;
+        }
+        return after;
+    }
+
+    fn separate(int start, bool declared) {
+        if self.out.len() > 0 && (declared || self.trivia.blank_between(self.last_end, start)) {
+            self.newline();
+        }
+    }
+
+    /// The `use`s `from..to`, those of one package together.
+    fn uses(Vec<Item> items, int from, int to) {
+        let first = true;
+        for line in imports(items, from, to) {
+            if !first {
+                self.next_line();
+            }
+            first = false;
+            self.put(line);
+        }
+    }
+}
+
+fn is_use(Item i) -> bool {
+    return match i.kind {
+        ItemKind::Use(_) => true,
+        default => false,
+    };
+}
+
+fn all_short(Vec<Elem> elems) -> bool {
+    for e in elems {
+        let short = match e {
+            Elem::Value(x) => is_short_literal(x),
+            Elem::Argument(a) => a.name.is_none() && !a.spread && is_short_literal(a.value),
+            default => false,
+        };
+        if !short {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn pattern_elems(Vec<Pattern> list) -> Vec<Elem> {
+    let elems: Vec<Elem> = Vec::new();
+    for p in list {
+        elems.push(Elem::Pattern(p));
+    }
+    return elems;
+}
+
+fn field_elems(Vec<FieldPattern> list) -> Vec<Elem> {
+    let elems: Vec<Elem> = Vec::new();
+    for f in list {
+        elems.push(Elem::FieldPattern(f));
+    }
+    return elems;
+}
+
+fn record_elems(Vec<RecordField> list) -> Vec<Elem> {
+    let elems: Vec<Elem> = Vec::new();
+    for f in list {
+        elems.push(Elem::Field(f));
+    }
+    return elems;
+}

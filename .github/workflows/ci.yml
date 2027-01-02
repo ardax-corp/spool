@@ -16,8 +16,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # coil-fmt, coil-doc, coil-lsp and coil-verify: Rust, on coil-lang's parser
-  # and compiler.
+  # coil-fmt, coil-doc, coil-lsp and coil-verify in Rust, on coil-lang's parser
+  # and compiler. coil-fmt in Coil is in the job `test`.
   tools:
     runs-on: ubuntu-latest
     steps:
@@ -99,6 +99,28 @@ jobs:
 
       - name: Smoke tests
         run: ./scripts/smoke_all.sh
+
+      # coil-fmt in Coil: built and tested by the spool made above. The round
+      # trip formats every source of coil-lang.
+      - name: coil-fmt in Coil
+        run: |
+          scripts/fetch_syntax.sh --sources
+          cd tools/fmt
+          ../../target/spool install --locked
+          ../../target/spool test
+          ../../target/spool build
+          target/coil-fmt --fix --check main.coil src tests tools
+          flags="$(../../target/spool flags --for build)"
+          # shellcheck disable=SC2086
+          "$COIL" package $flags tools/round_trip.coil -o target/round_trip
+          there=../.coil-lang
+          pids=()
+          for part in tests examples "compiler/src/prelude $there/self-hosted"; do
+            # shellcheck disable=SC2086
+            target/round_trip $there/$part &
+            pids+=($!)
+          done
+          for pid in "${pids[@]}"; do wait "$pid"; done
 
   # The musl build edge.yml publishes, inside Alpine (JavaScript actions
   # cannot run in an Alpine job container): coil from its musl archive.

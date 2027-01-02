@@ -1,0 +1,304 @@
+// The parts of a program that always stand on one line, as text.
+use formatter::tree::{binds, slice};
+use syntax::ast::{Attribute, CasePayload, ContractKind, FieldPattern, Ident, Item, ItemKind, Kind, Pattern, PatternKind, QuoteKind, Type, TypeKind, TypeParam};
+
+fn names(Vec<Ident> list) -> string {
+    let out = "";
+    for x in list {
+        if out != "" {
+            out += ", ";
+        }
+        out += x.text;
+    }
+    return out;
+}
+
+/// `T`, `T: Num + Eq`, `F: * -> *`, `F: * -> *, Bound`.
+fn type_param_text(TypeParam p) -> string {
+    let out = p.name.text;
+    let before = ": ";
+    if let Option::Some(k) = p.kind {
+        out = out + ": " + kind_text(k);
+        before = ", ";
+    }
+    for b in p.bounds {
+        out = out + before + b.text;
+        before = " + ";
+    }
+    return out;
+}
+
+fn kind_text(Kind k) -> string {
+    return match k {
+        Kind::Type => "*",
+        Kind::Constraint => "Constraint",
+        Kind::Arrow(from, to) => {
+            let left = kind_text(from);
+            if let Kind::Arrow(_, _) = from {
+                left = "(" + left + ")";
+            }
+            left + " -> " + kind_text(to)
+        },
+    };
+}
+
+/// Whether an arrow after `t` would belong to it.
+fn takes_arrow(Type t) -> bool {
+    return match t.kind {
+        TypeKind::Arrow(_, _) => true,
+        TypeKind::Fn(_, _) => true,
+        TypeKind::ExternFn(_, _) => true,
+        TypeKind::Forall(_, _) => true,
+        TypeKind::Group(inner) => takes_arrow(inner),
+        default => false,
+    };
+}
+
+fn contract_word(ContractKind k) -> string {
+    return match k {
+        ContractKind::Requires => "requires",
+        ContractKind::Ensures => "ensures",
+        ContractKind::Invariant => "invariant",
+        ContractKind::Decreases => "decreases",
+    };
+}
+
+fn quote_word(QuoteKind k) -> string {
+    return match k {
+        QuoteKind::Items => "items",
+        QuoteKind::Expr => "expr",
+        QuoteKind::Stmts => "stmts",
+        QuoteKind::Type => "type",
+    };
+}
+
+/// `#[name(a, key = value)]`. No part of an attribute needs a space, so what
+/// its text has of them outside strings is dropped.
+fn attribute_text(string source, Attribute a) -> string {
+    let out = "";
+    let i = a.start;
+    // Inside a string.
+    let quoted = false;
+    while i < a.end {
+        let b = source[i] as int;
+        if quoted && b == 92 {
+            out += slice(source, i, i + 2);
+            i += 2;
+            continue;
+        }
+        if b == 34 {
+            quoted = !quoted;
+        }
+        if quoted || !(b == 32 || (b >= 9 && b <= 13)) {
+            out += if quoted {
+                slice(source, i, i + 1)
+            } else if b == 44 {
+                ", "
+            } else if b == 61 {
+                " = "
+            } else {
+                slice(source, i, i + 1)
+            };
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn pattern_text(string source, Pattern p) -> string {
+    return match p.kind {
+        PatternKind::Or(any) => pattern_texts(source, any, " | "),
+        PatternKind::Group(inner) => "(" + pattern_text(source, inner) + ")",
+        PatternKind::Case(path, payload) => match payload {
+            CasePayload::Unit => path.text(),
+            CasePayload::Tuple(parts) => path.text() + "(" + pattern_texts(source, parts, ", ") +
+                                         ")",
+            CasePayload::Record(fields) => path.text() + " " + record_text(source, fields),
+        },
+        PatternKind::Tuple(parts) => if parts.len() == 1 {
+            "(" + pattern_text(source, parts[0]) + ",)"
+        } else {
+            "(" + pattern_texts(source, parts, ", ") + ")"
+        },
+        PatternKind::Record(fields) => record_text(source, fields),
+        default => slice(source, p.start, p.end),
+    };
+}
+
+fn pattern_texts(string source, Vec<Pattern> list, string between) -> string {
+    let out = "";
+    let first = true;
+    for p in list {
+        if !first {
+            out += between;
+        }
+        first = false;
+        out += pattern_text(source, p);
+    }
+    return out;
+}
+
+fn record_text(string source, Vec<FieldPattern> fields) -> string {
+    if fields.len() == 0 {
+        return "{}";
+    }
+    let out = "{ ";
+    let first = true;
+    for f in fields {
+        if !first {
+            out += ", ";
+        }
+        first = false;
+        out += f.name.text;
+        if let Option::Some(p) = renamed_field(f) {
+            out = out + ": " + pattern_text(source, p);
+        }
+    }
+    return out + " }";
+}
+
+/// The pattern of a field, unless the field's name alone says the same.
+fn renamed_field(FieldPattern f) -> Option<Pattern> {
+    if let Option::Some(p) = f.pattern {
+        if !binds(p, f.name.text) {
+            return f.pattern;
+        }
+    }
+    return Option::None;
+}
+
+// -------------------------------------------------------------------- imports
+
+/// One imported name: `use a::b::name as rename;`.
+class Import {
+    pub public: bool,
+    /// `a`, `b`.
+    pub path: Vec<string>,
+    /// `name as rename`, or `*`.
+    pub name: string,
+}
+
+/// The `use`s `items[from..to]`, one line each. Those next to each other that
+/// import from one module make a single `use a::b::{c, d};`, and those from
+/// modules deep in one package a `use a::{b::c::d, e::f::g};`.
+fn imports(Vec<Item> items, int from, int to) -> Vec<string> {
+    let all: Vec<Import> = Vec::new();
+    let i = from;
+    while i < to {
+        if let ItemKind::Use(u) = items[i].kind {
+            let prefix: Vec<string> = Vec::new();
+            for x in u.prefix {
+                prefix.push(x.text);
+            }
+            if u.glob {
+                all.push(new Import(items[i].public, prefix, "*"));
+            }
+            for n in u.names {
+                let path = prefix;
+                let segments = n.path.segments;
+                let s = 0;
+                while s + 1 < segments.len() {
+                    path.push(segments[s].text);
+                    s += 1;
+                }
+                let name = n.path.leaf().text;
+                if let Option::Some(r) = n.rename {
+                    name = name + " as " + r.text;
+                }
+                all.push(new Import(items[i].public, path, name));
+            }
+        }
+        i += 1;
+    }
+    let lines: Vec<string> = Vec::new();
+    i = 0;
+    while i < all.len() {
+        let end = i + 1;
+        while end < all.len() && same_root(all[i], all[end]) {
+            end += 1;
+        }
+        if end - i > 1 && groups(all, i, end) {
+            lines.push(grouped(all, i, end));
+        } else {
+            let k = i;
+            while k < end {
+                lines.push(use_of(all[k], joined(all[k].path, 0) + all[k].name));
+                k += 1;
+            }
+        }
+        i = end;
+    }
+    return lines;
+}
+
+fn use_of(Import x, string what) -> string {
+    return if x.public {
+        "pub use "
+    } else {
+        "use "
+    } + what + ";";
+}
+
+/// `a::b::`, from the segment `from` on.
+fn joined(Vec<string> path, int from) -> string {
+    let out = "";
+    for i in from..path.len() {
+        out = out + path[i] + "::";
+    }
+    return out;
+}
+
+/// Whether two imports may share a `use`. One that names everything stands
+/// alone.
+fn same_root(Import a, Import b) -> bool {
+    return a.public == b.public &&
+           a.path.len() > 0 &&
+           b.path.len() > 0 &&
+           a.path[0] == b.path[0] &&
+           a.name != "*" &&
+           b.name != "*";
+}
+
+/// Whether `all[from..to]` come from one module.
+fn same_module(Vec<Import> all, int from, int to) -> bool {
+    let first = joined(all[from].path, 0);
+    for i in from + 1..to {
+        if joined(all[i].path, 0) != first {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn groups(Vec<Import> all, int from, int to) -> bool {
+    if same_module(all, from, to) {
+        return true;
+    }
+    for i in from..to {
+        if all[i].path.len() < 3 {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn grouped(Vec<Import> all, int from, int to) -> string {
+    let shared = if same_module(all, from, to) {
+        all[from].path.len()
+    } else {
+        1
+    };
+    let list = "";
+    for i in from..to {
+        if i > from {
+            list += ", ";
+        }
+        list = list + joined(all[i].path, shared) + all[i].name;
+    }
+    let root = if shared == 1 {
+        all[from].path[0] + "::"
+    } else {
+        joined(all[from].path, 0)
+    };
+    return use_of(all[from], root + "{" + list + "}");
+}

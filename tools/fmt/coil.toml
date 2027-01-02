@@ -1,0 +1,20 @@
+[package]
+name = "coil-fmt"
+version = "0.2.0"
+
+# The second root is coil-lang's parser, which scripts/fetch_syntax.sh gets.
+[module]
+roots = ["./src", "../.coil-lang/self-hosted/syntax/src"]
+
+[entry]
+file = "main.coil"
+
+[permissions]
+read = true
+write = true
+
+[env]
+allow_exit = true
+
+[dependencies]
+stdlib = { git = "https://github.com/ardax-corp/coil-stdlib.git", rev = "597d093c9d316048b9e3587e828ef391006555b1" }

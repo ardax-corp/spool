@@ -14,7 +14,14 @@ needs neither a build nor a release of coil.
   (`compiler::verify`); the command, the solver and the report are here. Its
   tests need `z3`.
 
-All are Rust and read Coil with the `parser` crate of
+They are moving from Rust to Coil, one after the other, the formatter first:
+
+- [`fmt/`](fmt): `coil-fmt` in Coil, a package that spool builds and tests. It
+  lays code out as the Rust one does, but for what
+  [docs/fmt.md](docs/fmt.md#the-formatter-in-coil) lists. Releases still hold
+  the Rust one.
+
+The others are Rust and read Coil with the `parser` crate of
 [coil-lang](https://github.com/ardax-corp/coil-lang), a git dependency on its
 `main`. The language server and the prover also type-check, with the
 `compiler` crate; the server's formatting and rewrites are `coil-fmt`'s
@@ -25,6 +32,18 @@ cd tools
 COIL=/path/to/coil cargo test   # one language server test builds a program
 cargo clippy --all-targets -- -D warnings
 cargo run -p coil-fmt -- --check ../src
+```
+
+The tools in Coil read it with the parser of coil-lang's `self-hosted/`, which
+`scripts/fetch_syntax.sh` gets at the revision it names:
+
+```sh
+scripts/fetch_syntax.sh
+cd tools/fmt
+spool install --locked
+spool test
+spool build                     # target/coil-fmt
+target/coil-fmt --fix --check main.coil src tests tools
 ```
 
 **Syntax that is new in coil-lang.** `edge` release builds take coil-lang's

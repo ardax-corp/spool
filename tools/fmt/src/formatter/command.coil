@@ -1,0 +1,394 @@
+// The command line of `coil-fmt`.
+use collections::sort;
+use formatter::idiom::Rewrite;
+use formatter::idiom::Rule;
+use formatter::idiom::fix_source;
+use formatter::idiom::suggestions;
+use formatter::layout::Failure;
+use formatter::layout::format_source;
+use formatter::tree::slice;
+use io::IoError;
+use io::file::read_text;
+use io::file::write_text;
+use io::fs::exists;
+use io::fs::is_dir;
+use io::fs::is_file;
+use io::fs::list_dir;
+use io::fs::remove_file;
+use io::fs::rename;
+use io::stderr;
+use io::stdin;
+use io::sync::eprintln;
+use io::sync::print;
+use io::sync::read_to_end;
+use io::sync::write_all;
+use string::{format, from_bytes, to_bytes};
+use syntax::diagnostic::render;
+use syntax::parser::parse;
+use text::Searchable;
+
+/// The one of `coil.toml`.
+const VERSION: string = "0.2.0";
+
+const USAGE: string = "Usage: coil-fmt [OPTIONS] <PATH>...";
+
+const HELP: string = "Format coil source files
+
+Usage: coil-fmt [OPTIONS] <PATH>...
+
+Arguments:
+  <PATH>...  Files or directories to format; `-` is stdin
+
+Options:
+      --check          Exit 1 if any file would change (no writes)
+      --fix            Also rewrite longhand code into idiomatic Coil
+      --skip-unparsed  With --check, only name files that do not parse instead
+                       of failing (syntax newer than this formatter)
+  -h, --help           Print help
+  -V, --version        Print version
+
+Directories are walked recursively for `*.coil` (and legacy `*.hy`), except
+those named `compile_fail` and hidden ones.
+A legacy `.hy` file is written to the `.coil` name beside it and the old file removed;
+`--check` reports it as a change.
+`-` formats stdin to stdout.
+
+`--fix` rewrites code that spells out what Coil has a construct for, such as a
+counting `while` into `for i in a..b`. A rewrite keeps what the program does and
+costs no run time. `--fix --check` lists the rewrites and writes nothing.
+`#[allow(rewrites)] { … }` keeps a block as written, `#[allow(range_loop)]` from
+one rewrite; both also go on a function, class or enum.";
+
+class Options {
+    pub check: bool,
+    pub fix: bool,
+    pub skip_unparsed: bool,
+    /// What `--help` or `--version` prints instead of any work.
+    pub answer: Option<string>,
+    pub paths: Vec<string>,
+}
+
+/// Why a file was not formatted.
+enum Refusal {
+    /// It does not parse: what is wrong with it, for people to read.
+    Unparsed(string),
+    Other(string),
+}
+
+/// Runs the command with `args`, which do not hold its name, and returns its
+/// exit code.
+fn run(Vec<string> args) -> Result<int, IoError> {
+    let options = match read_options(args) {
+        Result::Ok(o) => o,
+        Result::Err(why) => {
+            say("coil-fmt: " + why + "\n\n" + USAGE + "\n\nFor more information, try `--help`.")?;
+            return 1;
+        },
+    };
+    if let Option::Some(text) = options.answer {
+        print(text + "\n")?;
+        return 0;
+    }
+    if options.paths.len() == 1 && options.paths[0] == "-" {
+        return match from_bytes(read_to_end(stdin())?) {
+            Result::Ok(source) => format_stdin(source, options)?,
+            Result::Err(_) => {
+                say("coil-fmt: <stdin> is not UTF-8")?;
+                1
+            },
+        };
+    }
+    let files: Vec<string> = Vec::new();
+    for p in options.paths {
+        match sources(p) {
+            Result::Ok(found) => {
+                for f in found {
+                    files.push(f);
+                }
+            },
+            Result::Err(why) => {
+                say("coil-fmt: " + why)?;
+                return 1;
+            },
+        }
+    }
+    if files.len() == 0 {
+        say("coil-fmt: no `.coil` files found")?;
+        return 1;
+    }
+    return format_files(files, options)?;
+}
+
+fn read_options(Vec<string> args) -> Result<Options, string> {
+    let o = new Options(false, false, false, Option::None, Vec::new());
+    // After `--` everything is a path.
+    let only_paths = false;
+    for a in args {
+        if only_paths || a == "-" || !a.starts_with("-") {
+            o.paths.push(a);
+        } else if a == "--" {
+            only_paths = true;
+        } else if a == "--check" {
+            o.check = true;
+        } else if a == "--fix" {
+            o.fix = true;
+        } else if a == "--skip-unparsed" {
+            o.skip_unparsed = true;
+        } else if a == "--help" || a == "-h" {
+            o.answer = Option::Some(HELP);
+            return o;
+        } else if a == "--version" || a == "-V" {
+            o.answer = Option::Some("coil-fmt " + VERSION);
+            return o;
+        } else {
+            raise format("unexpected argument `%s`", a);
+        }
+    }
+    if o.skip_unparsed && !o.check {
+        raise "`--skip-unparsed` needs `--check`";
+    }
+    if o.paths.len() == 0 {
+        raise "no files or directories given";
+    }
+    if o.paths.len() > 1 {
+        for p in o.paths {
+            if p == "-" {
+                raise "`-` stands alone: stdin is formatted to stdout";
+            }
+        }
+    }
+    return o;
+}
+
+/// The source files at or under `path`.
+fn sources(string path) -> Result<Vec<string>, string> {
+    let found: Vec<string> = Vec::new();
+    if is_file(path).unwrap_or(false) {
+        if !is_source(path) {
+            raise format("`%s` is not a `.coil` file", path);
+        }
+        found.push(path);
+        return found;
+    }
+    if !is_dir(path).unwrap_or(false) {
+        raise "path not found: " + path;
+    }
+    let open: Vec<string> = Vec::new();
+    open.push(path);
+    while let Option::Some(dir) = open.pop() {
+        let names = match list_dir(dir) {
+            Result::Ok(list) => list,
+            Result::Err(e) => raise format("read %s: %v", dir, e),
+        };
+        for name in names {
+            let child = if dir.ends_with("/") {
+                dir + name
+            } else {
+                dir + "/" + name
+            };
+            if is_dir(child).unwrap_or(false) {
+                // Broken on purpose: `coil test` expects that they are
+                // rejected. And what tools keep for themselves, `.spool`
+                // among it. A path that names one is still formatted.
+                if name != "compile_fail" && !name.starts_with(".") {
+                    open.push(child);
+                }
+            } else if is_source(name) {
+                found.push(child);
+            }
+        }
+    }
+    return found;
+}
+
+fn is_source(string path) -> bool {
+    return path.ends_with(".coil") || is_legacy(path);
+}
+
+fn is_legacy(string path) -> bool {
+    return path.ends_with(".hy");
+}
+
+fn format_files(Vec<string> files, Options options) -> Result<int, IoError> {
+    let changed = 0;
+    let failed = 0;
+    let before = "";
+    for path in sort(files) {
+        if path == before {
+            continue;
+        }
+        before = path;
+        match format_file(path, options) {
+            Result::Ok(change) => {
+                if change {
+                    changed += 1;
+                }
+            },
+            Result::Err(Refusal::Unparsed(what)) => {
+                print_error(what)?;
+                if options.skip_unparsed {
+                    say("coil-fmt: not checked: " + path + ": parse error")?;
+                } else {
+                    say("coil-fmt: " + path + ": parse error")?;
+                    failed += 1;
+                }
+            },
+            Result::Err(Refusal::Other(why)) => {
+                say("coil-fmt: " + why)?;
+                failed += 1;
+            },
+        }
+    }
+    if options.check && failed == 0 && changed > 0 {
+        say(format("coil-fmt: %i file(s) would be reformatted", changed))?;
+    }
+    return if failed > 0 || (options.check && changed > 0) {
+        1
+    } else {
+        0
+    };
+}
+
+/// `source` formatted to stdout, or nothing when it does not parse. With
+/// `--check` only whether it would change.
+fn format_stdin(string source, Options options) -> Result<int, IoError> {
+    return match formatted(source, options.fix) {
+        Result::Ok(out) => {
+            if !options.check {
+                print(out.text)?;
+            }
+            if options.check && out.text != source {
+                1
+            } else {
+                0
+            }
+        },
+        Result::Err(why) => {
+            match refused("<stdin>", source, why) {
+                Refusal::Unparsed(what) => {
+                    print_error(what)?;
+                    say("coil-fmt: <stdin>: parse error")?;
+                },
+                Refusal::Other(text) => {
+                    say("coil-fmt: " + text)?;
+                },
+            }
+            1
+        },
+    };
+}
+
+/// Formats `path`; a legacy `.hy` file goes to its `.coil` name and the old
+/// one is removed. Returns whether something changed, or would with `--check`.
+fn format_file(string path, Options options) -> Result<bool, Refusal> {
+    let target = if is_legacy(path) {
+        slice(path, 0, path.len() - 3) + ".coil"
+    } else {
+        path
+    };
+    let moving = target != path;
+    if moving && exists(target).unwrap_or(false) {
+        raise Refusal::Other(format("%s already exists; not moving %s onto it", target, path));
+    }
+    let source = done(read_text(path), "read " + path)?;
+    let out = match formatted(source, options.fix) {
+        Result::Ok(out) => out,
+        Result::Err(why) => raise refused(path, source, why),
+    };
+    if out.text == source && !moving {
+        return false;
+    }
+    if options.check {
+        let report = "";
+        if moving {
+            report += format("would rename %s -> %s\n", path, target);
+        }
+        if out.rules.len() > 0 {
+            report += rewrites(path, source);
+        }
+        if out.text != source {
+            report += "would reformat " + path + "\n";
+        }
+        done(print_error(report), "stderr")?;
+        return true;
+    }
+    // Beside the target and then in its place, so that a stop halfway leaves
+    // the old file.
+    let temporary = slice(target, 0, target.len() - 5) + ".fmt.tmp";
+    done(write_text(temporary, out.text), "write " + temporary)?;
+    if let Result::Err(e) = rename(temporary, target) {
+        let _ = remove_file(temporary);
+        raise Refusal::Other(format("rename %s -> %s: %v", temporary, target, e));
+    }
+    if moving {
+        done(remove_file(path), "remove " + path)?;
+        done(say(format("formatted %s -> %s", path, target)), "stderr")?;
+    } else {
+        done(say("formatted " + path), "stderr")?;
+    }
+    return true;
+}
+
+/// What came of an operation on files, for a message.
+fn done<T>(Result<T, IoError> r, string what) -> Result<T, Refusal> {
+    return match r {
+        Result::Ok(x) => x,
+        Result::Err(e) => raise Refusal::Other(format("%s: %v", what, e)),
+    };
+}
+
+class Formatted {
+    pub text: string,
+    /// The rewrites that fired.
+    pub rules: Vec<Rule>,
+}
+
+fn formatted(string source, bool fix) -> Result<Formatted, Failure> {
+    if fix {
+        let fixed = fix_source(source)?;
+        return new Formatted(format_source(fixed.text)?, fixed.rules);
+    }
+    return new Formatted(format_source(source)?, Vec::new());
+}
+
+fn refused(string path, string source, Failure why) -> Refusal {
+    return match why {
+        Failure::Syntax(list) => Refusal::Unparsed(render(list, source, path, 0)),
+        Failure::Bug(what) => Refusal::Other(
+            format("%s is left as it was: %s, a mistake of the formatter", path, what),
+        ),
+    };
+}
+
+/// The rewrites that `source` has room for, a `file:line:column` line each.
+/// One that only another makes room for is not among them.
+fn rewrites(string path, string source) -> string {
+    let out = "";
+    let line = 1;
+    let column = 1;
+    let at = 0;
+    for r in suggestions(parse(source), source) {
+        while at < r.start {
+            let b = source[at] as int;
+            if b == 10 {
+                line += 1;
+                column = 1;
+            } else if b < 128 || b >= 192 {
+                // The first byte of a character.
+                column += 1;
+            }
+            at += 1;
+        }
+        out += format("%s:%i:%i: %s (%s)\n", path, line, column, r.rule.advice(), r.rule.name());
+    }
+    return out;
+}
+
+/// `text`, which ends its last line, on stderr.
+fn print_error(string text) -> Result<int, IoError> {
+    return write_all(stderr(), to_bytes(text))?;
+}
+
+fn say(string line) -> Result<int, IoError> {
+    return eprintln(line)?;
+}

@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Fetch the packages of coil-lang that the tools written in Coil (tools/fmt)
+# read Coil with, into tools/.coil-lang, which their coil.toml has as a module
+# root. They are in coil-lang's self-hosted/, at the revision below.
+#
+#   scripts/fetch_syntax.sh [--sources]
+#
+# --sources gets all Coil sources of coil-lang, for tools/fmt's round trip.
+# COIL_LANG_DIR=DIR takes a checkout of coil-lang instead, as it is.
+set -euo pipefail
+
+# coil-lang, branch feature/self-hosted.
+revision="e62d9f159072e60ea093f811bb4c86a8b8bccb7b"
+url="https://github.com/ardax-corp/coil-lang.git"
+
+wanted=(self-hosted/syntax)
+if [[ "${1:-}" == --sources ]]; then
+  wanted=(self-hosted tests examples compiler/src/prelude)
+fi
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+there="$root/tools/.coil-lang"
+
+if [[ -n "${COIL_LANG_DIR:-}" ]]; then
+  from="$(cd "$COIL_LANG_DIR" && pwd)"
+  rm -rf "$there"
+  ln -s "$from" "$there"
+  echo "fetch_syntax: $there is $from"
+  exit 0
+fi
+
+if [[ -L "$there" ]]; then rm "$there"; fi
+if [[ "$(git -C "$there" rev-parse --show-toplevel 2>/dev/null || true)" != "$there" ]]; then
+  rm -rf "$there"
+  git init -q "$there"
+  git -C "$there" remote add origin "$url"
+fi
+git -C "$there" sparse-checkout set "${wanted[@]}"
+if [[ "$(git -C "$there" rev-parse -q --verify HEAD || true)" != "$revision" ]]; then
+  git -C "$there" fetch -q --depth 1 --filter=blob:none origin "$revision"
+  git -C "$there" -c advice.detachedHead=false checkout -q FETCH_HEAD
+fi
+echo "fetch_syntax: coil-lang ${revision:0:7} in $there"
